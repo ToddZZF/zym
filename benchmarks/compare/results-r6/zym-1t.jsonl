@@ -1,0 +1,67 @@
+{"lib":"zym-1t","case":"bigint_mul","params":{"bits":1024},"reps":20,"min_ms":0.000310,"median_ms":0.000321,"max_ms":0.001753,"checksum":"617","note":"malachite-nz via Coeff8 BigVal"}
+{"lib":"zym-1t","case":"bigint_mul","params":{"bits":16384},"reps":10,"min_ms":0.020248,"median_ms":0.020358,"max_ms":0.028683,"checksum":"9864","note":"malachite-nz via Coeff8 BigVal"}
+{"lib":"zym-1t","case":"bigint_mul","params":{"bits":131072},"reps":10,"min_ms":0.444587,"median_ms":0.466789,"max_ms":1.086170,"checksum":"78913","note":"malachite-nz via Coeff8 BigVal"}
+{"lib":"zym-1t","case":"bigint_gcd","params":{"bits":1024},"reps":20,"min_ms":0.000571,"median_ms":0.000571,"max_ms":0.000721,"checksum":"1","note":"malachite-nz gcd"}
+{"lib":"zym-1t","case":"bigint_gcd","params":{"bits":16384},"reps":10,"min_ms":0.003426,"median_ms":0.003436,"max_ms":0.003587,"checksum":"1","note":"malachite-nz gcd"}
+{"lib":"zym-1t","case":"bigint_gcd","params":{"bits":65536},"reps":10,"min_ms":0.014437,"median_ms":0.014497,"max_ms":0.014707,"checksum":"1","note":"malachite-nz gcd"}
+{"lib":"zym-1t","case":"expr_build_sum","params":{"terms":256},"reps":20,"min_ms":0.019586,"median_ms":0.019657,"max_ms":0.023744,"checksum":"ExprId(1025):1276","note":"one canonical Add over prebuilt term ids"}
+{"lib":"zym-1t","case":"expr_count_ops","params":{"terms":256},"reps":200,"min_ms":0.000010,"median_ms":0.000020,"max_ms":0.000030,"checksum":"1276","note":"read cached NodeMeta n_ops"}
+{"lib":"zym-1t","case":"expr_build_sum","params":{"terms":2048},"reps":20,"min_ms":0.173212,"median_ms":0.173723,"max_ms":0.197477,"checksum":"ExprId(8194):10236","note":"one canonical Add over prebuilt term ids"}
+{"lib":"zym-1t","case":"expr_count_ops","params":{"terms":2048},"reps":200,"min_ms":0.000010,"median_ms":0.000020,"max_ms":0.000100,"checksum":"10236","note":"read cached NodeMeta n_ops"}
+{"lib":"zym-1t","case":"expr_build_sum","params":{"terms":8192},"reps":5,"min_ms":0.859800,"median_ms":0.887140,"max_ms":1.012082,"checksum":"ExprId(32771):40956","note":"one canonical Add over prebuilt term ids"}
+{"lib":"zym-1t","case":"expr_count_ops","params":{"terms":8192},"reps":200,"min_ms":0.000010,"median_ms":0.000020,"max_ms":0.000250,"checksum":"40956","note":"read cached NodeMeta n_ops"}
+{"lib":"zym-1t","case":"univar_mul_zp","params":{"len":1024,"p":998244353},"reps":20,"min_ms":0.041697,"median_ms":0.041908,"max_ms":0.064109,"checksum":"2047","note":"auto-router (array/NTT/Johnson)"}
+{"lib":"zym-1t","case":"univar_mul_zp","params":{"len":8192,"p":998244353},"reps":20,"min_ms":0.361362,"median_ms":0.392480,"max_ms":0.535246,"checksum":"16383","note":"auto-router (array/NTT/Johnson)"}
+{"lib":"zym-1t","case":"univar_mul_zp","params":{"len":65536,"p":998244353},"reps":5,"min_ms":4.270493,"median_ms":5.053339,"max_ms":6.218957,"checksum":"131071","note":"auto-router (array/NTT/Johnson)"}
+{"lib":"zym-1t","case":"ntt_conv","params":{"len":1024,"p":998244353},"reps":20,"min_ms":0.033642,"median_ms":0.033783,"max_ms":0.054251,"checksum":"2047","note":"radix-2 Stockham"}
+{"lib":"zym-1t","case":"ntt_conv","params":{"len":8192,"p":998244353},"reps":20,"min_ms":0.282135,"median_ms":0.283577,"max_ms":0.326016,"checksum":"16383","note":"radix-2 Stockham"}
+{"lib":"zym-1t","case":"ntt_conv","params":{"len":65536,"p":998244353},"reps":5,"min_ms":3.136263,"median_ms":3.189772,"max_ms":4.068547,"checksum":"131071","note":"radix-2 Stockham"}
+{"lib":"zym-1t","case":"univar_mul_z","params":{"len":100},"reps":20,"min_ms":0.003977,"median_ms":0.004298,"max_ms":0.006983,"checksum":"199","note":"exact Coeff8 univariate multiply"}
+{"lib":"zym-1t","case":"univar_mul_z","params":{"len":500},"reps":20,"min_ms":0.025878,"median_ms":0.025978,"max_ms":0.028633,"checksum":"999","note":"exact Coeff8 univariate multiply"}
+{"lib":"zym-1t","case":"univar_mul_z","params":{"len":2000},"reps":5,"min_ms":0.127848,"median_ms":0.138147,"max_ms":0.161070,"checksum":"3999","note":"exact Coeff8 univariate multiply"}
+{"lib":"zym-1t","case":"sparse_mul_zp","params":{"vars":3,"terms":1000,"p":998244353},"reps":5,"min_ms":51.684022,"median_ms":53.054990,"max_ms":57.320656,"checksum":"982338","note":"sparse heap/threaded route"}
+{"lib":"zym-1t","case":"sparse_mul_zp","params":{"vars":3,"terms":4000,"p":998244353},"reps":2,"min_ms":542.859926,"median_ms":616.854344,"max_ms":616.854344,"checksum":"12341353","note":"sparse heap/threaded route"}
+{"lib":"zym-1t","case":"fateman_zp","params":{"d":10,"p":998244353,"in_terms":1001},"reps":5,"min_ms":1.871261,"median_ms":1.905325,"max_ms":1.920373,"checksum":"10626","note":"f=(1+x+y+z+t)^d; times f*(f+1)"}
+{"lib":"zym-1t","case":"fateman_zp","params":{"d":15,"p":998244353,"in_terms":3876},"reps":5,"min_ms":23.259325,"median_ms":23.414424,"max_ms":29.344605,"checksum":"46376","note":"f=(1+x+y+z+t)^d; times f*(f+1)"}
+{"lib":"zym-1t","case":"fateman_zp","params":{"d":20,"p":998244353,"in_terms":10626},"reps":3,"min_ms":166.008338,"median_ms":166.509514,"max_ms":166.590292,"checksum":"135751","note":"f=(1+x+y+z+t)^d; times f*(f+1)"}
+{"lib":"zym-1t","case":"fateman_z","params":{"d":8,"in_terms":495},"reps":5,"min_ms":0.649628,"median_ms":0.653666,"max_ms":0.686487,"checksum":"4845","note":"Coeff8 exact; times f*(f+1)"}
+{"lib":"zym-1t","case":"fateman_z","params":{"d":10,"in_terms":1001},"reps":5,"min_ms":2.134391,"median_ms":2.217214,"max_ms":2.247281,"checksum":"10626","note":"Coeff8 exact; times f*(f+1)"}
+{"lib":"zym-1t","case":"fateman_z","params":{"d":12,"in_terms":1820},"reps":2,"min_ms":6.315368,"median_ms":6.370271,"max_ms":6.370271,"checksum":"20475","note":"Coeff8 exact; times f*(f+1)"}
+{"lib":"zym-1t","case":"fateman_z","params":{"d":14,"in_terms":3060},"reps":2,"min_ms":17.056948,"median_ms":17.287587,"max_ms":17.287587,"checksum":"35960","note":"Coeff8 exact; times f*(f+1)"}
+{"lib":"zym-1t","case":"gcd_zp","params":{"size":"small","vars":3,"p":998244353,"a_terms":12,"b_terms":12},"reps":20,"min_ms":0.022242,"median_ms":0.022892,"max_ms":0.023814,"checksum":"4","note":"gcd(G*P, G*Q) over F_p"}
+{"lib":"zym-1t","case":"gcd_zp","params":{"size":"medium","vars":3,"p":998244353,"a_terms":34,"b_terms":33},"reps":5,"min_ms":0.052948,"median_ms":0.053760,"max_ms":0.054752,"checksum":"8","note":"gcd(G*P, G*Q) over F_p"}
+{"lib":"zym-1t","case":"gcd_z","params":{"size":"small","vars":3,"a_terms":12,"b_terms":12},"reps":10,"min_ms":0.019837,"median_ms":0.020318,"max_ms":0.020979,"checksum":"4","note":"gcd(G*P, G*Q) over Q"}
+{"lib":"zym-1t","case":"gcd_z","params":{"size":"medium","vars":3,"a_terms":34,"b_terms":33},"reps":5,"min_ms":0.047668,"median_ms":0.049362,"max_ms":0.050634,"checksum":"8","note":"gcd(G*P, G*Q) over Q"}
+{"lib":"zym-1t","case":"det_z","params":{"n":8},"reps":20,"min_ms":0.016881,"median_ms":0.018394,"max_ms":0.029575,"checksum":"33","note":"exact integer determinant"}
+{"lib":"zym-1t","case":"det_z","params":{"n":16},"reps":10,"min_ms":0.305158,"median_ms":0.466288,"max_ms":0.582504,"checksum":"65","note":"exact integer determinant"}
+{"lib":"zym-1t","case":"det_z","params":{"n":32},"reps":5,"min_ms":0.602160,"median_ms":0.625223,"max_ms":0.630042,"checksum":"129","note":"exact integer determinant"}
+{"lib":"zym-1t","case":"det_z","params":{"n":48},"reps":3,"min_ms":1.484190,"median_ms":1.491535,"max_ms":1.499879,"checksum":"193","note":"exact integer determinant"}
+{"lib":"zym-1t","case":"det_z","params":{"n":64},"reps":2,"min_ms":2.543782,"median_ms":2.586181,"max_ms":2.586181,"checksum":"257","note":"exact integer determinant"}
+{"lib":"zym-1t","case":"det_z","params":{"n":96},"reps":2,"min_ms":14.101231,"median_ms":14.208549,"max_ms":14.208549,"checksum":"385","note":"exact integer determinant"}
+{"lib":"zym-1t","case":"det_z","params":{"n":128},"reps":2,"min_ms":35.276238,"median_ms":36.050428,"max_ms":36.050428,"checksum":"513","note":"exact integer determinant"}
+{"lib":"zym-1t","case":"det_zp","params":{"n":64,"p":998244353},"reps":10,"min_ms":0.038081,"median_ms":0.038903,"max_ms":0.045575,"checksum":"800930696","note":"single-prime LU determinant (SIMD >= 128)"}
+{"lib":"zym-1t","case":"det_zp","params":{"n":128,"p":998244353},"reps":5,"min_ms":0.301481,"median_ms":0.326557,"max_ms":0.337608,"checksum":"730951634","note":"single-prime LU determinant (SIMD >= 128)"}
+{"lib":"zym-1t","case":"det_zp","params":{"n":256,"p":998244353},"reps":2,"min_ms":1.988418,"median_ms":2.846725,"max_ms":2.846725,"checksum":"30277929","note":"single-prime LU determinant (SIMD >= 128)"}
+{"lib":"zym-1t","case":"det_zp","params":{"n":512,"p":998244353},"reps":1,"min_ms":12.809648,"median_ms":12.809648,"max_ms":12.809648,"checksum":"245423229","note":"single-prime LU determinant (SIMD >= 128)"}
+{"lib":"zym-1t","case":"det_zp","params":{"n":1024,"p":998244353},"reps":1,"min_ms":91.815311,"median_ms":91.815311,"max_ms":91.815311,"checksum":"997104754","note":"single-prime LU determinant (SIMD >= 128)"}
+{"lib":"zym-1t","case":"solve_q","params":{"n":8,"rhs_cols":1},"reps":5,"min_ms":0.024525,"median_ms":0.025137,"max_ms":0.025398,"checksum":"true:59","note":"exact rational solve + certificate"}
+{"lib":"zym-1t","case":"solve_q","params":{"n":16,"rhs_cols":1},"reps":5,"min_ms":0.053590,"median_ms":0.054281,"max_ms":0.054992,"checksum":"true:126","note":"exact rational solve + certificate"}
+{"lib":"zym-1t","case":"solve_q","params":{"n":32,"rhs_cols":1},"reps":3,"min_ms":0.380748,"median_ms":0.391308,"max_ms":0.400125,"checksum":"true:255","note":"exact rational solve + certificate"}
+{"lib":"zym-1t","case":"solve_q","params":{"n":64,"rhs_cols":1},"reps":1,"min_ms":1.462370,"median_ms":1.462370,"max_ms":1.462370,"checksum":"true:512","note":"exact rational solve + certificate"}
+{"lib":"zym-1t","case":"solve_q_multi","params":{"n":16,"rhs_cols":16},"reps":5,"min_ms":0.170017,"median_ms":0.172661,"max_ms":0.183351,"checksum":"true:2027","note":"exact rational multi-RHS solve (multi-mod path)"}
+{"lib":"zym-1t","case":"solve_q_multi","params":{"n":32,"rhs_cols":32},"reps":3,"min_ms":1.644047,"median_ms":2.083185,"max_ms":2.686458,"checksum":"true:8166","note":"exact rational multi-RHS solve (multi-mod path)"}
+{"lib":"zym-1t","case":"solve_q_multi","params":{"n":64,"rhs_cols":64},"reps":1,"min_ms":19.120127,"median_ms":19.120127,"max_ms":19.120127,"checksum":"true:32764","note":"exact rational multi-RHS solve (multi-mod path)"}
+{"lib":"zym-1t","case":"rref_z","params":{"rows":32,"cols":32},"reps":5,"min_ms":0.010179,"median_ms":0.011251,"max_ms":0.012864,"checksum":"32:1","note":"exact RREF (den, rank) via FLINT thresholds"}
+{"lib":"zym-1t","case":"rref_z","params":{"rows":48,"cols":48},"reps":3,"min_ms":0.028513,"median_ms":0.029114,"max_ms":0.030387,"checksum":"48:1","note":"exact RREF (den, rank) via FLINT thresholds"}
+{"lib":"zym-1t","case":"rref_z","params":{"rows":32,"cols":48},"reps":5,"min_ms":1.030487,"median_ms":1.051155,"max_ms":1.065501,"checksum":"32:129","note":"exact RREF (den, rank) via FLINT thresholds"}
+{"lib":"zym-1t","case":"rank_z","params":{"rows":32,"cols":48},"reps":5,"min_ms":1.025137,"median_ms":1.037870,"max_ms":1.046677,"checksum":"32","note":"exact rank (fraction-free below min < 25, RREF above)"}
+{"lib":"zym-1t","case":"rank_z","params":{"rows":64,"cols":96},"reps":3,"min_ms":12.837611,"median_ms":13.095969,"max_ms":13.378085,"checksum":"64","note":"exact rank (fraction-free below min < 25, RREF above)"}
+{"lib":"zym-1t","case":"inv_z","params":{"n":16},"reps":5,"min_ms":0.175747,"median_ms":0.205772,"max_ms":0.263229,"checksum":"1962","note":"exact inverse A*X = den*I"}
+{"lib":"zym-1t","case":"inv_z","params":{"n":32},"reps":2,"min_ms":2.530196,"median_ms":3.308864,"max_ms":3.308864,"checksum":"8043","note":"exact inverse A*X = den*I"}
+{"lib":"zym-1t","case":"nullspace_z","params":{"rows":32,"cols":48},"reps":5,"min_ms":1.077835,"median_ms":1.087513,"max_ms":1.516712,"checksum":"16:528","note":"exact integer nullspace basis"}
+{"lib":"zym-1t","case":"nullspace_z","params":{"rows":32,"cols":64},"reps":5,"min_ms":2.243042,"median_ms":2.999650,"max_ms":3.390136,"checksum":"32:1056","note":"exact integer nullspace basis"}
+{"lib":"zym-1t","case":"squarefree_z","params":{"vars":2,"repeat":2},"reps":10,"min_ms":0.017303,"median_ms":0.017693,"max_ms":0.018264,"checksum":"2:2","note":"f=2*(x+y)^2*(y+1)"}
+{"lib":"zym-1t","case":"mna_ladder","params":{"nodes":20},"reps":5,"min_ms":1.766336,"median_ms":1.821107,"max_ms":2.528653,"checksum":"1:21:2","note":"sparse symbolic MNA (zym-only capability)"}
+{"lib":"zym-1t","case":"mna_ladder","params":{"nodes":50},"reps":2,"min_ms":16.918872,"median_ms":23.005292,"max_ms":23.005292,"checksum":"1:51:3","note":"sparse symbolic MNA (zym-only capability)"}
+{"lib":"zym-1t","case":"mna_ladder","params":{"nodes":100},"reps":1,"min_ms":143.243404,"median_ms":143.243404,"max_ms":143.243404,"checksum":"1:101:5","note":"sparse symbolic MNA (zym-only capability)"}
+{"lib":"zym-1t","case":"mna_ladder","params":{"nodes":200},"reps":1,"min_ms":1082.227147,"median_ms":1082.227147,"max_ms":1082.227147,"checksum":"1:201:10","note":"sparse symbolic MNA (zym-only capability)"}

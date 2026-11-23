@@ -1,0 +1,14 @@
+[package]
+name = "zym-factor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Zym factorization: Brown/Zippel modular multivariate GCD, Yun squarefree factorization, Hensel lifting"
+
+[dependencies]
+rayon.workspace = true
+zym-core = { path = "../zym-core" }
+zym-poly = { path = "../zym-poly" }
+malachite-nz.workspace = true
+malachite-base.workspace = true

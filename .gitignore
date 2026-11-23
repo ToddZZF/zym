@@ -1,0 +1,65 @@
+# Rust build artifacts (workspace + standalone benchmark harnesses)
+/target/
+benchmarks/symbolica_bench/target/
+**/*.rs.bk
+
+# Profiling & debug artifacts
+perf.data*
+callgrind.out.*
+flamegraph.svg
+
+# Python / harness caches
+__pycache__/
+*.py[cod]
+.venv/
+
+# Raw benchmark dumps (keep curated Markdown reports in docs/compare/)
+benchmarks/compare/results-*/logs/
+benchmarks/compare/results-*-isolated/
+benchmarks/compare/results-*/isolated/
+benchmarks/compare/results-*/perf/
+benchmarks/compare/results-*/callgrind/
+benchmarks/compare/results-*/memory/
+benchmarks/compare/results-*/**/*.log
+benchmarks/compare/results-*/**/*.run[0-9].jsonl
+
+# OS & editors
+.DS_Store
+.vscode/
+.idea/
+*.swp
+
+# ===== Additional ignores =====
+
+# Other standalone harness build dirs under benchmarks/
+benchmarks/**/target/
+
+# Rust profiling / coverage outputs
+*.profraw
+*.profdata
+*.callgrind
+*.dSYM/
+
+# AI agent intermediate artifacts (worktree snapshots, workflow runs/drafts)
+/.zcode/zv2/
+/.zcode/zv2-snippet-test/
+/.zcode/workflow-runs/
+/.zcode/workflow-drafts/
+/.claude/
+.aider*
+
+# Python tool caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+*.egg-info/
+
+# Editors / OS extras
+*.swo
+*~
+Thumbs.db
+
+# Local env / secrets
+.env
+.env.local

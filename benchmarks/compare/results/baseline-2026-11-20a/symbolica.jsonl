@@ -1,0 +1,13 @@
+{"lib":"symbolica","case":"fateman_z","params":{"d":8,"in_terms":495},"reps":5,"min_ms":0.137727,"median_ms":0.161932,"max_ms":0.353769,"checksum":"4845","note":"Symbolica integer polynomial multiply"}
+{"lib":"symbolica","case":"fateman_z","params":{"d":10,"in_terms":1001},"reps":5,"min_ms":0.456560,"median_ms":0.475796,"max_ms":0.871192,"checksum":"10626","note":"Symbolica integer polynomial multiply"}
+{"lib":"symbolica","case":"fateman_z","params":{"d":12,"in_terms":1820},"reps":2,"min_ms":2.090552,"median_ms":2.688476,"max_ms":2.688476,"checksum":"20475","note":"Symbolica integer polynomial multiply"}
+{"lib":"symbolica","case":"fateman_z","params":{"d":14,"in_terms":3060},"reps":2,"min_ms":4.062565,"median_ms":4.690002,"max_ms":4.690002,"checksum":"35960","note":"Symbolica integer polynomial multiply"}
+{"lib":"symbolica","case":"fateman_zp","params":{"d":10,"p":998244353,"in_terms":1001},"reps":5,"min_ms":0.795400,"median_ms":0.830917,"max_ms":2.279915,"checksum":"10626","note":"Symbolica finite-field polynomial multiply"}
+{"lib":"symbolica","case":"fateman_zp","params":{"d":15,"p":998244353,"in_terms":3876},"reps":5,"min_ms":11.124646,"median_ms":11.248345,"max_ms":16.753374,"checksum":"46376","note":"Symbolica finite-field polynomial multiply"}
+{"lib":"symbolica","case":"fateman_zp","params":{"d":20,"p":998244353,"in_terms":10626},"reps":2,"min_ms":699.132051,"median_ms":708.950614,"max_ms":708.950614,"checksum":"135751","note":"Symbolica finite-field polynomial multiply"}
+{"lib":"symbolica","case":"univar_mul_z","params":{"len":100},"reps":10,"min_ms":0.004999,"median_ms":0.005140,"max_ms":0.006262,"checksum":"199","note":"Symbolica univariate integer multiply"}
+{"lib":"symbolica","case":"univar_mul_z","params":{"len":500},"reps":10,"min_ms":0.071172,"median_ms":0.072164,"max_ms":0.073266,"checksum":"999","note":"Symbolica univariate integer multiply"}
+{"lib":"symbolica","case":"univar_mul_z","params":{"len":2000},"reps":3,"min_ms":1.098886,"median_ms":1.159779,"max_ms":1.175138,"checksum":"3999","note":"Symbolica univariate integer multiply"}
+{"lib":"symbolica","case":"sparse_mul_zp","params":{"vars":3,"terms":1000,"p":998244353},"reps":5,"min_ms":114.179917,"median_ms":118.977320,"max_ms":135.600845,"checksum":"982338","note":"Symbolica sparse finite-field multiply"}
+{"lib":"symbolica","case":"gcd_z","params":{"size":"medium","vars":3,"a_terms":34,"b_terms":33},"reps":5,"min_ms":0.044583,"median_ms":0.046747,"max_ms":0.050124,"checksum":"8","note":"Symbolica integer GCD"}
+{"lib":"symbolica","case":"gcd_zp","params":{"size":"medium","vars":3,"p":998244353,"a_terms":34,"b_terms":33},"reps":5,"min_ms":0.031108,"median_ms":0.032430,"max_ms":0.037259,"checksum":"8","note":"Symbolica finite-field GCD"}

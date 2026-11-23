@@ -1,0 +1,17 @@
+[package]
+name = "p45-simplipy-h2h"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+zym-core = { path = "../../crates/zym-core" }
+zym-rules = { path = "../../crates/zym-rules" }
+simplipy-core = { path = "/home/todd/Code/simplipy" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

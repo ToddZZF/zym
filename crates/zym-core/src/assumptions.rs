@@ -1,0 +1,1142 @@
+//! Mathematical assumptions and a conservative three-valued query engine.
+//!
+//! * [`Assumptions`] packs `REAL`/`COMPLEX`/`INTEGER`/... bits into a `u32`.
+//!   The bits are stored in the upper part of [`SymbolData`](crate::SymbolData)
+//!   attributes (see `SymbolAttributes::ASSUMPTION_SHIFT`), which keeps the
+//!   five existing symmetry bits untouched.
+//! * [`Arena::ask`] answers a [`Predicate`] with [`Tri::True`], [`Tri::False`]
+//!   or [`Tri::Unknown`]. The propagation is deliberately conservative:
+//!   `Unknown` is never conflated with `True`.
+//! * All traversals use an explicit heap stack.
+
+use std::collections::HashMap;
+
+use crate::arena::{Arena, RegionKind};
+use crate::coeff::Coeff8;
+use crate::node::{ConstId, ExprId, ExtKind, FunKind, Op};
+use crate::symbol::SymbolId;
+
+/// Mathematical assumptions recorded on a symbol.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Assumptions(pub u32);
+
+impl Assumptions {
+    pub const NONE: Self = Self(0);
+    pub const REAL: Self = Self(1 << 0);
+    pub const COMPLEX: Self = Self(1 << 1);
+    pub const INTEGER: Self = Self(1 << 2);
+    pub const RATIONAL: Self = Self(1 << 3);
+    pub const POSITIVE: Self = Self(1 << 4);
+    pub const NONNEGATIVE: Self = Self(1 << 5);
+    pub const NEGATIVE: Self = Self(1 << 6);
+    pub const NONPOSITIVE: Self = Self(1 << 7);
+    pub const NONZERO: Self = Self(1 << 8);
+    pub const FINITE: Self = Self(1 << 9);
+    pub const EVEN: Self = Self(1 << 10);
+    pub const ODD: Self = Self(1 << 11);
+
+    /// Union of every representable assumption bit.
+    pub const ALL: Self = Self((1 << 12) - 1);
+
+    #[inline(always)]
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    #[inline(always)]
+    pub const fn intersects(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
+
+    /// Implication closure plus contradiction detection.
+    ///
+    /// Returns the closed set, or an [`AssumptionError`] when the request is
+    /// contradictory (for example `POSITIVE | NEGATIVE` or `EVEN | ODD`).
+    pub fn closed(self) -> Result<Self, AssumptionError> {
+        let raw = Self(self.0 & Self::ALL.0);
+        let mut a = raw.0;
+        // Implications are iterated to a fixed point; the longest chain
+        // (ODD -> INTEGER -> RATIONAL -> REAL -> COMPLEX) is four steps.
+        loop {
+            let before = a;
+            if a & Self::POSITIVE.0 != 0 {
+                a |= Self::NONNEGATIVE.0 | Self::NONZERO.0 | Self::REAL.0 | Self::FINITE.0;
+            }
+            if a & Self::NEGATIVE.0 != 0 {
+                a |= Self::NONPOSITIVE.0 | Self::NONZERO.0 | Self::REAL.0 | Self::FINITE.0;
+            }
+            if a & (Self::EVEN.0 | Self::ODD.0) != 0 {
+                a |= Self::INTEGER.0;
+            }
+            if a & Self::INTEGER.0 != 0 {
+                a |= Self::RATIONAL.0 | Self::REAL.0 | Self::FINITE.0;
+            }
+            if a & Self::RATIONAL.0 != 0 {
+                a |= Self::REAL.0 | Self::FINITE.0;
+            }
+            if a & (Self::REAL.0 | Self::NONNEGATIVE.0 | Self::NONPOSITIVE.0) != 0 {
+                a |= Self::COMPLEX.0 | Self::FINITE.0;
+            }
+            if a == before {
+                break;
+            }
+        }
+        let closed = Self(a);
+
+        let positive = closed.contains(Self::POSITIVE);
+        let negative = closed.contains(Self::NEGATIVE);
+        let nonneg = closed.contains(Self::NONNEGATIVE);
+        let nonpos = closed.contains(Self::NONPOSITIVE);
+        let nonzero = closed.contains(Self::NONZERO);
+        if positive && negative {
+            return Err(AssumptionError::PositiveAndNegative);
+        }
+        if positive && nonpos {
+            return Err(AssumptionError::PositiveAndNonPositive);
+        }
+        if negative && nonneg {
+            return Err(AssumptionError::NegativeAndNonNegative);
+        }
+        if nonzero && nonneg && nonpos {
+            return Err(AssumptionError::NonZeroAndBothNonSigns);
+        }
+        if closed.contains(Self::EVEN) && closed.contains(Self::ODD) {
+            return Err(AssumptionError::EvenAndOdd);
+        }
+        Ok(closed)
+    }
+}
+
+impl std::ops::BitOr for Assumptions {
+    type Output = Self;
+    #[inline(always)]
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl std::ops::BitOrAssign for Assumptions {
+    #[inline(always)]
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+impl std::fmt::Debug for Assumptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const NAMES: [(&str, u32); 12] = [
+            ("real", Assumptions::REAL.0),
+            ("complex", Assumptions::COMPLEX.0),
+            ("integer", Assumptions::INTEGER.0),
+            ("rational", Assumptions::RATIONAL.0),
+            ("positive", Assumptions::POSITIVE.0),
+            ("nonnegative", Assumptions::NONNEGATIVE.0),
+            ("negative", Assumptions::NEGATIVE.0),
+            ("nonpositive", Assumptions::NONPOSITIVE.0),
+            ("nonzero", Assumptions::NONZERO.0),
+            ("finite", Assumptions::FINITE.0),
+            ("even", Assumptions::EVEN.0),
+            ("odd", Assumptions::ODD.0),
+        ];
+        let mut first = true;
+        for (name, bit) in NAMES {
+            if self.0 & bit != 0 {
+                if !first {
+                    f.write_str(" | ")?;
+                }
+                f.write_str(name)?;
+                first = false;
+            }
+        }
+        if first {
+            f.write_str("none")?;
+        }
+        Ok(())
+    }
+}
+
+/// Contradiction detected while closing an assumption set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssumptionError {
+    PositiveAndNegative,
+    PositiveAndNonPositive,
+    NegativeAndNonNegative,
+    NonZeroAndBothNonSigns,
+    EvenAndOdd,
+}
+
+impl std::fmt::Display for AssumptionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let msg = match self {
+            Self::PositiveAndNegative => "positive and negative are contradictory",
+            Self::PositiveAndNonPositive => "positive and nonpositive are contradictory",
+            Self::NegativeAndNonNegative => "negative and nonnegative are contradictory",
+            Self::NonZeroAndBothNonSigns => {
+                "nonzero with both nonnegative and nonpositive implies zero"
+            }
+            Self::EvenAndOdd => "even and odd are contradictory",
+        };
+        f.write_str(msg)
+    }
+}
+
+impl std::error::Error for AssumptionError {}
+
+/// Predicate accepted by [`Arena::ask`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Predicate {
+    Real = 0,
+    Complex = 1,
+    Integer = 2,
+    Rational = 3,
+    Positive = 4,
+    NonNegative = 5,
+    Negative = 6,
+    NonPositive = 7,
+    NonZero = 8,
+    Finite = 9,
+    Even = 10,
+    Odd = 11,
+}
+
+impl Predicate {
+    pub const ALL: [Predicate; 12] = [
+        Self::Real,
+        Self::Complex,
+        Self::Integer,
+        Self::Rational,
+        Self::Positive,
+        Self::NonNegative,
+        Self::Negative,
+        Self::NonPositive,
+        Self::NonZero,
+        Self::Finite,
+        Self::Even,
+        Self::Odd,
+    ];
+
+    #[inline(always)]
+    pub const fn bit(self) -> u16 {
+        1 << (self as u16)
+    }
+
+    #[inline(always)]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Real => "real",
+            Self::Complex => "complex",
+            Self::Integer => "integer",
+            Self::Rational => "rational",
+            Self::Positive => "positive",
+            Self::NonNegative => "nonnegative",
+            Self::Negative => "negative",
+            Self::NonPositive => "nonpositive",
+            Self::NonZero => "nonzero",
+            Self::Finite => "finite",
+            Self::Even => "even",
+            Self::Odd => "odd",
+        }
+    }
+}
+
+/// Three-valued truth value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Tri {
+    True,
+    False,
+    Unknown,
+}
+
+impl Tri {
+    #[inline(always)]
+    pub const fn is_true(self) -> bool {
+        matches!(self, Self::True)
+    }
+
+    #[inline(always)]
+    pub const fn is_false(self) -> bool {
+        matches!(self, Self::False)
+    }
+
+    #[inline(always)]
+    pub const fn is_unknown(self) -> bool {
+        matches!(self, Self::Unknown)
+    }
+
+    /// SymPy-style `not`: `Unknown` stays `Unknown`.
+    #[inline(always)]
+    pub const fn not(self) -> Self {
+        match self {
+            Self::True => Self::False,
+            Self::False => Self::True,
+            Self::Unknown => Self::Unknown,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::False, _) | (_, Self::False) => Self::False,
+            (Self::True, Self::True) => Self::True,
+            _ => Self::Unknown,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn or(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::True, _) | (_, Self::True) => Self::True,
+            (Self::False, Self::False) => Self::False,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Known-true and known-false predicate masks for one node.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Facts {
+    pub(crate) yes: u16,
+    pub(crate) no: u16,
+}
+
+impl Facts {
+    #[inline(always)]
+    fn set_true(&mut self, p: Predicate) {
+        self.yes |= p.bit();
+        self.no &= !p.bit();
+    }
+
+    #[inline(always)]
+    fn set_false(&mut self, p: Predicate) {
+        self.no |= p.bit();
+        self.yes &= !p.bit();
+    }
+
+    #[inline(always)]
+    fn is_true(&self, p: Predicate) -> bool {
+        self.yes & p.bit() != 0
+    }
+
+    #[inline(always)]
+    fn is_false(&self, p: Predicate) -> bool {
+        self.no & p.bit() != 0
+    }
+
+    /// A number atom: real, complex and finite.
+    fn number_atom() -> Self {
+        let mut f = Self::default();
+        f.set_true(Predicate::Real);
+        f.set_true(Predicate::Complex);
+        f.set_true(Predicate::Finite);
+        f
+    }
+
+    fn from_assumptions(a: Assumptions) -> Self {
+        // Assumption and predicate bits share the same numbering.
+        Self {
+            yes: (a.0 & Assumptions::ALL.0) as u16,
+            no: 0,
+        }
+    }
+}
+
+fn facts_zero() -> Facts {
+    let mut f = Facts::number_atom();
+    f.set_true(Predicate::Integer);
+    f.set_true(Predicate::Rational);
+    f.set_true(Predicate::NonNegative);
+    f.set_true(Predicate::NonPositive);
+    f.set_true(Predicate::Even);
+    f.set_false(Predicate::NonZero);
+    f.set_false(Predicate::Positive);
+    f.set_false(Predicate::Negative);
+    f.set_false(Predicate::Odd);
+    f
+}
+
+fn facts_one() -> Facts {
+    let mut f = Facts::number_atom();
+    f.set_true(Predicate::Integer);
+    f.set_true(Predicate::Rational);
+    f.set_true(Predicate::Positive);
+    f.set_true(Predicate::NonNegative);
+    f.set_true(Predicate::NonZero);
+    f.set_true(Predicate::Odd);
+    f.set_false(Predicate::Negative);
+    f.set_false(Predicate::NonPositive);
+    f.set_false(Predicate::Even);
+    f
+}
+
+/// Facts of an exact integer coefficient.
+fn facts_int(arena: &Arena, c: Coeff8) -> Facts {
+    let mut f = Facts::number_atom();
+    f.set_true(Predicate::Integer);
+    f.set_true(Predicate::Rational);
+    let (positive, negative, is_zero) = match c.as_small_int() {
+        Some(v) => (v > 0, v < 0, v == 0),
+        None => {
+            let big = arena.big_of_coeff(c);
+            (c.is_positive(big), c.is_negative(big), false)
+        }
+    };
+    if is_zero {
+        return facts_zero();
+    }
+    if positive {
+        f.set_true(Predicate::Positive);
+        f.set_true(Predicate::NonNegative);
+        f.set_true(Predicate::NonZero);
+        f.set_false(Predicate::Negative);
+        f.set_false(Predicate::NonPositive);
+    } else if negative {
+        f.set_true(Predicate::Negative);
+        f.set_true(Predicate::NonPositive);
+        f.set_true(Predicate::NonZero);
+        f.set_false(Predicate::Positive);
+        f.set_false(Predicate::NonNegative);
+    } else {
+        // A big integer with an unknown sign cannot happen (coefficients are
+        // always signed), but stay conservative if it does.
+        f.set_true(Predicate::NonZero);
+    }
+    if let Some(v) = c.as_small_int() {
+        if v % 2 == 0 {
+            f.set_true(Predicate::Even);
+            f.set_false(Predicate::Odd);
+        } else {
+            f.set_true(Predicate::Odd);
+            f.set_false(Predicate::Even);
+        }
+    }
+    f
+}
+
+/// Facts of an exact rational coefficient (`Rat` leaves are non-integers).
+fn facts_rat(arena: &Arena, c: Coeff8) -> Facts {
+    let mut f = Facts::number_atom();
+    f.set_true(Predicate::Rational);
+    f.set_true(Predicate::NonZero);
+    f.set_false(Predicate::Integer);
+    f.set_false(Predicate::Even);
+    f.set_false(Predicate::Odd);
+    let big = arena.big_of_coeff(c);
+    if c.is_positive(big) {
+        f.set_true(Predicate::Positive);
+        f.set_true(Predicate::NonNegative);
+        f.set_false(Predicate::Negative);
+        f.set_false(Predicate::NonPositive);
+    } else if c.is_negative(big) {
+        f.set_true(Predicate::Negative);
+        f.set_true(Predicate::NonPositive);
+        f.set_false(Predicate::Positive);
+        f.set_false(Predicate::NonNegative);
+    }
+    f
+}
+
+fn facts_const(id: ConstId) -> Facts {
+    match id {
+        ConstId::Pi
+        | ConstId::E
+        | ConstId::EulerGamma
+        | ConstId::Catalan
+        | ConstId::GoldenRatio => {
+            let mut f = Facts::number_atom();
+            f.set_true(Predicate::Positive);
+            f.set_true(Predicate::NonNegative);
+            f.set_true(Predicate::NonZero);
+            f.set_false(Predicate::Negative);
+            f.set_false(Predicate::NonPositive);
+            f
+        }
+        ConstId::I => {
+            let mut f = Facts::default();
+            f.set_true(Predicate::Complex);
+            f.set_true(Predicate::Finite);
+            f.set_true(Predicate::NonZero);
+            f.set_false(Predicate::Real);
+            f.set_false(Predicate::Integer);
+            f.set_false(Predicate::Rational);
+            f.set_false(Predicate::Positive);
+            f.set_false(Predicate::Negative);
+            f.set_false(Predicate::NonNegative);
+            f.set_false(Predicate::NonPositive);
+            f.set_false(Predicate::Even);
+            f.set_false(Predicate::Odd);
+            f
+        }
+        ConstId::Infinity => {
+            let mut f = Facts::default();
+            f.set_true(Predicate::Positive);
+            f.set_true(Predicate::NonNegative);
+            f.set_true(Predicate::NonZero);
+            f.set_false(Predicate::Finite);
+            f.set_false(Predicate::Negative);
+            f.set_false(Predicate::NonPositive);
+            f.set_false(Predicate::Integer);
+            f.set_false(Predicate::Rational);
+            f.set_false(Predicate::Even);
+            f.set_false(Predicate::Odd);
+            f
+        }
+        ConstId::NegInfinity => {
+            let mut f = Facts::default();
+            f.set_true(Predicate::Negative);
+            f.set_true(Predicate::NonPositive);
+            f.set_true(Predicate::NonZero);
+            f.set_false(Predicate::Finite);
+            f.set_false(Predicate::Positive);
+            f.set_false(Predicate::NonNegative);
+            f.set_false(Predicate::Integer);
+            f.set_false(Predicate::Rational);
+            f.set_false(Predicate::Even);
+            f.set_false(Predicate::Odd);
+            f
+        }
+        ConstId::NaN => {
+            let mut f = Facts::default();
+            f.set_false(Predicate::Finite);
+            f
+        }
+    }
+}
+
+fn facts_float(v: f64) -> Facts {
+    // A float literal is a real value, but whether it happens to equal an
+    // integer/rational is representation dependent (Float(2.0) is integral),
+    // so those predicates stay Unknown.
+    let mut f = Facts::number_atom();
+    if v.is_nan() {
+        let mut f = Facts::default();
+        f.set_false(Predicate::Finite);
+        return f;
+    }
+    if !v.is_finite() {
+        f.set_false(Predicate::Finite);
+        f.set_true(Predicate::NonZero);
+        if v == f64::INFINITY {
+            f.set_true(Predicate::Positive);
+            f.set_true(Predicate::NonNegative);
+        } else {
+            f.set_true(Predicate::Negative);
+            f.set_true(Predicate::NonPositive);
+        }
+        return f;
+    }
+    if v == 0.0 {
+        f.set_true(Predicate::NonNegative);
+        f.set_true(Predicate::NonPositive);
+        f.set_false(Predicate::NonZero);
+    } else {
+        f.set_true(Predicate::NonZero);
+        if v > 0.0 {
+            f.set_true(Predicate::Positive);
+            f.set_true(Predicate::NonNegative);
+            f.set_false(Predicate::Negative);
+            f.set_false(Predicate::NonPositive);
+        } else {
+            f.set_true(Predicate::Negative);
+            f.set_true(Predicate::NonPositive);
+            f.set_false(Predicate::Positive);
+            f.set_false(Predicate::NonNegative);
+        }
+    }
+    f
+}
+
+fn facts_add(children: &[Facts]) -> Facts {
+    if children.is_empty() {
+        return facts_zero();
+    }
+    let mut f = Facts::default();
+    let all = |p: Predicate| children.iter().all(|c| c.is_true(p));
+    let any = |p: Predicate| children.iter().any(|c| c.is_true(p));
+    let any_false = |p: Predicate| children.iter().any(|c| c.is_false(p));
+
+    if all(Predicate::Real) {
+        f.set_true(Predicate::Real);
+        f.set_true(Predicate::Complex);
+    } else if any_false(Predicate::Complex) {
+        f.set_false(Predicate::Real);
+        f.set_false(Predicate::Complex);
+    }
+    if all(Predicate::Integer) {
+        f.set_true(Predicate::Integer);
+        f.set_true(Predicate::Rational);
+    } else if any_false(Predicate::Integer) {
+        f.set_false(Predicate::Integer);
+    }
+    if all(Predicate::Rational) {
+        f.set_true(Predicate::Rational);
+    } else if any_false(Predicate::Rational) {
+        f.set_false(Predicate::Rational);
+    }
+    if all(Predicate::Finite) {
+        f.set_true(Predicate::Finite);
+    } else if any_false(Predicate::Finite) {
+        f.set_false(Predicate::Finite);
+    }
+    if all(Predicate::NonNegative) {
+        f.set_true(Predicate::NonNegative);
+        if any(Predicate::Positive) {
+            f.set_true(Predicate::Positive);
+            f.set_true(Predicate::NonZero);
+        }
+    }
+    if all(Predicate::NonPositive) {
+        f.set_true(Predicate::NonPositive);
+        if any(Predicate::Negative) {
+            f.set_true(Predicate::Negative);
+            f.set_true(Predicate::NonZero);
+        }
+    }
+    if all(Predicate::Integer) {
+        let mut known = true;
+        let mut odd = 0usize;
+        for c in children {
+            if c.is_true(Predicate::Even) {
+                // contributes 0 mod 2
+            } else if c.is_true(Predicate::Odd) {
+                odd += 1;
+            } else {
+                known = false;
+                break;
+            }
+        }
+        if known {
+            if odd % 2 == 0 {
+                f.set_true(Predicate::Even);
+                f.set_false(Predicate::Odd);
+            } else {
+                f.set_true(Predicate::Odd);
+                f.set_false(Predicate::Even);
+            }
+        }
+    }
+    f
+}
+
+fn facts_mul(children: &[Facts]) -> Facts {
+    if children.is_empty() {
+        return facts_one();
+    }
+    let mut f = Facts::default();
+    let all = |p: Predicate| children.iter().all(|c| c.is_true(p));
+    let any = |p: Predicate| children.iter().any(|c| c.is_true(p));
+    let any_false = |p: Predicate| children.iter().any(|c| c.is_false(p));
+
+    if all(Predicate::Complex) {
+        f.set_true(Predicate::Complex);
+    } else if any_false(Predicate::Complex) {
+        f.set_false(Predicate::Complex);
+    }
+    if all(Predicate::Real) {
+        f.set_true(Predicate::Real);
+        f.set_true(Predicate::Complex);
+    }
+    if all(Predicate::Integer) {
+        f.set_true(Predicate::Integer);
+        f.set_true(Predicate::Rational);
+    } else if any_false(Predicate::Integer) {
+        f.set_false(Predicate::Integer);
+    }
+    if all(Predicate::Rational) {
+        f.set_true(Predicate::Rational);
+    }
+    if all(Predicate::Finite) {
+        f.set_true(Predicate::Finite);
+    } else if any_false(Predicate::Finite) {
+        f.set_false(Predicate::Finite);
+    }
+    if all(Predicate::NonZero) {
+        f.set_true(Predicate::NonZero);
+    }
+    if any_false(Predicate::NonZero) {
+        f.set_false(Predicate::NonZero);
+        f.set_false(Predicate::Positive);
+        f.set_false(Predicate::Negative);
+        return f;
+    }
+
+    let n = children.len();
+    let pos = children
+        .iter()
+        .filter(|c| c.is_true(Predicate::Positive))
+        .count();
+    let neg = children
+        .iter()
+        .filter(|c| c.is_true(Predicate::Negative))
+        .count();
+    let nonneg = children
+        .iter()
+        .filter(|c| c.is_true(Predicate::NonNegative))
+        .count();
+    let nonpos = children
+        .iter()
+        .filter(|c| c.is_true(Predicate::NonPositive))
+        .count();
+
+    if pos == n {
+        f.set_true(Predicate::Positive);
+        f.set_true(Predicate::NonNegative);
+        f.set_true(Predicate::NonZero);
+    } else if pos + neg == n {
+        if neg % 2 == 0 {
+            f.set_true(Predicate::Positive);
+            f.set_true(Predicate::NonNegative);
+            f.set_true(Predicate::NonZero);
+        } else {
+            f.set_true(Predicate::Negative);
+            f.set_true(Predicate::NonPositive);
+            f.set_true(Predicate::NonZero);
+        }
+    } else if nonneg == n {
+        f.set_true(Predicate::NonNegative);
+        if any(Predicate::Positive) && all(Predicate::NonZero) {
+            f.set_true(Predicate::Positive);
+            f.set_true(Predicate::NonZero);
+        }
+    } else if nonpos == n {
+        if neg % 2 == 0 {
+            f.set_true(Predicate::NonNegative);
+        } else {
+            f.set_true(Predicate::NonPositive);
+            if pos + neg == n {
+                f.set_true(Predicate::Negative);
+            }
+        }
+    }
+
+    if all(Predicate::Odd) {
+        f.set_true(Predicate::Odd);
+        f.set_false(Predicate::Even);
+    } else if all(Predicate::Integer) && any(Predicate::Even) {
+        f.set_true(Predicate::Even);
+        f.set_false(Predicate::Odd);
+    }
+    f
+}
+
+/// Integer value of a `Zero`/`Int` leaf, if it fits in `i128`.
+fn int_leaf(arena: &Arena, id: ExprId) -> Option<i128> {
+    match arena.op(id) {
+        Op::Zero => Some(0),
+        Op::Int => {
+            let c = arena.coeff_of(id)?;
+            if let Some(v) = c.as_small_int() {
+                Some(v as i128)
+            } else {
+                let big = arena.big_of_coeff(c);
+                c.to_i64(big).map(|v| v as i128)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn facts_pow(arena: &Arena, exp: ExprId, bf: Facts, ef: Facts) -> Facts {
+    let mut f = Facts::default();
+    let exponent = int_leaf(arena, exp);
+
+    if exponent == Some(0) {
+        return facts_one();
+    }
+
+    if bf.is_true(Predicate::Complex) {
+        f.set_true(Predicate::Complex);
+    } else if bf.is_false(Predicate::Complex) {
+        f.set_false(Predicate::Complex);
+    }
+    if bf.is_true(Predicate::Real) && ef.is_true(Predicate::Integer) {
+        f.set_true(Predicate::Real);
+    }
+    let exponent_nonneg =
+        ef.is_true(Predicate::NonNegative) || exponent.map(|k| k >= 0).unwrap_or(false);
+    // A nonzero value stays nonzero under a nonnegative exponent; a negative
+    // exponent is only safe when the base is finite (`1/oo = 0`).
+    if bf.is_true(Predicate::NonZero)
+        && (exponent_nonneg || (bf.is_true(Predicate::Finite) && ef.is_true(Predicate::Finite)))
+    {
+        f.set_true(Predicate::NonZero);
+    }
+    if bf.is_true(Predicate::Positive) && ef.is_true(Predicate::Real) {
+        // `oo^(-1) = 0`, so positivity of the result needs either a finite
+        // base or a nonnegative exponent.
+        if bf.is_true(Predicate::Finite) || exponent_nonneg {
+            f.set_true(Predicate::Positive);
+            f.set_true(Predicate::NonNegative);
+            f.set_true(Predicate::NonZero);
+        }
+        f.set_true(Predicate::Real);
+        f.set_true(Predicate::Complex);
+        if bf.is_true(Predicate::Finite) && ef.is_true(Predicate::Finite) {
+            f.set_true(Predicate::Finite);
+        }
+    }
+    if bf.is_true(Predicate::Finite) && ef.is_true(Predicate::Integer) {
+        let safe_positive = exponent.map(|k| k > 0).unwrap_or(true);
+        if safe_positive || bf.is_true(Predicate::NonZero) {
+            f.set_true(Predicate::Finite);
+        }
+    }
+
+    match exponent {
+        Some(k) if k > 0 => {
+            if bf.is_true(Predicate::Integer) {
+                f.set_true(Predicate::Integer);
+                f.set_true(Predicate::Rational);
+            } else if bf.is_true(Predicate::Rational) {
+                f.set_true(Predicate::Rational);
+            }
+            if k % 2 == 0 {
+                if bf.is_true(Predicate::Real) {
+                    f.set_true(Predicate::NonNegative);
+                    f.set_true(Predicate::Real);
+                    if bf.is_true(Predicate::NonZero) {
+                        f.set_true(Predicate::Positive);
+                    }
+                }
+            } else if bf.is_true(Predicate::Negative) {
+                f.set_true(Predicate::Negative);
+            }
+            if bf.is_true(Predicate::Even) {
+                f.set_true(Predicate::Even);
+                f.set_false(Predicate::Odd);
+            } else if bf.is_true(Predicate::Odd) && k % 2 == 1 {
+                f.set_true(Predicate::Odd);
+                f.set_false(Predicate::Even);
+            }
+        }
+        Some(k) if k < 0 => {
+            if bf.is_true(Predicate::Rational) {
+                f.set_true(Predicate::Rational);
+            }
+            if k % 2 == 0 && bf.is_true(Predicate::Real) && bf.is_true(Predicate::NonZero) {
+                f.set_true(Predicate::Positive);
+            }
+            if k % 2 != 0 && bf.is_true(Predicate::Negative) {
+                f.set_true(Predicate::Negative);
+            }
+        }
+        _ => {
+            // Symbolic exponent.
+            if ef.is_true(Predicate::Integer) {
+                if bf.is_true(Predicate::Integer) && ef.is_true(Predicate::NonNegative) {
+                    f.set_true(Predicate::Integer);
+                    f.set_true(Predicate::Rational);
+                } else if bf.is_true(Predicate::Rational) {
+                    f.set_true(Predicate::Rational);
+                }
+            }
+            if ef.is_true(Predicate::Even) && bf.is_true(Predicate::Real) {
+                f.set_true(Predicate::NonNegative);
+                if bf.is_true(Predicate::NonZero) {
+                    f.set_true(Predicate::Positive);
+                }
+            }
+            if ef.is_true(Predicate::Odd) {
+                if bf.is_true(Predicate::Positive) {
+                    f.set_true(Predicate::Positive);
+                } else if bf.is_true(Predicate::Negative) {
+                    f.set_true(Predicate::Negative);
+                }
+            }
+            if ef.is_true(Predicate::NonNegative) && bf.is_true(Predicate::NonNegative) {
+                f.set_true(Predicate::NonNegative);
+            }
+        }
+    }
+    f
+}
+
+fn facts_fun(arena: &Arena, id: ExprId, arg: Facts) -> Facts {
+    let Some(kind) = arena.fun_kind(id) else {
+        return Facts::default();
+    };
+    let mut f = Facts::default();
+    let real_arg = arg.is_true(Predicate::Real);
+    let finite_arg = arg.is_true(Predicate::Finite);
+    match kind {
+        FunKind::Sin | FunKind::Cos => {
+            if real_arg {
+                f.set_true(Predicate::Real);
+                f.set_true(Predicate::Complex);
+                if finite_arg {
+                    f.set_true(Predicate::Finite);
+                }
+            }
+        }
+        FunKind::Tan | FunKind::Cot | FunKind::Sec | FunKind::Csc => {
+            if real_arg {
+                f.set_true(Predicate::Real);
+                f.set_true(Predicate::Complex);
+            }
+        }
+        FunKind::Sinh | FunKind::Tanh => {
+            if real_arg {
+                f.set_true(Predicate::Real);
+                f.set_true(Predicate::Complex);
+                if finite_arg {
+                    f.set_true(Predicate::Finite);
+                }
+            }
+        }
+        FunKind::Cosh => {
+            if real_arg {
+                f.set_true(Predicate::Real);
+                f.set_true(Predicate::Complex);
+                f.set_true(Predicate::Positive);
+                f.set_true(Predicate::NonNegative);
+                f.set_true(Predicate::NonZero);
+                if finite_arg {
+                    f.set_true(Predicate::Finite);
+                }
+            }
+        }
+        FunKind::Exp => {
+            if real_arg {
+                f.set_true(Predicate::Real);
+                f.set_true(Predicate::Positive);
+                f.set_true(Predicate::NonNegative);
+                f.set_true(Predicate::NonZero);
+                f.set_true(Predicate::Complex);
+                if finite_arg {
+                    f.set_true(Predicate::Finite);
+                }
+            } else if arg.is_true(Predicate::Complex) {
+                f.set_true(Predicate::Complex);
+                f.set_true(Predicate::NonZero);
+            }
+        }
+        FunKind::Log => {
+            if arg.is_true(Predicate::Positive) {
+                f.set_true(Predicate::Real);
+                f.set_true(Predicate::Complex);
+                if finite_arg {
+                    f.set_true(Predicate::Finite);
+                }
+            } else if arg.is_true(Predicate::Complex) {
+                f.set_true(Predicate::Complex);
+            }
+        }
+        FunKind::Sqrt => {
+            if arg.is_true(Predicate::NonNegative) {
+                f.set_true(Predicate::NonNegative);
+                f.set_true(Predicate::Real);
+                f.set_true(Predicate::Complex);
+                if finite_arg {
+                    f.set_true(Predicate::Finite);
+                }
+                if arg.is_true(Predicate::Positive) {
+                    f.set_true(Predicate::Positive);
+                }
+            } else if arg.is_true(Predicate::Negative) {
+                f.set_true(Predicate::Complex);
+                f.set_false(Predicate::Real);
+            } else if arg.is_true(Predicate::Complex) {
+                f.set_true(Predicate::Complex);
+            }
+        }
+        FunKind::Abs => {
+            f.set_true(Predicate::Real);
+            f.set_true(Predicate::Complex);
+            f.set_true(Predicate::NonNegative);
+            if arg.is_true(Predicate::NonZero) {
+                f.set_true(Predicate::Positive);
+            }
+            if finite_arg {
+                f.set_true(Predicate::Finite);
+            }
+        }
+        FunKind::Asin => {
+            if real_arg {
+                f.set_true(Predicate::Complex);
+                if finite_arg {
+                    f.set_true(Predicate::Finite);
+                }
+            }
+        }
+        FunKind::Atan => {
+            if real_arg {
+                f.set_true(Predicate::Real);
+                f.set_true(Predicate::Complex);
+                if finite_arg {
+                    f.set_true(Predicate::Finite);
+                }
+            }
+        }
+    }
+    f
+}
+
+fn facts_ext(
+    arena: &Arena,
+    id: ExprId,
+    ext: crate::node::ExtNode,
+    memo: &HashMap<ExprId, Facts>,
+) -> Facts {
+    match ext.kind {
+        ExtKind::Const => match ConstId::from_u16(ext.sub) {
+            Some(c) => facts_const(c),
+            None => Facts::default(),
+        },
+        ExtKind::Float => facts_float(f64::from_bits(ext.aux_u64())),
+        ExtKind::Complex => {
+            let mut f = Facts::default();
+            f.set_true(Predicate::Complex);
+            let children = arena.children_of(id);
+            if children.len() >= 2 {
+                let re_finite = memo
+                    .get(&children[0])
+                    .map(|c| c.is_true(Predicate::Finite))
+                    .unwrap_or(false);
+                let im_finite = memo
+                    .get(&children[1])
+                    .map(|c| c.is_true(Predicate::Finite))
+                    .unwrap_or(false);
+                if re_finite && im_finite {
+                    f.set_true(Predicate::Finite);
+                }
+                let im = children[1];
+                let im_zero = if let Some(v) = arena.float_value(im) {
+                    v == 0.0
+                } else if let Some(c) = arena.coeff_of(im) {
+                    let region = if im.is_scratch() {
+                        RegionKind::Scratch
+                    } else {
+                        RegionKind::Base
+                    };
+                    arena.coeff_is_zero(region, c)
+                } else {
+                    false
+                };
+                if im_zero {
+                    f.set_true(Predicate::Real);
+                } else {
+                    f.set_false(Predicate::Real);
+                }
+            }
+            f
+        }
+        ExtKind::Relation | ExtKind::Set | ExtKind::Logic | ExtKind::Order => {
+            let mut f = Facts::default();
+            for p in Predicate::ALL {
+                f.set_false(p);
+            }
+            f
+        }
+        ExtKind::Special => {
+            let mut f = Facts::default();
+            f.set_true(Predicate::Complex);
+            f
+        }
+        _ => Facts::default(),
+    }
+}
+
+impl Arena {
+    /// Registers a symbol with implication-closed mathematical assumptions.
+    ///
+    /// Panics when the requested set is contradictory; attributes are
+    /// immutable after first registration.
+    pub fn symbol_with_assumptions(&self, name: &str, assumptions: Assumptions) -> SymbolId {
+        self.symbols.intern_with_assumptions(name, assumptions)
+    }
+
+    /// Assumptions recorded for a symbol (already implication-closed).
+    #[inline]
+    pub fn symbol_assumptions(&self, id: SymbolId) -> Assumptions {
+        self.symbols.assumptions(id)
+    }
+
+    /// Conservative three-valued query.
+    ///
+    /// The subtree is traversed once with an explicit post-order stack; every
+    /// node computes a pair of known-true/known-false predicate masks.
+    pub fn ask(&self, expr: ExprId, pred: Predicate) -> Tri {
+        let facts = self.facts_of(expr);
+        if facts.is_true(pred) {
+            Tri::True
+        } else if facts.is_false(pred) {
+            Tri::False
+        } else {
+            Tri::Unknown
+        }
+    }
+
+    /// Full fact cache for a subtree (internal; used by `refine` and tests).
+    pub(crate) fn facts_of(&self, expr: ExprId) -> Facts {
+        let mut memo: HashMap<ExprId, Facts> = HashMap::new();
+        let mut stack: Vec<(ExprId, usize)> = vec![(expr, 0)];
+        while let Some(&(id, next)) = stack.last() {
+            let children = self.children_of(id);
+            if next < children.len() {
+                stack.last_mut().expect("non-empty").1 += 1;
+                let c = children[next];
+                if c != id && !memo.contains_key(&c) {
+                    stack.push((c, 0));
+                }
+                continue;
+            }
+            stack.pop();
+            let facts = self.compute_facts(id, &memo);
+            memo.insert(id, facts);
+        }
+        memo.get(&expr).copied().unwrap_or_default()
+    }
+
+    fn compute_facts(&self, id: ExprId, memo: &HashMap<ExprId, Facts>) -> Facts {
+        let node = self.node(id);
+        match node.op() {
+            Op::Zero => facts_zero(),
+            Op::Int => {
+                let c = self.coeff_of(id).expect("integer leaf");
+                facts_int(self, c)
+            }
+            Op::Rat => {
+                let c = self.coeff_of(id).expect("rational leaf");
+                facts_rat(self, c)
+            }
+            Op::Sym => Facts::from_assumptions(self.symbols.assumptions(SymbolId(node.payload))),
+            Op::Add => {
+                let facts: Vec<Facts> = self
+                    .children_of(id)
+                    .iter()
+                    .map(|c| memo.get(c).copied().unwrap_or_default())
+                    .collect();
+                facts_add(&facts)
+            }
+            Op::Mul => {
+                let facts: Vec<Facts> = self
+                    .children_of(id)
+                    .iter()
+                    .map(|c| memo.get(c).copied().unwrap_or_default())
+                    .collect();
+                facts_mul(&facts)
+            }
+            Op::Pow => {
+                let ch = self.children_of(id);
+                if ch.len() != 2 {
+                    return Facts::default();
+                }
+                let bf = memo.get(&ch[0]).copied().unwrap_or_default();
+                let ef = memo.get(&ch[1]).copied().unwrap_or_default();
+                facts_pow(self, ch[1], bf, ef)
+            }
+            Op::Fun => {
+                let ch = self.children_of(id);
+                let arg = ch
+                    .first()
+                    .and_then(|c| memo.get(c).copied())
+                    .unwrap_or_default();
+                facts_fun(self, id, arg)
+            }
+            Op::Ext => match self.ext_of(id) {
+                Some(ext) => facts_ext(self, id, ext, memo),
+                None => Facts::default(),
+            },
+        }
+    }
+}

@@ -1,0 +1,26 @@
+{"lib": "flint", "case": "det_z", "params": {"n": 8}, "reps": 20, "min_ms": 0.002094, "median_ms": 0.002189, "max_ms": 0.006161, "checksum": "33", "note": "FLINT fmpz_mat det"}
+{"lib": "flint", "case": "det_z", "params": {"n": 16}, "reps": 10, "min_ms": 0.033813, "median_ms": 0.034425, "max_ms": 0.063979, "checksum": "65", "note": "FLINT fmpz_mat det"}
+{"lib": "flint", "case": "det_z", "params": {"n": 32}, "reps": 5, "min_ms": 0.172091, "median_ms": 0.179023, "max_ms": 0.20973, "checksum": "129", "note": "FLINT fmpz_mat det"}
+{"lib": "flint", "case": "det_z", "params": {"n": 48}, "reps": 3, "min_ms": 0.645841, "median_ms": 0.651872, "max_ms": 0.679033, "checksum": "193", "note": "FLINT fmpz_mat det"}
+{"lib": "flint", "case": "det_z", "params": {"n": 64}, "reps": 2, "min_ms": 1.25778, "median_ms": 1.306957, "max_ms": 1.356133, "checksum": "257", "note": "FLINT fmpz_mat det"}
+{"lib": "flint", "case": "det_z", "params": {"n": 96}, "reps": 1, "min_ms": 3.47228, "median_ms": 3.47228, "max_ms": 3.47228, "checksum": "385", "note": "FLINT fmpz_mat det"}
+{"lib": "flint", "case": "det_z", "params": {"n": 128}, "reps": 1, "min_ms": 7.220593, "median_ms": 7.220593, "max_ms": 7.220593, "checksum": "513", "note": "FLINT fmpz_mat det"}
+{"lib": "flint", "case": "det_zp", "params": {"n": 64, "p": 998244353}, "reps": 10, "min_ms": 0.07532, "median_ms": 0.075902, "max_ms": 0.089266, "checksum": "800930696", "note": "FLINT nmod_mat det"}
+{"lib": "flint", "case": "det_zp", "params": {"n": 128, "p": 998244353}, "reps": 5, "min_ms": 0.481005, "median_ms": 0.496855, "max_ms": 0.55317, "checksum": "730951634", "note": "FLINT nmod_mat det"}
+{"lib": "flint", "case": "det_zp", "params": {"n": 256, "p": 998244353}, "reps": 2, "min_ms": 3.661141, "median_ms": 3.691492, "max_ms": 3.721843, "checksum": "30277929", "note": "FLINT nmod_mat det"}
+{"lib": "flint", "case": "det_zp", "params": {"n": 512, "p": 998244353}, "reps": 1, "min_ms": 29.809851, "median_ms": 29.809851, "max_ms": 29.809851, "checksum": "245423229", "note": "FLINT nmod_mat det"}
+{"lib": "flint", "case": "det_zp", "params": {"n": 1024, "p": 998244353}, "reps": 1, "min_ms": 218.299359, "median_ms": 218.299359, "max_ms": 218.299359, "checksum": "997104754", "note": "FLINT nmod_mat det"}
+{"lib": "flint", "case": "solve_q", "params": {"n": 8, "rhs_cols": 1}, "reps": 5, "min_ms": 0.007624, "median_ms": 0.012123, "max_ms": 0.02688, "checksum": "true:59", "note": "FLINT fmpz_mat solve (fmpq)"}
+{"lib": "flint", "case": "solve_q", "params": {"n": 16, "rhs_cols": 1}, "reps": 5, "min_ms": 0.076302, "median_ms": 0.081892, "max_ms": 0.098884, "checksum": "true:126", "note": "FLINT fmpz_mat solve (fmpq)"}
+{"lib": "flint", "case": "solve_q", "params": {"n": 32, "rhs_cols": 1}, "reps": 3, "min_ms": 0.308825, "median_ms": 0.313343, "max_ms": 0.329743, "checksum": "true:255", "note": "FLINT fmpz_mat solve (fmpq)"}
+{"lib": "flint", "case": "solve_q", "params": {"n": 64, "rhs_cols": 1}, "reps": 1, "min_ms": 1.610687, "median_ms": 1.610687, "max_ms": 1.610687, "checksum": "true:512", "note": "FLINT fmpz_mat solve (fmpq)"}
+{"lib": "flint", "case": "solve_q_multi", "params": {"n": 16, "rhs_cols": 16}, "reps": 5, "min_ms": 0.530267, "median_ms": 0.564329, "max_ms": 0.660288, "checksum": "true:2027", "note": "FLINT fmpz_mat multi-RHS solve (fmpq)"}
+{"lib": "flint", "case": "solve_q_multi", "params": {"n": 32, "rhs_cols": 32}, "reps": 3, "min_ms": 4.937115, "median_ms": 6.270216, "max_ms": 6.918633, "checksum": "true:8166", "note": "FLINT fmpz_mat multi-RHS solve (fmpq)"}
+{"lib": "flint", "case": "solve_q_multi", "params": {"n": 64, "rhs_cols": 64}, "reps": 1, "min_ms": 62.564214, "median_ms": 62.564214, "max_ms": 62.564214, "checksum": "true:32764", "note": "FLINT fmpz_mat multi-RHS solve (fmpq)"}
+{"lib": "flint", "case": "fateman_zp", "params": {"d": 10, "p": 998244353, "in_terms": 1001}, "reps": 5, "min_ms": 1.421302, "median_ms": 2.023, "max_ms": 2.626672, "checksum": "10626", "note": "FLINT nmod_mpoly multiply"}
+{"lib": "flint", "case": "fateman_zp", "params": {"d": 15, "p": 998244353, "in_terms": 3876}, "reps": 3, "min_ms": 23.048264, "median_ms": 23.140554, "max_ms": 23.382444, "checksum": "46376", "note": "FLINT nmod_mpoly multiply"}
+{"lib": "flint", "case": "fateman_zp", "params": {"d": 20, "p": 998244353, "in_terms": 10626}, "reps": 2, "min_ms": 171.147352, "median_ms": 179.261555, "max_ms": 187.375758, "checksum": "135751", "note": "FLINT nmod_mpoly multiply"}
+{"lib": "flint", "case": "fateman_z", "params": {"d": 8, "in_terms": 495}, "reps": 5, "min_ms": 0.165357, "median_ms": 0.187719, "max_ms": 0.275512, "checksum": "4845", "note": "FLINT fmpz_mpoly multiply"}
+{"lib": "flint", "case": "fateman_z", "params": {"d": 10, "in_terms": 1001}, "reps": 3, "min_ms": 0.803644, "median_ms": 0.87125, "max_ms": 0.910843, "checksum": "10626", "note": "FLINT fmpz_mpoly multiply"}
+{"lib": "flint", "case": "fateman_z", "params": {"d": 12, "in_terms": 1820}, "reps": 2, "min_ms": 1.944565, "median_ms": 2.332391, "max_ms": 2.720217, "checksum": "20475", "note": "FLINT fmpz_mpoly multiply"}
+{"lib": "flint", "case": "fateman_z", "params": {"d": 14, "in_terms": 3060}, "reps": 1, "min_ms": 5.593287, "median_ms": 5.593287, "max_ms": 5.593287, "checksum": "35960", "note": "FLINT fmpz_mpoly multiply"}

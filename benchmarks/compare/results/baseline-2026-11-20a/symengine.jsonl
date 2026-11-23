@@ -1,0 +1,23 @@
+{"lib": "symengine", "case": "bigint_mul", "params": {"bits": 1024}, "reps": 10, "min_ms": 0.000521, "median_ms": 0.000621, "max_ms": 0.001603, "checksum": "2047", "note": "SymEngine Integer"}
+{"lib": "symengine", "case": "bigint_mul", "params": {"bits": 16384}, "reps": 5, "min_ms": 0.011071, "median_ms": 0.013144, "max_ms": 0.016751, "checksum": "32767", "note": "SymEngine Integer"}
+{"lib": "symengine", "case": "bigint_mul", "params": {"bits": 131072}, "reps": 2, "min_ms": 0.219789, "median_ms": 0.22046, "max_ms": 0.221131, "checksum": "262143", "note": "SymEngine Integer"}
+{"lib": "symengine", "case": "bigint_gcd", "params": {"bits": 1024}, "skipped": "SymEngine Python bindings do not expose gcd"}
+{"lib": "symengine", "case": "expr_build_sum", "params": {"terms": 256}, "reps": 10, "min_ms": 0.053059, "median_ms": 0.065862, "max_ms": 0.078456, "checksum": "256", "note": "SymEngine Add over prebuilt terms"}
+{"lib": "symengine", "case": "expr_build_sum", "params": {"terms": 2048}, "reps": 2, "min_ms": 0.437104, "median_ms": 0.730691, "max_ms": 1.024277, "checksum": "2048", "note": "SymEngine Add over prebuilt terms"}
+{"lib": "symengine", "case": "expr_build_sum", "params": {"terms": 8192}, "reps": 1, "min_ms": 1.726293, "median_ms": 1.726293, "max_ms": 1.726293, "checksum": "8192", "note": "SymEngine Add over prebuilt terms"}
+{"lib": "symengine", "case": "fateman_z", "params": {"d": 8, "in_terms": 495}, "reps": 2, "min_ms": 63.955558, "median_ms": 66.871426, "max_ms": 69.787295, "checksum": "4845", "note": "SymEngine expand"}
+{"lib": "symengine", "case": "fateman_z", "params": {"d": 10, "in_terms": 1001}, "reps": 1, "min_ms": 445.455983, "median_ms": 445.455983, "max_ms": 445.455983, "checksum": "10626", "note": "SymEngine expand"}
+{"lib": "symengine", "case": "fateman_z", "params": {"d": 12, "in_terms": 1820}, "reps": 1, "min_ms": 2256.872441, "median_ms": 2256.872441, "max_ms": 2256.872441, "checksum": "20475", "note": "SymEngine expand"}
+{"lib": "symengine", "case": "det_z", "params": {"n": 8}, "reps": 10, "min_ms": 0.044192, "median_ms": 0.045424, "max_ms": 0.054872, "checksum": "33", "note": "SymEngine DenseMatrix.det"}
+{"lib": "symengine", "case": "det_z", "params": {"n": 16}, "reps": 5, "min_ms": 0.520919, "median_ms": 0.531659, "max_ms": 0.577103, "checksum": "65", "note": "SymEngine DenseMatrix.det"}
+{"lib": "symengine", "case": "det_z", "params": {"n": 32}, "reps": 2, "min_ms": 5.397219, "median_ms": 5.43819, "max_ms": 5.479161, "checksum": "129", "note": "SymEngine DenseMatrix.det"}
+{"lib": "symengine", "case": "det_z", "params": {"n": 48}, "reps": 1, "min_ms": 20.952014, "median_ms": 20.952014, "max_ms": 20.952014, "checksum": "193", "note": "SymEngine DenseMatrix.det"}
+{"lib": "symengine", "case": "solve_q", "params": {"n": 8, "rhs_cols": 1}, "reps": 2, "min_ms": 0.089918, "median_ms": 0.095944, "max_ms": 0.10197, "checksum": "true:59", "note": "SymEngine solve"}
+{"lib": "symengine", "case": "solve_q", "params": {"n": 16, "rhs_cols": 1}, "reps": 2, "min_ms": 1.013978, "median_ms": 1.078638, "max_ms": 1.143299, "checksum": "true:126", "note": "SymEngine solve"}
+{"lib": "symengine", "case": "solve_q", "params": {"n": 32, "rhs_cols": 1}, "reps": 1, "min_ms": 13.907968, "median_ms": 13.907968, "max_ms": 13.907968, "checksum": "true:255", "note": "SymEngine solve"}
+{"lib": "symengine", "case": "solve_q", "params": {"n": 64, "rhs_cols": 1}, "reps": 1, "min_ms": 229.040591, "median_ms": 229.040591, "max_ms": 229.040591, "checksum": "true:512", "note": "SymEngine solve"}
+{"lib": "symengine", "case": "inv_z", "params": {"n": 16}, "reps": 1, "min_ms": 5.247157, "median_ms": 5.247157, "max_ms": 5.247157, "checksum": "1962", "note": "SymEngine inverse"}
+{"lib": "symengine", "case": "inv_z", "params": {"n": 32}, "reps": 1, "min_ms": 84.985721, "median_ms": 84.985721, "max_ms": 84.985721, "checksum": "8043", "note": "SymEngine inverse"}
+{"lib": "symengine", "case": "det_z", "params": {"n": 64}, "reps": 1, "min_ms": 65.027952, "median_ms": 65.027952, "max_ms": 65.027952, "checksum": "257", "note": "SymEngine DenseMatrix.det"}
+{"lib": "symengine", "case": "det_z", "params": {"n": 96}, "reps": 1, "min_ms": 235.057944, "median_ms": 235.057944, "max_ms": 235.057944, "checksum": "385", "note": "SymEngine DenseMatrix.det"}
+{"lib": "symengine", "case": "det_z", "params": {"n": 128}, "reps": 1, "min_ms": 625.982028, "median_ms": 625.982028, "max_ms": 625.982028, "checksum": "513", "note": "SymEngine DenseMatrix.det"}

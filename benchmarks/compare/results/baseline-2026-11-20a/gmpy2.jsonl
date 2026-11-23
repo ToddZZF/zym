@@ -1,0 +1,6 @@
+{"lib": "gmpy2", "case": "bigint_mul", "params": {"bits": 1024}, "reps": 20, "min_ms": 0.00018, "median_ms": 0.000221, "max_ms": 0.001222, "checksum": "2047", "note": "GMP mpz multiply"}
+{"lib": "gmpy2", "case": "bigint_mul", "params": {"bits": 16384}, "reps": 10, "min_ms": 0.011822, "median_ms": 0.013421, "max_ms": 0.014487, "checksum": "32767", "note": "GMP mpz multiply"}
+{"lib": "gmpy2", "case": "bigint_mul", "params": {"bits": 131072}, "reps": 5, "min_ms": 0.189804, "median_ms": 0.201094, "max_ms": 0.22556, "checksum": "262143", "note": "GMP mpz multiply"}
+{"lib": "gmpy2", "case": "bigint_gcd", "params": {"bits": 1024}, "reps": 20, "min_ms": 0.000561, "median_ms": 0.000591, "max_ms": 0.002595, "checksum": "1", "note": "GMP gcd"}
+{"lib": "gmpy2", "case": "bigint_gcd", "params": {"bits": 16384}, "reps": 10, "min_ms": 0.002945, "median_ms": 0.003005, "max_ms": 0.004017, "checksum": "1", "note": "GMP gcd"}
+{"lib": "gmpy2", "case": "bigint_gcd", "params": {"bits": 65536}, "reps": 5, "min_ms": 0.010559, "median_ms": 0.01072, "max_ms": 0.011332, "checksum": "3", "note": "GMP gcd"}

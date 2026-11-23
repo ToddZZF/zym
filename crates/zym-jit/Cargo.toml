@@ -1,0 +1,35 @@
+[package]
+name = "zym-jit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Zym JIT: Flat SSA IR, global CSE/CPE, liveness slot reuse, SIMD and WGSL evaluation of symbolic DAGs"
+
+[features]
+# `gpu` links the wgpu-backed Tier-2 dispatch. It is disabled on wasm32 via
+# `--no-default-features` because `zym-gpu` currently needs a native wgpu
+# surface; shader *text* emission still works without it.
+default = ["gpu", "linalg"]
+gpu = ["dep:zym-gpu", "dep:wgpu"]
+linalg = ["dep:zym-linalg"]
+# Optional native code generation backend. The Cranelift crates are not part
+# of the offline registry cache, so the feature links a clean stub instead of
+# adding unavailable dependencies; offline builds never see it.
+cranelift = []
+
+[dependencies]
+bytemuck.workspace = true
+hashbrown.workspace = true
+smallvec.workspace = true
+wide.workspace = true
+rayon.workspace = true
+zym-core = { path = "../zym-core" }
+zym-poly = { path = "../zym-poly" }
+zym-gpu = { path = "../zym-gpu", optional = true }
+zym-linalg = { path = "../zym-linalg", optional = true }
+wgpu = { workspace = true, optional = true }
+
+[dev-dependencies]
+naga.workspace = true
+pollster.workspace = true

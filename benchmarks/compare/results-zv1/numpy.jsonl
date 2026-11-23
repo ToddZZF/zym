@@ -1,0 +1,43 @@
+{"lib": "numpy", "case": "jit_eval_medium", "params": {"phase": "compile", "tier": "cpu"}, "reps": 5, "min_ms": 2.008476, "median_ms": 2.141253, "max_ms": 3.748762, "checksum": "instrs=na;slots=na;backend=sympy-lambdify-numpy", "note": "SymPy lambdify(modules='numpy') + NumPy"}
+{"lib": "numpy", "case": "jit_eval_medium", "params": {"phase": "eval", "n_pts": 1024, "tier": "cpu"}, "reps": 20, "min_ms": 0.055143, "median_ms": 0.056285, "max_ms": 0.10223, "checksum": "s=1.682834098755e+04;v0=1.308610096114e+01;vlast=1.658757990122e+01", "note": "NumPy vectorized lambdify evaluation"}
+{"lib": "numpy", "case": "jit_eval_medium", "params": {"phase": "eval", "n_pts": 65536, "tier": "cpu"}, "reps": 10, "min_ms": 2.685234, "median_ms": 2.813214, "max_ms": 3.215111, "checksum": "s=1.082855915118e+06;v0=1.308610096114e+01;vlast=1.649099809897e+01", "note": "NumPy vectorized lambdify evaluation"}
+{"lib": "numpy", "case": "jit_eval_medium", "params": {"phase": "eval", "n_pts": 1000000, "tier": "cpu"}, "reps": 3, "min_ms": 63.929277, "median_ms": 65.80192, "max_ms": 65.929197, "checksum": "s=1.652434704709e+07;v0=1.308610096114e+01;vlast=1.697486552499e+01", "note": "NumPy vectorized lambdify evaluation"}
+{"lib": "numpy", "case": "jit_eval_large_dag", "params": {"phase": "compile", "variant": "default"}, "reps": 3, "min_ms": 9.671391, "median_ms": 9.90155, "max_ms": 11.380968, "checksum": "instrs=na;slots=na;backend=sympy-lambdify-numpy", "note": "SymPy lambdify(modules='numpy') of the shared-pair DAG"}
+{"lib": "numpy", "case": "jit_eval_large_dag", "params": {"phase": "eval", "n_pts": 65536, "tier": "cpu"}, "reps": 5, "min_ms": 27.731696, "median_ms": 28.278661, "max_ms": 29.88556, "checksum": "s=1.503026712991e+09;v0=1.608679487000e+04;vlast=2.226190058142e+04", "note": "NumPy vectorized lambdify on ~1,000 ops"}
+{"lib": "numpy", "case": "jit_bode_50stage", "params": {"phase": "solve", "nodes": 50}, "reps": 3, "min_ms": 281.097028, "median_ms": 295.920683, "max_ms": 296.019514, "checksum": "num_terms=1;den_terms=51;primes=na", "note": "SymPy tridiagonal determinant recurrence"}
+{"lib": "numpy", "case": "jit_bode_50stage", "params": {"phase": "sweep", "n_freq": 100000}, "reps": 5, "min_ms": 3.039435, "median_ms": 3.307963, "max_ms": 3.609394, "checksum": "re0=-2.216374596955e-04;im0=-1.226214468965e-04;rem=-1.074864926178e-115;imm=-5.846603375242e-116;rel=-1.233123506333e-290;iml=-1.942951260672e-294;magsum=3.160004592829e-01", "note": "NumPy np.polyval over complex128 (Horner)"}
+{"lib": "numpy", "case": "jit_bode_50stage", "params": {"phase": "end2end", "n_freq": 100000}, "reps": 1, "min_ms": 49.198116, "median_ms": 49.198116, "max_ms": 49.198116, "checksum": "re0=-2.216374596955e-04;im0=-1.226214468965e-04;rem=-1.074864926178e-115;imm=-5.846603375242e-116;rel=-1.233123506333e-290;iml=-1.942951260672e-294;magsum=3.160004592829e-01", "note": "SymPy recurrence + NumPy np.polyval"}
+{"lib": "numpy", "case": "numerical_roots", "params": {"variant": "deg10", "p": 0}, "reps": 5, "min_ms": 0.028142, "median_ms": 0.033412, "max_ms": 0.06475, "checksum": "n=10;sre=3;sabs=8.85063869001;sim=0;sabsim=9.85322989648;maxres=4.12313813155e-13", "note": "NumPy np.roots (companion eigenvalues); maxres in double"}
+{"lib": "numpy", "case": "numerical_roots", "params": {"variant": "deg20", "p": 0}, "reps": 5, "min_ms": 0.072926, "median_ms": 0.074999, "max_ms": 0.104283, "checksum": "n=20;sre=2.47024622979e-15;sabs=16.7646646949;sim=0;sabsim=16.7646646949;maxres=6.18874764768e-08", "note": "NumPy np.roots (companion eigenvalues); maxres in double; the catalog's <1e-10 gate is unreachable in f64 on this fixture (p'(sqrt5)~3.2e6)"}
+{"lib": "numpy", "case": "factor_fp", "params": {"variant": "deg20_p998244353", "p": 998244353}, "skipped": "NumPy has no exact polynomial factorisation over GF(p)"}
+{"lib": "numpy", "case": "factor_fp", "params": {"variant": "deg40_p998244353", "p": 998244353}, "skipped": "NumPy has no exact polynomial factorisation over GF(p)"}
+{"lib": "numpy", "case": "factor_fp", "params": {"variant": "deg20_p65537", "p": 65537}, "skipped": "NumPy has no exact polynomial factorisation over GF(p)"}
+{"lib": "numpy", "case": "factor_fp", "params": {"variant": "deg40_p65537", "p": 65537}, "skipped": "NumPy has no exact polynomial factorisation over GF(p)"}
+{"lib": "numpy", "case": "factor_z", "params": {"variant": "cyclotomic_24", "p": 0}, "skipped": "NumPy has no exact polynomial factorisation over Z"}
+{"lib": "numpy", "case": "factor_z", "params": {"variant": "non_monic_prod", "p": 0}, "skipped": "NumPy has no exact polynomial factorisation over Z"}
+{"lib": "numpy", "case": "factor_z", "params": {"variant": "swinnerton_dyer_s3", "p": 0}, "skipped": "NumPy has no exact polynomial factorisation over Z"}
+{"lib": "numpy", "case": "factor_z", "params": {"variant": "swinnerton_dyer_s4", "p": 0}, "skipped": "NumPy has no exact polynomial factorisation over Z"}
+{"lib": "numpy", "case": "factor_mpoly", "params": {"variant": "bivar_deg6", "p": 0}, "skipped": "NumPy has no exact multivariate polynomial factorisation"}
+{"lib": "numpy", "case": "factor_mpoly", "params": {"variant": "trivar_lcc", "p": 0}, "skipped": "NumPy has no exact multivariate polynomial factorisation"}
+{"lib": "numpy", "case": "resultant_z", "params": {"variant": "univar_deg8", "p": 0}, "skipped": "NumPy has no exact polynomial resultant (floating-point linear algebra cannot produce the exact integer checksum)"}
+{"lib": "numpy", "case": "resultant_z", "params": {"variant": "bivar_deg5", "p": 0}, "skipped": "NumPy has no exact polynomial resultant (floating-point linear algebra cannot produce the exact integer checksum)"}
+{"lib": "numpy", "case": "discriminant_z", "params": {"variant": "deg6", "p": 0}, "skipped": "NumPy has no exact polynomial discriminant"}
+{"lib": "numpy", "case": "discriminant_z", "params": {"variant": "deg8", "p": 0}, "skipped": "NumPy has no exact polynomial discriminant"}
+{"lib": "numpy", "case": "isolate_real_roots", "params": {"variant": "wilkinson_8", "p": 0}, "skipped": "NumPy has no isolating real-root API (np.roots returns approximate complex roots without intervals)"}
+{"lib": "numpy", "case": "isolate_real_roots", "params": {"variant": "quintic", "p": 0}, "skipped": "NumPy has no isolating real-root API (np.roots returns approximate complex roots without intervals)"}
+{"lib": "numpy", "case": "isolate_real_roots", "params": {"variant": "deg12_mixed", "p": 0}, "skipped": "NumPy has no isolating real-root API (np.roots returns approximate complex roots without intervals)"}
+{"lib": "numpy", "case": "solve_poly_higher", "params": {"variant": "cubic", "p": 0}, "skipped": "NumPy has no symbolic solver (np.roots is numeric only)"}
+{"lib": "numpy", "case": "solve_poly_higher", "params": {"variant": "quartic_factorable", "p": 0}, "skipped": "NumPy has no symbolic solver (np.roots is numeric only)"}
+{"lib": "numpy", "case": "solve_poly_higher", "params": {"variant": "quartic_irreducible", "p": 0}, "skipped": "NumPy has no symbolic solver (np.roots is numeric only)"}
+{"lib": "numpy", "case": "solve_inequality", "params": {"variant": "quad_x2_lt_4", "p": 0}, "skipped": "NumPy has no inequality/set solver"}
+{"lib": "numpy", "case": "solve_inequality", "params": {"variant": "product", "p": 0}, "skipped": "NumPy has no inequality/set solver"}
+{"lib": "numpy", "case": "solve_inequality", "params": {"variant": "quintic", "p": 0}, "skipped": "NumPy has no inequality/set solver"}
+{"lib": "numpy", "case": "rules_factor_expr", "params": {"variant": "x12_minus_1", "p": 0}, "skipped": "NumPy has no expression factor()"}
+{"lib": "numpy", "case": "rules_factor_expr", "params": {"variant": "xy_squared_diff", "p": 0}, "skipped": "NumPy has no expression factor()"}
+{"lib": "numpy", "case": "rules_apart", "params": {"variant": "a1", "p": 0}, "skipped": "NumPy has no partial-fraction API"}
+{"lib": "numpy", "case": "rules_apart", "params": {"variant": "a2", "p": 0}, "skipped": "NumPy has no partial-fraction API"}
+{"lib": "numpy", "case": "rules_collect", "params": {"variant": "three_var_50", "p": 0}, "skipped": "NumPy has no expression collector"}
+{"lib": "numpy", "case": "rules_together", "params": {"variant": "four_terms", "p": 0}, "skipped": "NumPy has no rational-function rewriting API"}
+{"lib": "numpy", "case": "rules_refine", "params": {"variant": "pos", "p": 0}, "skipped": "NumPy has no assumptions/refine layer"}
+{"lib": "numpy", "case": "rules_refine", "params": {"variant": "neg_x", "p": 0}, "skipped": "NumPy has no assumptions/refine layer"}
+{"lib": "numpy", "case": "rules_refine", "params": {"variant": "neg_y", "p": 0}, "skipped": "NumPy has no assumptions/refine layer"}

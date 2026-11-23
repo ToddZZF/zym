@@ -1,0 +1,3 @@
+FLAG	gate-regression-g07	gate_regression	G07 fateman_z {"d":10,"in_terms":1001}: current ratio 0.9503 vs p42 0.7516 (p42 isolated zym + p42 full ref); >15% slower but still passing
+FLAG	case-regression-jit-eval-large-dag-phase-compile-variant-nocpe-zym-1t	case_regression	full-suite zym-1t jit_eval_large_dag {"phase":"compile","variant":"nocpe"}: current=0.129972 ms baseline=0.098704 ms ratio=1.3168 > 1.15
+FLAG	mcase-regression-jit-eval-medium-n-pts-65536-phase-eval-tier-gpu-f32-zym	case_regression	isolated zym jit_eval_medium {"n_pts":65536,"phase":"eval","tier":"gpu-f32"}: current=2.403854 ms (best of 5) baseline=1.947054 ms ratio=1.2346 > 1.15

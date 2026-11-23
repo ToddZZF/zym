@@ -1,0 +1,719 @@
+//! `trigsimp` fast-path pattern table and the `simplify` front end.
+//!
+//! The 45 patterns mirror SymPy's `_trigpats()` division / add / identity /
+//! artifact tables (`docs/research/06-sympy.md` §4.2.2). Division patterns are
+//! order-sensitive and use an exponent-counting fast path before the generic
+//! structural matchers. The final candidate is chosen by [`Measure`] with the
+//! original expression first on ties, and `simplify` applies SymPy's
+//! `ratio = 1.7` inflation guard.
+
+use zym_core::{Arena, ExprId, FunKind, Op};
+
+use crate::ac_matcher::expr_eq;
+use crate::cost::Measure;
+use crate::engine::{simplify_ground, simplify_local, Rewriter, RuleCtx, RuleDb};
+use crate::trig::fu::{
+    call, fun_arg, int_coeff, is_trig_fun, neg, pow_int, rebuild_product, split_coeff,
+    split_signed, tr10i_rule,
+};
+
+/// SymPy `simplify` inflation guard.
+pub const SIMPLIFY_RATIO: f64 = 1.7;
+
+/// Number of fast patterns in [`FAST_PATTERN_NAMES`].
+pub const FAST_PATTERN_COUNT: usize = 45;
+
+/// Names of the 45 patterns, in evaluation order.
+pub const FAST_PATTERN_NAMES: [&str; FAST_PATTERN_COUNT] = [
+    // 0..8: division (order-sensitive)
+    "sin^a/cos^a -> tan^a",
+    "cos^a/sin^a -> cot^a",
+    "1/cos -> sec",
+    "1/sin -> csc",
+    "sin^2/cos^2 -> tan^2",
+    "cos^2/sin^2 -> cot^2",
+    "sin^3/cos^3 -> tan^3",
+    "cos^3/sin^3 -> cot^3",
+    "sin^a*csc^a -> 1",
+    // 9..15
+    "cos^a*sec^a -> 1",
+    "tan^a*cot^a -> 1",
+    "tan^a/sec^a -> sin^a",
+    "cot^a/csc^a -> cos^a",
+    "tan^a*cos^a -> sin^a",
+    "cot^a*sin^a -> cos^a",
+    // 15..30: identity / add
+    "sin^2+cos^2 -> 1",
+    "1-sin^2 -> cos^2",
+    "1-cos^2 -> sin^2",
+    "1+tan^2 -> sec^2",
+    "1+cot^2 -> csc^2",
+    "sec^2-1 -> tan^2",
+    "csc^2-1 -> cot^2",
+    "sec^2-tan^2 -> 1",
+    "csc^2-cot^2 -> 1",
+    "cos^2-sin^2 -> cos(2x)",
+    "sin^2-cos^2 -> -cos(2x)",
+    "2*sin*cos -> sin(2x)",
+    "1+cos(2x) -> 2cos^2(x)",
+    "1-cos(2x) -> 2sin^2(x)",
+    "1+sin(2x) -> (sin x+cos x)^2",
+    // 30..39: angle addition
+    "sin cos + cos sin -> sin(a+b)",
+    "sin cos - cos sin -> sin(a-b)",
+    "cos cos - sin sin -> cos(a+b)",
+    "cos cos + sin sin -> cos(a-b)",
+    "tan a+tan b -> sin(a+b)/(cos a cos b)",
+    "tan a-tan b -> sin(a-b)/(cos a cos b)",
+    "cot x+tan x -> 2/sin(2x)",
+    "cot x-tan x -> 2cot(2x)",
+    "sec^a/tan^a -> csc^a",
+    "csc^a/cot^a -> sec^a",
+    // 40..44: artifacts
+    "A - A cos^2 -> A sin^2",
+    "A - A sin^2 -> A cos^2",
+    "A - A cos^-2 -> -A tan^2",
+    "A - A sin^-2 -> -A cot^2",
+    "A cos^2 - A -> -A sin^2",
+];
+
+fn trig_pow(ctx: &RuleCtx<'_>, kind: FunKind, arg: ExprId, e: i64) -> ExprId {
+    let f = call(ctx, kind, arg);
+    if e == 1 {
+        f
+    } else {
+        ctx.arena.pow(ctx.region, f, ctx.arena.int(ctx.region, e))
+    }
+}
+
+fn product_entries(
+    ctx: &RuleCtx<'_>,
+    id: ExprId,
+) -> Option<(Option<ExprId>, Vec<(FunKind, ExprId, i64)>)> {
+    let (coeff, factors) = split_coeff(ctx.arena, id);
+    let mut entries = Vec::with_capacity(factors.len());
+    for f in factors {
+        let (kind, arg, e) = super::fu::trig_factor(ctx.arena, f)?;
+        entries.push((kind, arg, e));
+    }
+    Some((coeff, entries))
+}
+
+fn times_coeff(ctx: &RuleCtx<'_>, coeff: Option<ExprId>, e: ExprId) -> ExprId {
+    match coeff {
+        Some(c) => ctx.arena.mul(ctx.region, &[c, e]),
+        None => e,
+    }
+}
+
+fn same_arg(arena: &Arena, a: ExprId, b: ExprId) -> bool {
+    expr_eq(arena, a, b)
+}
+
+// ----------------------------------------------------------------------
+// Division patterns (0..7)
+// ----------------------------------------------------------------------
+
+fn division_pattern(index: usize, ctx: &RuleCtx<'_>, id: ExprId) -> Option<ExprId> {
+    let arena = ctx.arena;
+    // 1/cos and 1/sin are bare Pow nodes.
+    if index == 2 || index == 3 {
+        let (base, e) = pow_int(arena, id)?;
+        if e != -1 {
+            return None;
+        }
+        if index == 2 {
+            let arg = fun_arg(arena, base, FunKind::Cos)?;
+            return Some(call(ctx, FunKind::Sec, arg));
+        }
+        let arg = fun_arg(arena, base, FunKind::Sin)?;
+        return Some(call(ctx, FunKind::Csc, arg));
+    }
+
+    let (coeff, entries) = product_entries(ctx, id)?;
+    if entries.len() != 2 {
+        return None;
+    }
+    let (k1, a1, e1) = entries[0];
+    let (k2, a2, e2) = entries[1];
+    let same = same_arg(arena, a1, a2);
+    match index {
+        0 | 4 | 6 => {
+            if k1 == FunKind::Sin
+                && k2 == FunKind::Cos
+                && same
+                && e1 != 0
+                && e1 == -e2
+                && (index == 0 || e1 == if index == 4 { 2 } else { 3 })
+            {
+                return Some(times_coeff(ctx, coeff, trig_pow(ctx, FunKind::Tan, a1, e1)));
+            }
+        }
+        1 | 5 | 7 => {
+            if k1 == FunKind::Cos
+                && k2 == FunKind::Sin
+                && same
+                && e1 != 0
+                && e1 == -e2
+                && (index == 1 || e1 == if index == 5 { 2 } else { 3 })
+            {
+                return Some(times_coeff(ctx, coeff, trig_pow(ctx, FunKind::Cot, a1, e1)));
+            }
+        }
+        8 | 9 | 10 => {
+            if !same || e1 != e2 {
+                return None;
+            }
+            let (want_a, want_b) = match index {
+                8 => (FunKind::Sin, FunKind::Csc),
+                9 => (FunKind::Cos, FunKind::Sec),
+                _ => (FunKind::Tan, FunKind::Cot),
+            };
+            if (k1 == want_a && k2 == want_b) || (k1 == want_b && k2 == want_a) {
+                return Some(times_coeff(ctx, coeff, ExprId::ONE));
+            }
+        }
+        11 | 38 => {
+            // tan/sec -> sin ; sec/tan -> csc
+            let (num_kind, out) = if index == 11 {
+                (FunKind::Tan, FunKind::Sin)
+            } else {
+                (FunKind::Sec, FunKind::Csc)
+            };
+            if same {
+                if k1 == num_kind && k2 != num_kind && e1 != 0 && e2 == -e1 {
+                    return Some(times_coeff(ctx, coeff, trig_pow(ctx, out, a1, e1)));
+                }
+                if k2 == num_kind && k1 != num_kind && e2 != 0 && e1 == -e2 {
+                    return Some(times_coeff(ctx, coeff, trig_pow(ctx, out, a2, e2)));
+                }
+            }
+        }
+        12 | 39 => {
+            // cot/csc -> cos ; csc/cot -> sec
+            let (num_kind, out) = if index == 12 {
+                (FunKind::Cot, FunKind::Cos)
+            } else {
+                (FunKind::Csc, FunKind::Sec)
+            };
+            if same {
+                if k1 == num_kind && k2 != num_kind && e1 != 0 && e2 == -e1 {
+                    return Some(times_coeff(ctx, coeff, trig_pow(ctx, out, a1, e1)));
+                }
+                if k2 == num_kind && k1 != num_kind && e2 != 0 && e1 == -e2 {
+                    return Some(times_coeff(ctx, coeff, trig_pow(ctx, out, a2, e2)));
+                }
+            }
+        }
+        13 | 14 => {
+            if !same || e1 != e2 {
+                return None;
+            }
+            let (want_a, other_kind, out) = if index == 13 {
+                (FunKind::Tan, FunKind::Cos, FunKind::Sin)
+            } else {
+                (FunKind::Cot, FunKind::Sin, FunKind::Cos)
+            };
+            if (k1 == want_a && k2 == other_kind) || (k2 == want_a && k1 == other_kind) {
+                let arg = if k1 == want_a { a1 } else { a2 };
+                let e = if k1 == want_a { e1 } else { e2 };
+                return Some(times_coeff(ctx, coeff, trig_pow(ctx, out, arg, e)));
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
+// ----------------------------------------------------------------------
+// Add / identity patterns
+// ----------------------------------------------------------------------
+
+fn signed_trig(ctx: &RuleCtx<'_>, term: ExprId) -> Option<(i64, FunKind, ExprId, i64)> {
+    let (sign, _, factors) = split_signed(ctx, term);
+    if factors.len() != 1 {
+        return None;
+    }
+    let (kind, arg, e) = super::fu::trig_factor(ctx.arena, factors[0])?;
+    Some((sign, kind, arg, e))
+}
+
+fn signed_const(ctx: &RuleCtx<'_>, term: ExprId) -> Option<(i64, ExprId)> {
+    let (sign, mag, factors) = split_signed(ctx, term);
+    if !factors.is_empty() {
+        return None;
+    }
+    Some((sign, mag.unwrap_or(ExprId::ONE)))
+}
+
+fn add_identity(index: usize, ctx: &RuleCtx<'_>, id: ExprId) -> Option<ExprId> {
+    let arena = ctx.arena;
+    if arena.op(id) != Op::Add {
+        return None;
+    }
+    let ch = arena.children_of(id);
+    if ch.len() != 2 {
+        return None;
+    }
+    let (t1, t2) = (ch[0], ch[1]);
+
+    match index {
+        15 => {
+            let (s1, k1, a1, e1) = signed_trig(ctx, t1)?;
+            let (s2, k2, a2, e2) = signed_trig(ctx, t2)?;
+            let pair = |k1: FunKind, k2: FunKind| {
+                let mut v = [k1, k2];
+                v.sort_by_key(|k| *k as u32);
+                v
+            };
+            if s1 > 0
+                && s2 > 0
+                && e1 == 2
+                && e2 == 2
+                && same_arg(arena, a1, a2)
+                && pair(k1, k2) == [FunKind::Sin, FunKind::Cos]
+            {
+                return Some(ExprId::ONE);
+            }
+        }
+        16 | 17 => {
+            for (ct, tt) in [(t1, t2), (t2, t1)] {
+                let Some((sc, _)) = signed_const(ctx, ct) else {
+                    continue;
+                };
+                let Some((st, kind, arg, e)) = signed_trig(ctx, tt) else {
+                    continue;
+                };
+                let want = if index == 16 {
+                    FunKind::Sin
+                } else {
+                    FunKind::Cos
+                };
+                let out = if index == 16 {
+                    FunKind::Cos
+                } else {
+                    FunKind::Sin
+                };
+                if kind == want && e == 2 && st == -sc {
+                    let o = trig_pow(ctx, out, arg, 2);
+                    return Some(if sc < 0 { neg(ctx, o) } else { o });
+                }
+            }
+        }
+        18 | 19 => {
+            for (ct, tt) in [(t1, t2), (t2, t1)] {
+                let (sc, _) = signed_const(ctx, ct)?;
+                let (st, kind, arg, e) = signed_trig(ctx, tt)?;
+                let (want, out) = if index == 18 {
+                    (FunKind::Tan, FunKind::Sec)
+                } else {
+                    (FunKind::Cot, FunKind::Csc)
+                };
+                if kind == want && e == 2 && sc == st {
+                    let o = trig_pow(ctx, out, arg, 2);
+                    return Some(if sc < 0 { neg(ctx, o) } else { o });
+                }
+            }
+        }
+        20 | 21 => {
+            for (tt, ct) in [(t1, t2), (t2, t1)] {
+                let (st, kind, arg, e) = signed_trig(ctx, tt)?;
+                let (sc, _) = signed_const(ctx, ct)?;
+                let (want, out) = if index == 20 {
+                    (FunKind::Sec, FunKind::Tan)
+                } else {
+                    (FunKind::Csc, FunKind::Cot)
+                };
+                if kind == want && e == 2 && st == -sc {
+                    let o = trig_pow(ctx, out, arg, 2);
+                    return Some(if st < 0 { neg(ctx, o) } else { o });
+                }
+            }
+        }
+        22 | 23 => {
+            let (s1, k1, a1, e1) = signed_trig(ctx, t1)?;
+            let (s2, k2, a2, e2) = signed_trig(ctx, t2)?;
+            let (want_a, want_b, _) = if index == 22 {
+                (FunKind::Sec, FunKind::Tan, ())
+            } else {
+                (FunKind::Csc, FunKind::Cot, ())
+            };
+            if e1 == 2 && e2 == 2 && same_arg(arena, a1, a2) && s1 == -s2 {
+                let ok = (k1 == want_a && k2 == want_b) || (k1 == want_b && k2 == want_a);
+                if ok {
+                    let out = ExprId::ONE;
+                    return Some(if s1 < 0 { neg(ctx, out) } else { out });
+                }
+            }
+        }
+        24 | 25 => {
+            let (s1, k1, a1, e1) = signed_trig(ctx, t1)?;
+            let (s2, k2, a2, e2) = signed_trig(ctx, t2)?;
+            if e1 == 2 && e2 == 2 && same_arg(arena, a1, a2) && s1 == -s2 {
+                let pair = {
+                    let mut v = [k1, k2];
+                    v.sort_by_key(|k| *k as u32);
+                    v
+                };
+                if pair == [FunKind::Sin, FunKind::Cos] {
+                    let two_x = arena.mul(ctx.region, &[arena.int(ctx.region, 2), a1]);
+                    let c2 = call(ctx, FunKind::Cos, two_x);
+                    let s2v = if k1 == FunKind::Cos { s1 } else { s2 };
+                    return Some(if s2v < 0 { neg(ctx, c2) } else { c2 });
+                }
+            }
+        }
+        27 | 28 | 29 => {
+            for (ct, tt) in [(t1, t2), (t2, t1)] {
+                let (sc, _) = signed_const(ctx, ct)?;
+                let (st, kind, arg, e) = signed_trig(ctx, tt)?;
+                if e != 1 {
+                    continue;
+                }
+                let want = if index == 27 {
+                    FunKind::Cos
+                } else {
+                    FunKind::Sin
+                };
+                if kind != want {
+                    continue;
+                }
+                // These identities apply to a genuine double angle `f(2u)`;
+                // a bare `f(x)` would turn into a half-angle form that is not
+                // simpler.
+                let (coeff, body) = split_coeff(arena, arg);
+                let k = match coeff.and_then(|c| int_coeff(arena, c)) {
+                    Some(k) if k % 2 == 0 && k != 0 && !body.is_empty() => k,
+                    _ => continue,
+                };
+                let _ = k;
+                let half = arena.mul(ctx.region, &[arena.rat(ctx.region, 1, 2), arg]);
+                let two = arena.int(ctx.region, 2);
+                if index == 29 {
+                    if sc == st {
+                        let s = call(ctx, FunKind::Sin, half);
+                        let c = call(ctx, FunKind::Cos, half);
+                        let inner = arena.add(ctx.region, &[s, c]);
+                        let sq = arena.pow(ctx.region, inner, two);
+                        return Some(if sc < 0 { neg(ctx, sq) } else { sq });
+                    }
+                    continue;
+                }
+                let rel = st * sc;
+                let want_rel = if index == 27 { 1 } else { -1 };
+                if rel != want_rel {
+                    continue;
+                }
+                let out = if index == 27 {
+                    let c = call(ctx, FunKind::Cos, half);
+                    arena.mul(ctx.region, &[two, arena.pow(ctx.region, c, two)])
+                } else {
+                    let s = call(ctx, FunKind::Sin, half);
+                    arena.mul(ctx.region, &[two, arena.pow(ctx.region, s, two)])
+                };
+                return Some(if sc < 0 { neg(ctx, out) } else { out });
+            }
+        }
+        30..=33 => {
+            return tr10i_rule(ctx, id);
+        }
+        34 | 35 => {
+            let (s1, _, f1) = split_signed(ctx, t1);
+            let (s2, _, f2) = split_signed(ctx, t2);
+            if f1.len() != 1 || f2.len() != 1 {
+                return None;
+            }
+            let a = fun_arg(arena, f1[0], FunKind::Tan)?;
+            let b = fun_arg(arena, f2[0], FunKind::Tan)?;
+            let sign_out = if s1 < 0 { -1 } else { 1 };
+            let rel = s2 * sign_out;
+            let arg = if rel < 0 {
+                arena.add(ctx.region, &[a, neg(ctx, b)])
+            } else {
+                arena.add(ctx.region, &[a, b])
+            };
+            let s = call(ctx, FunKind::Sin, arg);
+            let ca = call(ctx, FunKind::Cos, a);
+            let cb = call(ctx, FunKind::Cos, b);
+            let inv = arena.pow(
+                ctx.region,
+                arena.mul(ctx.region, &[ca, cb]),
+                arena.int(ctx.region, -1),
+            );
+            let out = arena.mul(ctx.region, &[s, inv]);
+            return Some(if sign_out < 0 { neg(ctx, out) } else { out });
+        }
+        36 | 37 => {
+            for (pt, tt) in [(t1, t2), (t2, t1)] {
+                let (sp, _, fp) = split_signed(ctx, pt);
+                let (st, _, ft) = split_signed(ctx, tt);
+                if fp.len() != 1 || ft.len() != 1 || sp < 0 {
+                    continue;
+                }
+                let (kp, a) = is_trig_fun(arena, fp[0])?;
+                let (kt, b) = is_trig_fun(arena, ft[0])?;
+                if !same_arg(arena, a, b) {
+                    continue;
+                }
+                let two_x = arena.mul(ctx.region, &[arena.int(ctx.region, 2), a]);
+                if index == 36 && kp == FunKind::Cot && kt == FunKind::Tan {
+                    let s = call(ctx, FunKind::Sin, two_x);
+                    let inv = arena.pow(ctx.region, s, arena.int(ctx.region, -1));
+                    return Some(arena.mul(ctx.region, &[arena.int(ctx.region, 2), inv]));
+                }
+                if index == 37 && kp == FunKind::Cot && kt == FunKind::Tan && st < 0 {
+                    let c = call(ctx, FunKind::Cot, two_x);
+                    return Some(arena.mul(ctx.region, &[arena.int(ctx.region, 2), c]));
+                }
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
+// ----------------------------------------------------------------------
+// Artifact patterns
+// ----------------------------------------------------------------------
+
+fn artifact_pattern(
+    ctx: &RuleCtx<'_>,
+    id: ExprId,
+    want_kind: FunKind,
+    want_exp: i64,
+    complement: FunKind,
+    negate: bool,
+) -> Option<ExprId> {
+    let arena = ctx.arena;
+    if arena.op(id) != Op::Add {
+        return None;
+    }
+    let ch = arena.children_of(id);
+    if ch.len() != 2 {
+        return None;
+    }
+    for (pos, negt) in [(ch[0], ch[1]), (ch[1], ch[0])] {
+        let (sp, cp, fp) = split_signed(ctx, pos);
+        if sp < 0 {
+            continue;
+        }
+        let (sn, cn, fn_) = split_signed(ctx, negt);
+        if sn > 0 {
+            continue;
+        }
+        // Locate the target trig power among the negative term's factors.
+        let mut trig_idx = None;
+        for (i, &f) in fn_.iter().enumerate() {
+            if let Some((kind, arg, e)) = super::fu::trig_factor(arena, f) {
+                if kind == want_kind && e == want_exp {
+                    trig_idx = Some((i, arg));
+                    break;
+                }
+            }
+        }
+        let Some((ti, arg)) = trig_idx else {
+            continue;
+        };
+        let a_expr = rebuild_product(ctx, cp, &fp);
+        let mut rest = Vec::with_capacity(fn_.len());
+        for (i, &f) in fn_.iter().enumerate() {
+            if i != ti {
+                rest.push(f);
+            }
+        }
+        let rest_expr = rebuild_product(ctx, cn, &rest);
+        if !expr_eq(arena, a_expr, rest_expr) {
+            continue;
+        }
+        let comp = call(ctx, complement, arg);
+        let comp2 = arena.pow(ctx.region, comp, arena.int(ctx.region, 2));
+        let body = arena.mul(ctx.region, &[a_expr, comp2]);
+        return Some(if negate { neg(ctx, body) } else { body });
+    }
+    // Reversed form: A*cos^2 - A -> -A*sin^2.
+    if negate {
+        for (pos, negt) in [(ch[0], ch[1]), (ch[1], ch[0])] {
+            let (sp, cp, fp) = split_signed(ctx, pos);
+            if sp < 0 {
+                continue;
+            }
+            let (sn, cn, fn_) = split_signed(ctx, negt);
+            if sn > 0 {
+                continue;
+            }
+            let mut trig_idx = None;
+            for (i, &f) in fp.iter().enumerate() {
+                if let Some((kind, arg, e)) = super::fu::trig_factor(arena, f) {
+                    if kind == want_kind && e == want_exp {
+                        trig_idx = Some((i, arg));
+                        break;
+                    }
+                }
+            }
+            let Some((ti, arg)) = trig_idx else {
+                continue;
+            };
+            let a_expr = rebuild_product(ctx, cn, &fn_);
+            let mut rest = Vec::with_capacity(fp.len());
+            for (i, &f) in fp.iter().enumerate() {
+                if i != ti {
+                    rest.push(f);
+                }
+            }
+            let rest_expr = rebuild_product(ctx, cp, &rest);
+            if !expr_eq(arena, a_expr, rest_expr) {
+                continue;
+            }
+            let comp = call(ctx, complement, arg);
+            let comp2 = arena.pow(ctx.region, comp, arena.int(ctx.region, 2));
+            let body = arena.mul(ctx.region, &[a_expr, comp2]);
+            return Some(neg(ctx, body));
+        }
+    }
+    None
+}
+
+// ----------------------------------------------------------------------
+// Dispatcher
+// ----------------------------------------------------------------------
+
+fn apply_fast(index: usize, ctx: &RuleCtx<'_>, id: ExprId) -> Option<ExprId> {
+    let arena = ctx.arena;
+    if index < 15 || index == 38 || index == 39 {
+        return division_pattern(index, ctx, id);
+    }
+    if index <= 29 {
+        return add_identity(index, ctx, id);
+    }
+    if index <= 39 {
+        if index == 26 {
+            // 2 sin cos -> sin(2x)
+            if arena.op(id) != Op::Mul {
+                return None;
+            }
+            let (coeff, entries) = product_entries(ctx, id)?;
+            let k = int_coeff(arena, coeff?)?;
+            if k != 2 || entries.len() != 2 {
+                return None;
+            }
+            let (k1, a1, e1) = entries[0];
+            let (k2, a2, e2) = entries[1];
+            let pair = {
+                let mut v = [k1, k2];
+                v.sort_by_key(|x| *x as u32);
+                v
+            };
+            if pair == [FunKind::Sin, FunKind::Cos] && e1 == 1 && e2 == 1 && same_arg(arena, a1, a2)
+            {
+                let two_x = arena.mul(ctx.region, &[arena.int(ctx.region, 2), a1]);
+                return Some(call(ctx, FunKind::Sin, two_x));
+            }
+            return None;
+        }
+        return add_identity(index, ctx, id);
+    }
+    match index {
+        40 => artifact_pattern(ctx, id, FunKind::Cos, 2, FunKind::Sin, false),
+        41 => artifact_pattern(ctx, id, FunKind::Sin, 2, FunKind::Cos, false),
+        42 => artifact_pattern(ctx, id, FunKind::Cos, -2, FunKind::Tan, true),
+        43 => artifact_pattern(ctx, id, FunKind::Sin, -2, FunKind::Cot, true),
+        44 => artifact_pattern(ctx, id, FunKind::Cos, 2, FunKind::Sin, true),
+        _ => None,
+    }
+}
+
+/// One bottom-up pass through the 45-pattern table.
+pub fn fast_pass(arena: &Arena, expr: ExprId) -> ExprId {
+    let db = RuleDb::new();
+    let mut rw = Rewriter::new(arena, &db);
+    let out = rw.bottom_up(expr, |ctx, id| {
+        for index in 0..FAST_PATTERN_COUNT {
+            if let Some(out) = apply_fast(index, ctx, id) {
+                return Some(out);
+            }
+        }
+        None
+    });
+    arena.promote_to_base(out)
+}
+
+fn best_first(arena: &Arena, candidates: &[ExprId]) -> ExprId {
+    let mut best = candidates[0];
+    let mut bm = Measure::of(arena, best);
+    for &id in &candidates[1..] {
+        let m = Measure::of(arena, id);
+        if m < bm {
+            best = id;
+            bm = m;
+        }
+    }
+    best
+}
+
+/// `trigsimp` matching front end: repeated fast passes followed by Fu, keeping
+/// the minimum measure with the original first on ties.
+pub fn trigsimp(arena: &Arena, expr: ExprId) -> ExprId {
+    let _scratch = zym_core::ScratchScope::enter(arena);
+    let mut cur = expr;
+    for _ in 0..12 {
+        let next = fast_pass(arena, cur);
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    // Prefer the Fu result derived from the original expression on ties, so
+    // a fast-pass detour can never mask an equally cheap direct rewrite.
+    let fu_orig = super::fu::fu(arena, expr);
+    let fu_out = super::fu::fu(arena, cur);
+    let best = best_first(arena, &[expr, cur, fu_orig, fu_out]);
+    arena.promote_to_base(best)
+}
+
+/// `simplify`: Stage-1 cleanup -> ground table -> monotonic TRS ->
+/// `trigsimp`, with SymPy's `ratio = 1.7` inflation guard against the
+/// original `count_ops`. Stage-1 runs again after the expensive passes as a
+/// cheap post-cleanup.
+pub fn simplify(arena: &Arena, expr: ExprId) -> ExprId {
+    let _scratch = zym_core::ScratchScope::enter(arena);
+    let before = Measure::of(arena, expr);
+    // Cheap pre-pass: fold exact ground values and apply the monotonic table.
+    let pre = crate::engine::simplify_fast(arena, expr);
+    let ground = simplify_ground(arena, pre);
+    let local = simplify_local(arena, ground);
+    let trig = trigsimp(arena, local);
+    let fu_out = super::fu::fu(arena, local);
+    // Cheap post-pass over the best candidate so far.
+    let partial = best_first(arena, &[expr, pre, ground, local, trig, fu_out]);
+    let post = crate::engine::simplify_fast(arena, partial);
+    let best = best_first(arena, &[expr, pre, ground, local, trig, fu_out, post]);
+    let after = Measure::of(arena, best);
+    if after.ops as f64 > SIMPLIFY_RATIO * before.ops as f64 {
+        arena.promote_to_base(expr)
+    } else {
+        arena.promote_to_base(best)
+    }
+}
+
+/// Applies one fast pattern bottom-up (test helper).
+pub fn apply_fast_pattern(arena: &Arena, index: usize, expr: ExprId) -> Option<ExprId> {
+    let db = RuleDb::new();
+    let mut rw = Rewriter::new(arena, &db);
+    let mut hit = false;
+    let out = rw.bottom_up(expr, |ctx, id| {
+        if let Some(out) = apply_fast(index, ctx, id) {
+            hit = true;
+            Some(out)
+        } else {
+            None
+        }
+    });
+    if hit {
+        Some(arena.promote_to_base(out))
+    } else {
+        None
+    }
+}
+
+/// Exposes the pattern count as a compile-time assertion target.
+const _: () = assert!(FAST_PATTERN_NAMES.len() == FAST_PATTERN_COUNT);

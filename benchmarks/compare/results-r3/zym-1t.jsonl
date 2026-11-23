@@ -1,0 +1,64 @@
+{"lib":"zym-1t","case":"bigint_mul","params":{"bits":1024},"reps":20,"min_ms":0.000310,"median_ms":0.000321,"max_ms":0.001753,"checksum":"617","note":"malachite-nz via Coeff8 BigVal"}
+{"lib":"zym-1t","case":"bigint_mul","params":{"bits":16384},"reps":10,"min_ms":0.020257,"median_ms":0.020428,"max_ms":0.028063,"checksum":"9864","note":"malachite-nz via Coeff8 BigVal"}
+{"lib":"zym-1t","case":"bigint_mul","params":{"bits":131072},"reps":10,"min_ms":0.447012,"median_ms":0.459656,"max_ms":0.523535,"checksum":"78913","note":"malachite-nz via Coeff8 BigVal"}
+{"lib":"zym-1t","case":"bigint_gcd","params":{"bits":1024},"reps":20,"min_ms":0.000581,"median_ms":0.000591,"max_ms":0.000791,"checksum":"1","note":"malachite-nz gcd"}
+{"lib":"zym-1t","case":"bigint_gcd","params":{"bits":16384},"reps":10,"min_ms":0.003487,"median_ms":0.003497,"max_ms":0.003827,"checksum":"1","note":"malachite-nz gcd"}
+{"lib":"zym-1t","case":"bigint_gcd","params":{"bits":65536},"reps":10,"min_ms":0.014708,"median_ms":0.014747,"max_ms":0.015028,"checksum":"1","note":"malachite-nz gcd"}
+{"lib":"zym-1t","case":"expr_build_sum","params":{"terms":256},"reps":20,"min_ms":0.157543,"median_ms":0.159347,"max_ms":0.172281,"checksum":"ExprId(1025):1276","note":"one canonical Add over prebuilt term ids"}
+{"lib":"zym-1t","case":"expr_count_ops","params":{"terms":256},"reps":200,"min_ms":0.000010,"median_ms":0.000020,"max_ms":0.000030,"checksum":"1276","note":"read cached NodeMeta n_ops"}
+{"lib":"zym-1t","case":"expr_build_sum","params":{"terms":2048},"reps":20,"min_ms":1.324656,"median_ms":1.366975,"max_ms":2.552302,"checksum":"ExprId(8194):10236","note":"one canonical Add over prebuilt term ids"}
+{"lib":"zym-1t","case":"expr_count_ops","params":{"terms":2048},"reps":200,"min_ms":0.000010,"median_ms":0.000020,"max_ms":0.000021,"checksum":"10236","note":"read cached NodeMeta n_ops"}
+{"lib":"zym-1t","case":"expr_build_sum","params":{"terms":8192},"reps":5,"min_ms":5.858927,"median_ms":5.939648,"max_ms":5.955718,"checksum":"ExprId(32771):40956","note":"one canonical Add over prebuilt term ids"}
+{"lib":"zym-1t","case":"expr_count_ops","params":{"terms":8192},"reps":200,"min_ms":0.000010,"median_ms":0.000020,"max_ms":0.000030,"checksum":"40956","note":"read cached NodeMeta n_ops"}
+{"lib":"zym-1t","case":"univar_mul_zp","params":{"len":1024,"p":998244353},"reps":20,"min_ms":0.116457,"median_ms":0.116628,"max_ms":0.127868,"checksum":"2047","note":"auto-router (array/NTT/Johnson)"}
+{"lib":"zym-1t","case":"univar_mul_zp","params":{"len":8192,"p":998244353},"reps":20,"min_ms":1.155370,"median_ms":1.221094,"max_ms":2.766640,"checksum":"16383","note":"auto-router (array/NTT/Johnson)"}
+{"lib":"zym-1t","case":"univar_mul_zp","params":{"len":65536,"p":998244353},"reps":5,"min_ms":11.477034,"median_ms":11.947912,"max_ms":13.180776,"checksum":"131071","note":"auto-router (array/NTT/Johnson)"}
+{"lib":"zym-1t","case":"ntt_conv","params":{"len":1024,"p":998244353},"reps":20,"min_ms":0.099475,"median_ms":0.099606,"max_ms":0.120244,"checksum":"2047","note":"radix-2 Stockham"}
+{"lib":"zym-1t","case":"ntt_conv","params":{"len":8192,"p":998244353},"reps":20,"min_ms":0.979824,"median_ms":0.996545,"max_ms":1.022904,"checksum":"16383","note":"radix-2 Stockham"}
+{"lib":"zym-1t","case":"ntt_conv","params":{"len":65536,"p":998244353},"reps":5,"min_ms":9.693394,"median_ms":9.774648,"max_ms":11.154123,"checksum":"131071","note":"radix-2 Stockham"}
+{"lib":"zym-1t","case":"univar_mul_z","params":{"len":100},"reps":20,"min_ms":0.003556,"median_ms":0.003817,"max_ms":0.004439,"checksum":"199","note":"exact Coeff8 univariate multiply"}
+{"lib":"zym-1t","case":"univar_mul_z","params":{"len":500},"reps":20,"min_ms":0.023885,"median_ms":0.023955,"max_ms":0.027411,"checksum":"999","note":"exact Coeff8 univariate multiply"}
+{"lib":"zym-1t","case":"univar_mul_z","params":{"len":2000},"reps":5,"min_ms":0.178102,"median_ms":0.180626,"max_ms":0.197387,"checksum":"3999","note":"exact Coeff8 univariate multiply"}
+{"lib":"zym-1t","case":"sparse_mul_zp","params":{"vars":3,"terms":1000,"p":998244353},"reps":5,"min_ms":95.815495,"median_ms":100.271383,"max_ms":107.692236,"checksum":"982338","note":"sparse heap/threaded route"}
+{"lib":"zym-1t","case":"sparse_mul_zp","params":{"vars":3,"terms":4000,"p":998244353},"reps":2,"min_ms":1821.518815,"median_ms":1824.055096,"max_ms":1824.055096,"checksum":"12341353","note":"sparse heap/threaded route"}
+{"lib":"zym-1t","case":"fateman_zp","params":{"d":10,"p":998244353,"in_terms":1001},"reps":5,"min_ms":2.049916,"median_ms":2.080612,"max_ms":2.169299,"checksum":"10626","note":"f=(1+x+y+z+t)^d; times f*(f+1)"}
+{"lib":"zym-1t","case":"fateman_zp","params":{"d":15,"p":998244353,"in_terms":3876},"reps":5,"min_ms":24.638764,"median_ms":26.427648,"max_ms":32.669788,"checksum":"46376","note":"f=(1+x+y+z+t)^d; times f*(f+1)"}
+{"lib":"zym-1t","case":"fateman_zp","params":{"d":20,"p":998244353,"in_terms":10626},"reps":3,"min_ms":195.511545,"median_ms":197.101497,"max_ms":199.787326,"checksum":"135751","note":"f=(1+x+y+z+t)^d; times f*(f+1)"}
+{"lib":"zym-1t","case":"fateman_z","params":{"d":8,"in_terms":495},"reps":5,"min_ms":0.671110,"median_ms":0.674786,"max_ms":0.695295,"checksum":"4845","note":"Coeff8 exact; times f*(f+1)"}
+{"lib":"zym-1t","case":"fateman_z","params":{"d":10,"in_terms":1001},"reps":5,"min_ms":2.078530,"median_ms":2.109177,"max_ms":3.663731,"checksum":"10626","note":"Coeff8 exact; times f*(f+1)"}
+{"lib":"zym-1t","case":"fateman_z","params":{"d":12,"in_terms":1820},"reps":2,"min_ms":6.419279,"median_ms":6.508816,"max_ms":6.508816,"checksum":"20475","note":"Coeff8 exact; times f*(f+1)"}
+{"lib":"zym-1t","case":"fateman_z","params":{"d":14,"in_terms":3060},"reps":2,"min_ms":16.182986,"median_ms":16.718212,"max_ms":16.718212,"checksum":"35960","note":"Coeff8 exact; times f*(f+1)"}
+{"lib":"zym-1t","case":"gcd_zp","params":{"size":"small","vars":3,"p":998244353,"a_terms":12,"b_terms":12},"reps":20,"min_ms":0.062827,"median_ms":0.067475,"max_ms":0.778860,"checksum":"4","note":"gcd(G*P, G*Q) over F_p"}
+{"lib":"zym-1t","case":"gcd_zp","params":{"size":"medium","vars":3,"p":998244353,"a_terms":34,"b_terms":33},"reps":5,"min_ms":0.176659,"median_ms":0.179173,"max_ms":0.184193,"checksum":"8","note":"gcd(G*P, G*Q) over F_p"}
+{"lib":"zym-1t","case":"gcd_z","params":{"size":"small","vars":3,"a_terms":12,"b_terms":12},"reps":10,"min_ms":0.020248,"median_ms":0.020658,"max_ms":0.023073,"checksum":"4","note":"gcd(G*P, G*Q) over Q"}
+{"lib":"zym-1t","case":"gcd_z","params":{"size":"medium","vars":3,"a_terms":34,"b_terms":33},"reps":5,"min_ms":0.049833,"median_ms":0.050574,"max_ms":0.052598,"checksum":"8","note":"gcd(G*P, G*Q) over Q"}
+{"lib":"zym-1t","case":"det_z","params":{"n":8},"reps":20,"min_ms":0.016801,"median_ms":0.018464,"max_ms":0.020168,"checksum":"33","note":"exact integer determinant"}
+{"lib":"zym-1t","case":"det_z","params":{"n":16},"reps":10,"min_ms":0.309947,"median_ms":0.332679,"max_ms":0.364439,"checksum":"65","note":"exact integer determinant"}
+{"lib":"zym-1t","case":"det_z","params":{"n":32},"reps":5,"min_ms":0.891519,"median_ms":0.903362,"max_ms":0.960879,"checksum":"129","note":"exact integer determinant"}
+{"lib":"zym-1t","case":"det_z","params":{"n":48},"reps":3,"min_ms":3.525332,"median_ms":3.543516,"max_ms":3.571439,"checksum":"193","note":"exact integer determinant"}
+{"lib":"zym-1t","case":"det_z","params":{"n":64},"reps":2,"min_ms":10.236376,"median_ms":10.347691,"max_ms":10.347691,"checksum":"257","note":"exact integer determinant"}
+{"lib":"zym-1t","case":"det_zp","params":{"n":64,"p":998244353},"reps":10,"min_ms":0.140491,"median_ms":0.140562,"max_ms":0.150289,"checksum":"800930696","note":"single-prime LU determinant (SIMD >= 128)"}
+{"lib":"zym-1t","case":"det_zp","params":{"n":128,"p":998244353},"reps":5,"min_ms":0.607511,"median_ms":0.609475,"max_ms":0.625074,"checksum":"730951634","note":"single-prime LU determinant (SIMD >= 128)"}
+{"lib":"zym-1t","case":"det_zp","params":{"n":256,"p":998244353},"reps":2,"min_ms":3.965612,"median_ms":3.999364,"max_ms":3.999364,"checksum":"30277929","note":"single-prime LU determinant (SIMD >= 128)"}
+{"lib":"zym-1t","case":"det_zp","params":{"n":512,"p":998244353},"reps":1,"min_ms":28.911019,"median_ms":28.911019,"max_ms":28.911019,"checksum":"245423229","note":"single-prime LU determinant (SIMD >= 128)"}
+{"lib":"zym-1t","case":"solve_q","params":{"n":8,"rhs_cols":1},"reps":5,"min_ms":0.049712,"median_ms":0.050735,"max_ms":0.057638,"checksum":"true:59","note":"exact rational solve + certificate"}
+{"lib":"zym-1t","case":"solve_q","params":{"n":16,"rhs_cols":1},"reps":5,"min_ms":0.866764,"median_ms":0.880670,"max_ms":0.915474,"checksum":"true:126","note":"exact rational solve + certificate"}
+{"lib":"zym-1t","case":"solve_q","params":{"n":32,"rhs_cols":1},"reps":3,"min_ms":3.337664,"median_ms":3.338446,"max_ms":3.382476,"checksum":"true:255","note":"exact rational solve + certificate"}
+{"lib":"zym-1t","case":"solve_q","params":{"n":64,"rhs_cols":1},"reps":1,"min_ms":7.136045,"median_ms":7.136045,"max_ms":7.136045,"checksum":"true:512","note":"exact rational solve + certificate"}
+{"lib":"zym-1t","case":"solve_q_multi","params":{"n":16,"rhs_cols":16},"reps":5,"min_ms":1.022534,"median_ms":1.053862,"max_ms":1.308606,"checksum":"true:2027","note":"exact rational multi-RHS solve (multi-mod path)"}
+{"lib":"zym-1t","case":"solve_q_multi","params":{"n":32,"rhs_cols":32},"reps":3,"min_ms":5.686213,"median_ms":5.926725,"max_ms":5.943243,"checksum":"true:8166","note":"exact rational multi-RHS solve (multi-mod path)"}
+{"lib":"zym-1t","case":"solve_q_multi","params":{"n":64,"rhs_cols":64},"reps":1,"min_ms":60.006284,"median_ms":60.006284,"max_ms":60.006284,"checksum":"true:32764","note":"exact rational multi-RHS solve (multi-mod path)"}
+{"lib":"zym-1t","case":"rref_z","params":{"rows":32,"cols":32},"reps":5,"min_ms":0.064160,"median_ms":0.079067,"max_ms":0.171429,"checksum":"32:1","note":"exact RREF (den, rank) via FLINT thresholds"}
+{"lib":"zym-1t","case":"rref_z","params":{"rows":48,"cols":48},"reps":3,"min_ms":0.366622,"median_ms":0.382472,"max_ms":0.384987,"checksum":"48:1","note":"exact RREF (den, rank) via FLINT thresholds"}
+{"lib":"zym-1t","case":"rref_z","params":{"rows":32,"cols":48},"reps":5,"min_ms":4.128567,"median_ms":4.406421,"max_ms":4.613539,"checksum":"32:129","note":"exact RREF (den, rank) via FLINT thresholds"}
+{"lib":"zym-1t","case":"rank_z","params":{"rows":32,"cols":48},"reps":5,"min_ms":3.776098,"median_ms":3.886055,"max_ms":5.691594,"checksum":"32","note":"exact rank (fraction-free below min < 25, RREF above)"}
+{"lib":"zym-1t","case":"rank_z","params":{"rows":64,"cols":96},"reps":3,"min_ms":40.805954,"median_ms":41.705787,"max_ms":42.124067,"checksum":"64","note":"exact rank (fraction-free below min < 25, RREF above)"}
+{"lib":"zym-1t","case":"inv_z","params":{"n":16},"reps":5,"min_ms":0.995803,"median_ms":1.017494,"max_ms":1.035067,"checksum":"1962","note":"exact inverse A*X = den*I"}
+{"lib":"zym-1t","case":"inv_z","params":{"n":32},"reps":2,"min_ms":5.915382,"median_ms":6.375879,"max_ms":6.375879,"checksum":"8043","note":"exact inverse A*X = den*I"}
+{"lib":"zym-1t","case":"nullspace_z","params":{"rows":32,"cols":48},"reps":5,"min_ms":3.944992,"median_ms":4.718565,"max_ms":4.995290,"checksum":"16:528","note":"exact integer nullspace basis"}
+{"lib":"zym-1t","case":"nullspace_z","params":{"rows":32,"cols":64},"reps":5,"min_ms":5.816630,"median_ms":6.215251,"max_ms":6.535605,"checksum":"32:1056","note":"exact integer nullspace basis"}
+{"lib":"zym-1t","case":"squarefree_z","params":{"vars":2,"repeat":2},"reps":10,"min_ms":0.017924,"median_ms":0.018515,"max_ms":0.019466,"checksum":"2:2","note":"f=2*(x+y)^2*(y+1)"}
+{"lib":"zym-1t","case":"mna_ladder","params":{"nodes":20},"reps":5,"min_ms":1.751441,"median_ms":1.777379,"max_ms":1.826160,"checksum":"1:21:2","note":"sparse symbolic MNA (zym-only capability)"}
+{"lib":"zym-1t","case":"mna_ladder","params":{"nodes":50},"reps":2,"min_ms":17.094674,"median_ms":17.736848,"max_ms":17.736848,"checksum":"1:51:3","note":"sparse symbolic MNA (zym-only capability)"}
+{"lib":"zym-1t","case":"mna_ladder","params":{"nodes":100},"reps":1,"min_ms":121.510028,"median_ms":121.510028,"max_ms":121.510028,"checksum":"1:101:5","note":"sparse symbolic MNA (zym-only capability)"}
+{"lib":"zym-1t","case":"mna_ladder","params":{"nodes":200},"reps":1,"min_ms":1053.138637,"median_ms":1053.138637,"max_ms":1053.138637,"checksum":"1:201:10","note":"sparse symbolic MNA (zym-only capability)"}

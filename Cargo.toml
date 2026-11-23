@@ -1,0 +1,96 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/zym-core",
+    "crates/zym-poly",
+    "crates/zym-gpu",
+    "crates/zym-factor",
+    "crates/zym-linalg",
+    "crates/zym-jit",
+    "crates/zym-rules",
+]
+
+[package]
+name = "zym-benches"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dev-dependencies]
+criterion.workspace = true
+malachite-nz.workspace = true
+rayon.workspace = true
+zym-core = { path = "crates/zym-core" }
+zym-poly = { path = "crates/zym-poly" }
+zym-gpu = { path = "crates/zym-gpu" }
+zym-factor = { path = "crates/zym-factor" }
+zym-linalg = { path = "crates/zym-linalg" }
+zym-jit = { path = "crates/zym-jit" }
+zym-rules = { path = "crates/zym-rules" }
+
+[[bench]]
+name = "p0_arena_intern"
+path = "benches/p0_arena_intern.rs"
+harness = false
+
+[[bench]]
+name = "p1_mpoly_mul"
+path = "benches/p1_mpoly_mul.rs"
+harness = false
+
+[[bench]]
+name = "p2_gpu_ntt_radix"
+path = "benches/p2_gpu_ntt_radix.rs"
+harness = false
+
+[[bench]]
+name = "p3_modular_gcd_linalg"
+path = "benches/p3_modular_gcd_linalg.rs"
+harness = false
+
+[[bench]]
+name = "p5_circuit_mna"
+path = "benches/p5_circuit_mna.rs"
+harness = false
+
+[[bench]]
+name = "p4_jit_eval"
+path = "benches/p4_jit_eval.rs"
+harness = false
+
+[[bench]]
+name = "p4_rules_simplify"
+path = "benches/p4_rules_simplify.rs"
+harness = false
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.75"
+
+[workspace.dependencies]
+bytemuck = { version = "1.18", features = ["derive"] }
+hashbrown = { version = "0.15" }
+foldhash = "0.1"
+smallvec = { version = "1.13", features = ["const_generics", "union"] }
+parking_lot = "0.12"
+rayon = "1.10"
+malachite-nz = "0.4"
+malachite-base = "0.4"
+criterion = "0.5"
+wgpu = "0.20"
+wide = "0.7"
+pollster = "0.3"
+naga = { version = "0.20", features = ["wgsl-in"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+[profile.bench]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

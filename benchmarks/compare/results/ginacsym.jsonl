@@ -1,0 +1,21 @@
+{"lib": "ginacsym", "case": "expr_build_sum", "params": {"terms": 256}, "reps": 10, "min_ms": 0.322951, "median_ms": 0.327735, "max_ms": 0.393652, "checksum": "256:256", "note": "GinacSym Add over prebuilt terms"}
+{"lib": "ginacsym", "case": "expr_build_sum", "params": {"terms": 2048}, "reps": 3, "min_ms": 19.594657, "median_ms": 19.788008, "max_ms": 20.03638, "checksum": "2048:2048", "note": "GinacSym Add over prebuilt terms"}
+{"lib": "ginacsym", "case": "expr_build_sum", "params": {"terms": 8192}, "reps": 1, "min_ms": 367.151593, "median_ms": 367.151593, "max_ms": 367.151593, "checksum": "8192:8192", "note": "GinacSym Add over prebuilt terms"}
+{"lib": "ginacsym", "case": "univar_mul_z", "params": {"len": 100}, "reps": 20, "min_ms": 0.540465, "median_ms": 0.556195, "max_ms": 0.624973, "checksum": "199", "note": "GinacSym expand"}
+{"lib": "ginacsym", "case": "univar_mul_z", "params": {"len": 500}, "reps": 5, "min_ms": 2.591179, "median_ms": 2.721704, "max_ms": 2.832999, "checksum": "999", "note": "GinacSym expand"}
+{"lib": "ginacsym", "case": "univar_mul_z", "params": {"len": 2000}, "reps": 1, "min_ms": 12.285152, "median_ms": 12.285152, "max_ms": 12.285152, "checksum": "3999", "note": "GinacSym expand"}
+{"lib": "ginacsym", "case": "fateman_z", "params": {"d": 8, "in_terms": 495}, "reps": 5, "min_ms": 12.182852, "median_ms": 14.181049, "max_ms": 14.708579, "checksum": "4845", "note": "GinacSym expand"}
+{"lib": "ginacsym", "case": "fateman_z", "params": {"d": 10, "in_terms": 1001}, "reps": 3, "min_ms": 33.211046, "median_ms": 33.450521, "max_ms": 44.708293, "checksum": "10626", "note": "GinacSym expand"}
+{"lib": "ginacsym", "case": "fateman_z", "params": {"d": 12, "in_terms": 1820}, "reps": 2, "min_ms": 67.468069, "median_ms": 70.845841, "max_ms": 74.223614, "checksum": "20475", "note": "GinacSym expand"}
+{"lib": "ginacsym", "case": "fateman_z", "params": {"d": 14, "in_terms": 3060}, "reps": 1, "min_ms": 128.251783, "median_ms": 128.251783, "max_ms": 128.251783, "checksum": "35960", "note": "GinacSym expand"}
+{"lib": "ginacsym", "case": "gcd_z", "params": {"size": "medium", "vars": 3, "a_terms": 34, "b_terms": 33}, "reps": 5, "min_ms": 0.56962, "median_ms": 0.598674, "max_ms": 0.611678, "checksum": "8", "note": "GinacSym gcd over Z"}
+{"lib": "ginacsym", "case": "det_z", "params": {"n": 8}, "reps": 10, "min_ms": 0.065632, "median_ms": 0.075064, "max_ms": 0.196816, "checksum": "33", "note": "GinacSym matrix determinant"}
+{"lib": "ginacsym", "case": "det_z", "params": {"n": 16}, "reps": 5, "min_ms": 1.010109, "median_ms": 1.027441, "max_ms": 1.076632, "checksum": "65", "note": "GinacSym matrix determinant"}
+{"lib": "ginacsym", "case": "det_z", "params": {"n": 32}, "reps": 2, "min_ms": 12.325547, "median_ms": 12.34584, "max_ms": 12.366133, "checksum": "129", "note": "GinacSym matrix determinant"}
+{"lib": "ginacsym", "case": "det_z", "params": {"n": 48}, "reps": 1, "min_ms": 57.699137, "median_ms": 57.699137, "max_ms": 57.699137, "checksum": "193", "note": "GinacSym matrix determinant"}
+{"lib": "ginacsym", "case": "solve_q", "params": {"n": 8, "rhs_cols": 1}, "reps": 5, "min_ms": 0.183482, "median_ms": 0.204921, "max_ms": 0.341606, "checksum": "true:59", "note": "GinacSym lsolve"}
+{"lib": "ginacsym", "case": "solve_q", "params": {"n": 16, "rhs_cols": 1}, "reps": 3, "min_ms": 1.783679, "median_ms": 1.804447, "max_ms": 1.8167, "checksum": "true:126", "note": "GinacSym lsolve"}
+{"lib": "ginacsym", "case": "solve_q", "params": {"n": 32, "rhs_cols": 1}, "reps": 1, "min_ms": 16.982129, "median_ms": 16.982129, "max_ms": 16.982129, "checksum": "true:255", "note": "GinacSym lsolve"}
+{"lib": "ginacsym", "case": "inv_z", "params": {"n": 16}, "reps": 3, "min_ms": 7.597481, "median_ms": 7.661591, "max_ms": 7.667183, "checksum": "1962", "note": "GinacSym inverse"}
+{"lib": "ginacsym", "case": "inv_z", "params": {"n": 32}, "reps": 1, "min_ms": 103.4232, "median_ms": 103.4232, "max_ms": 103.4232, "checksum": "8043", "note": "GinacSym inverse"}
+{"lib": "ginacsym", "case": "rank_z", "params": {"rows": 32, "cols": 48}, "reps": 2, "min_ms": 23.549535, "median_ms": 23.558286, "max_ms": 23.567037, "checksum": "32", "note": "GinacSym rank"}

@@ -1,0 +1,34 @@
+{"lib": "symengine", "case": "solve_poly_higher", "params": {"variant": "cubic", "p": 0}, "reps": 1, "min_ms": 0.052428, "median_ms": 0.052428, "max_ms": 0.052428, "checksum": "n=3;r0=-1.532088886238;r1=-0.347296355334;r2=1.879385241572", "note": "SymEngine solve (0.15 wrapper) + evalf(30), roots sorted ascending"}
+{"lib": "symengine", "case": "solve_poly_higher", "params": {"variant": "quartic_factorable", "p": 0}, "reps": 1, "min_ms": 0.021701, "median_ms": 0.021701, "max_ms": 0.021701, "checksum": "n=4;r0=-2.000000000000;r1=-1.000000000000;r2=1.000000000000;r3=2.000000000000", "note": "SymEngine solve (0.15 wrapper) + evalf(30), roots sorted ascending"}
+{"lib": "symengine", "case": "solve_poly_higher", "params": {"variant": "quartic_irreducible", "p": 0}, "reps": 1, "min_ms": 0.114583, "median_ms": 0.114583, "max_ms": 0.114583, "checksum": "n=4;r0=-1.827090915285;r1=-1.338261212718;r2=0.209056926535;r3=1.956295201468", "note": "SymEngine solve (0.15 wrapper) + evalf(30), roots sorted ascending"}
+{"lib": "symengine", "case": "factor_fp", "params": {"variant": "deg20_p998244353", "p": 998244353}, "skipped": "SymEngine 0.15.0 Python bindings expose no polynomial factorisation over GF(p)"}
+{"lib": "symengine", "case": "factor_fp", "params": {"variant": "deg40_p998244353", "p": 998244353}, "skipped": "SymEngine 0.15.0 Python bindings expose no polynomial factorisation over GF(p)"}
+{"lib": "symengine", "case": "factor_fp", "params": {"variant": "deg20_p65537", "p": 65537}, "skipped": "SymEngine 0.15.0 Python bindings expose no polynomial factorisation over GF(p)"}
+{"lib": "symengine", "case": "factor_fp", "params": {"variant": "deg40_p65537", "p": 65537}, "skipped": "SymEngine 0.15.0 Python bindings expose no polynomial factorisation over GF(p)"}
+{"lib": "symengine", "case": "factor_z", "params": {"variant": "cyclotomic_24", "p": 0}, "skipped": "SymEngine 0.15.0 Python bindings expose no polynomial factorisation over Z"}
+{"lib": "symengine", "case": "factor_z", "params": {"variant": "non_monic_prod", "p": 0}, "skipped": "SymEngine 0.15.0 Python bindings expose no polynomial factorisation over Z"}
+{"lib": "symengine", "case": "factor_z", "params": {"variant": "swinnerton_dyer_s3", "p": 0}, "skipped": "SymEngine 0.15.0 Python bindings expose no polynomial factorisation over Z"}
+{"lib": "symengine", "case": "factor_z", "params": {"variant": "swinnerton_dyer_s4", "p": 0}, "skipped": "SymEngine 0.15.0 Python bindings expose no polynomial factorisation over Z"}
+{"lib": "symengine", "case": "factor_mpoly", "params": {"variant": "bivar_deg6", "p": 0}, "skipped": "SymEngine 0.15.0 Python bindings expose no multivariate polynomial factorisation"}
+{"lib": "symengine", "case": "factor_mpoly", "params": {"variant": "trivar_lcc", "p": 0}, "skipped": "SymEngine 0.15.0 Python bindings expose no multivariate polynomial factorisation"}
+{"lib": "symengine", "case": "resultant_z", "params": {"variant": "univar_deg8", "p": 0}, "skipped": "SymEngine 0.15.0 Python bindings expose no resultant"}
+{"lib": "symengine", "case": "resultant_z", "params": {"variant": "bivar_deg5", "p": 0}, "skipped": "SymEngine 0.15.0 Python bindings expose no resultant"}
+{"lib": "symengine", "case": "discriminant_z", "params": {"variant": "deg6", "p": 0}, "skipped": "SymEngine 0.15.0 Python bindings expose no polynomial discriminant"}
+{"lib": "symengine", "case": "discriminant_z", "params": {"variant": "deg8", "p": 0}, "skipped": "SymEngine 0.15.0 Python bindings expose no polynomial discriminant"}
+{"lib": "symengine", "case": "isolate_real_roots", "params": {"variant": "wilkinson_8", "p": 0}, "skipped": "SymEngine 0.15.0 Python bindings expose no real-root isolation"}
+{"lib": "symengine", "case": "isolate_real_roots", "params": {"variant": "quintic", "p": 0}, "skipped": "SymEngine 0.15.0 Python bindings expose no real-root isolation"}
+{"lib": "symengine", "case": "isolate_real_roots", "params": {"variant": "deg12_mixed", "p": 0}, "skipped": "SymEngine 0.15.0 Python bindings expose no real-root isolation"}
+{"lib": "symengine", "case": "numerical_roots", "params": {"variant": "deg10", "p": 0}, "skipped": "SymEngine 0.15.0 Python bindings expose no numerical root finder"}
+{"lib": "symengine", "case": "numerical_roots", "params": {"variant": "deg20", "p": 0}, "skipped": "SymEngine 0.15.0 Python bindings expose no numerical root finder"}
+{"lib": "symengine", "case": "solve_inequality", "params": {"variant": "quad_x2_lt_4", "p": 0}, "skipped": "SymEngine 0.15.0 Python bindings expose no inequality solver"}
+{"lib": "symengine", "case": "solve_inequality", "params": {"variant": "product", "p": 0}, "skipped": "SymEngine 0.15.0 Python bindings expose no inequality solver"}
+{"lib": "symengine", "case": "solve_inequality", "params": {"variant": "quintic", "p": 0}, "skipped": "SymEngine 0.15.0 Python bindings expose no inequality solver"}
+{"lib": "symengine", "case": "rules_factor_expr", "params": {"variant": "x12_minus_1", "p": 0}, "skipped": "SymEngine 0.15.0 Python bindings expose no expression factor()"}
+{"lib": "symengine", "case": "rules_factor_expr", "params": {"variant": "xy_squared_diff", "p": 0}, "skipped": "SymEngine 0.15.0 Python bindings expose no expression factor()"}
+{"lib": "symengine", "case": "rules_apart", "params": {"variant": "a1", "p": 0}, "skipped": "SymEngine 0.15.0 Python bindings expose no apart()"}
+{"lib": "symengine", "case": "rules_apart", "params": {"variant": "a2", "p": 0}, "skipped": "SymEngine 0.15.0 Python bindings expose no apart()"}
+{"lib": "symengine", "case": "rules_collect", "params": {"variant": "three_var_50", "p": 0}, "skipped": "SymEngine 0.15.0 Python bindings expose no collect()"}
+{"lib": "symengine", "case": "rules_together", "params": {"variant": "four_terms", "p": 0}, "skipped": "SymEngine 0.15.0 Python bindings expose no together()"}
+{"lib": "symengine", "case": "rules_refine", "params": {"variant": "pos", "p": 0}, "skipped": "SymEngine 0.15.0 Python bindings expose no assumptions/refine layer"}
+{"lib": "symengine", "case": "rules_refine", "params": {"variant": "neg_x", "p": 0}, "skipped": "SymEngine 0.15.0 Python bindings expose no assumptions/refine layer"}
+{"lib": "symengine", "case": "rules_refine", "params": {"variant": "neg_y", "p": 0}, "skipped": "SymEngine 0.15.0 Python bindings expose no assumptions/refine layer"}

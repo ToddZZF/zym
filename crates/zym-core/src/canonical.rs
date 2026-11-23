@@ -1,0 +1,1504 @@
+//! Eager, deterministic canonicalization.
+//!
+//! `Add` and `Mul` normalization runs entirely inside thread-local scratch
+//! buffers (`SmallVec<[ExprId; 64]>`) before the intern table is queried:
+//! flatten -> sort -> merge -> intern. A cache hit performs zero heap
+//! allocations.
+//!
+//! Ordering is always content addressed: `(op, meta.hash64, structural_cmp)`.
+//! Raw `ExprId` values are never used as sort keys, which makes canonical forms
+//! independent of interning order (Alkahest's critical bug).
+
+use std::cell::RefCell;
+
+use smallvec::SmallVec;
+
+use crate::arena::{Arena, RegionKind};
+use crate::coeff::Coeff8;
+use crate::node::{
+    is_custom_fun_flags, ConstId, ExprId, ExtKind, ExtNode, NodeFlags, Op, RelOp, SetOp,
+    MAX_FLAT_ARITY,
+};
+use crate::symbol::{FunctionId, SymbolId};
+
+type IdBuf = SmallVec<[ExprId; 64]>;
+
+/// Numeric value of a leaf used by constant folding.
+#[derive(Clone, Copy, Debug)]
+enum NumericValue {
+    Exact(Coeff8),
+    Float(f64),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum NumericOp {
+    Add,
+    Mul,
+}
+
+fn parse_ratio_f64(s: &str) -> Option<f64> {
+    match s.split_once('/') {
+        Some((num, den)) => {
+            let n: f64 = num.trim().parse().ok()?;
+            let d: f64 = den.trim().parse().ok()?;
+            Some(n / d)
+        }
+        None => s.trim().parse().ok(),
+    }
+}
+
+thread_local! {
+    static ID_POOL: RefCell<Vec<IdBuf>> = const { RefCell::new(Vec::new()) };
+    static KEY_POOL: RefCell<Vec<SmallVec<[TermKey; 64]>>> = const { RefCell::new(Vec::new()) };
+    static FACTOR_POOL: RefCell<Vec<SmallVec<[FactorKey; 64]>>> = const { RefCell::new(Vec::new()) };
+    static CMP_STACK: RefCell<Vec<(ExprId, ExprId)>> = const { RefCell::new(Vec::new()) };
+    static SORT_KEY_POOL: RefCell<Vec<Vec<(u8, u64, ExprId)>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn with_sort_keys<R>(f: impl FnOnce(&mut Vec<(u8, u64, ExprId)>) -> R) -> R {
+    let mut buf = SORT_KEY_POOL
+        .with(|p| p.borrow_mut().pop())
+        .unwrap_or_default();
+    buf.clear();
+    let r = f(&mut buf);
+    SORT_KEY_POOL.with(|p| {
+        let mut pool = p.borrow_mut();
+        if pool.len() < 4 {
+            pool.push(buf);
+        }
+    });
+    r
+}
+
+/// Sorts `items` by the `(op, hash64)` prefix of the canonical order and then
+/// resolves equal-prefix runs with `tie`. `(op, hash64)` is a prefix of both
+/// `cmp_term_keys` and `cmp_canonical`, so the result is the exact total order
+/// while the hot comparisons become a cached-tuple comparison.
+fn sort_by_op_hash<T, F>(items: &mut [T], key: impl Fn(&T) -> (u8, u64), tie: F)
+where
+    F: Fn(&T, &T) -> std::cmp::Ordering,
+{
+    items.sort_unstable_by_key(|x| key(x));
+    let n = items.len();
+    let mut i = 0;
+    while i < n {
+        let (op, hash) = key(&items[i]);
+        let mut j = i + 1;
+        while j < n && key(&items[j]) == (op, hash) {
+            j += 1;
+        }
+        if j - i > 1 {
+            items[i..j].sort_unstable_by(&tie);
+        }
+        i = j;
+    }
+}
+
+fn with_ids<R>(f: impl FnOnce(&mut IdBuf) -> R) -> R {
+    let mut buf = ID_POOL.with(|p| p.borrow_mut().pop()).unwrap_or_default();
+    buf.clear();
+    let r = f(&mut buf);
+    ID_POOL.with(|p| {
+        let mut pool = p.borrow_mut();
+        if pool.len() < 8 {
+            pool.push(buf);
+        }
+    });
+    r
+}
+
+fn with_keys<R>(f: impl FnOnce(&mut SmallVec<[TermKey; 64]>) -> R) -> R {
+    let mut buf = KEY_POOL.with(|p| p.borrow_mut().pop()).unwrap_or_default();
+    buf.clear();
+    let r = f(&mut buf);
+    KEY_POOL.with(|p| {
+        let mut pool = p.borrow_mut();
+        if pool.len() < 8 {
+            pool.push(buf);
+        }
+    });
+    r
+}
+
+fn with_factors<R>(f: impl FnOnce(&mut SmallVec<[FactorKey; 64]>) -> R) -> R {
+    let mut buf = FACTOR_POOL
+        .with(|p| p.borrow_mut().pop())
+        .unwrap_or_default();
+    buf.clear();
+    let r = f(&mut buf);
+    FACTOR_POOL.with(|p| {
+        let mut pool = p.borrow_mut();
+        if pool.len() < 8 {
+            pool.push(buf);
+        }
+    });
+    r
+}
+
+/// Decomposed view of an `Add` term.
+#[derive(Clone, Copy, Debug)]
+struct TermKey {
+    coeff: Coeff8,
+    hash: u64,
+    body_op: u8,
+    /// The term exactly as it appeared in the (canonical) arena.
+    orig: ExprId,
+    /// Single body: the term itself. Mul body: the `Mul` node id.
+    body_id: u32,
+    body_start: u32,
+    body_len: u32,
+    is_const: bool,
+    /// True when the body came from a `Mul` node (as opposed to a bare term).
+    is_mul_body: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExpKind {
+    One,
+    Int(i128),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FactorKey {
+    base: ExprId,
+    exp: ExpKind,
+    orig: ExprId,
+}
+
+impl Arena {
+    #[inline]
+    fn const_coeff(&self, id: ExprId) -> Option<Coeff8> {
+        self.coeff_of(id)
+    }
+
+    #[inline]
+    fn is_const_node(&self, id: ExprId) -> bool {
+        matches!(self.op(id), Op::Zero | Op::Int | Op::Rat)
+    }
+
+    /// Numeric value of a canonical numeric leaf.
+    #[inline]
+    fn numeric_leaf(&self, id: ExprId) -> Option<NumericValue> {
+        match self.op(id) {
+            Op::Zero | Op::Int | Op::Rat => self.coeff_of(id).map(NumericValue::Exact),
+            Op::Ext => {
+                if let Some(v) = self.float_value(id) {
+                    return Some(NumericValue::Float(v));
+                }
+                // The non-finite constants are genuine numeric values for
+                // folding purposes (`oo + 1`, `0 * oo = nan`).
+                match self.const_id(id) {
+                    Some(ConstId::Infinity) => Some(NumericValue::Float(f64::INFINITY)),
+                    Some(ConstId::NegInfinity) => Some(NumericValue::Float(f64::NEG_INFINITY)),
+                    Some(ConstId::NaN) => Some(NumericValue::Float(f64::NAN)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Exact or approximate `f64` value of a coefficient.
+    fn coeff_to_f64(&self, c: Coeff8) -> f64 {
+        if let Some(v) = c.as_small_int() {
+            return v as f64;
+        }
+        if let Some((n, d)) = c.as_small_rat() {
+            return n as f64 / d as f64;
+        }
+        parse_ratio_f64(&c.to_string_value(self.big_of_coeff(c))).unwrap_or(f64::NAN)
+    }
+
+    /// Folds an all-numeric `Add`/`Mul` argument list when at least one `Float`
+    /// leaf is present. Without a `Float` the exact coefficient machinery
+    /// handles the same inputs, so this returns `None` to preserve exactness.
+    fn fold_numeric(&self, kind: RegionKind, op: NumericOp, args: &[ExprId]) -> Option<ExprId> {
+        let mut any_float = false;
+        for &id in args {
+            match self.numeric_leaf(id)? {
+                NumericValue::Exact(_) => {}
+                NumericValue::Float(_) => any_float = true,
+            }
+        }
+        if !any_float {
+            return None;
+        }
+        let mut acc = match op {
+            NumericOp::Add => 0.0f64,
+            NumericOp::Mul => 1.0f64,
+        };
+        for &id in args {
+            let v = match self.numeric_leaf(id).expect("checked above") {
+                NumericValue::Exact(c) => self.coeff_to_f64(c),
+                NumericValue::Float(v) => v,
+            };
+            acc = match op {
+                NumericOp::Add => acc + v,
+                NumericOp::Mul => acc * v,
+            };
+        }
+        Some(self.float(kind, acc))
+    }
+
+    fn intern_expr_int(&self, kind: RegionKind, v: i128) -> ExprId {
+        self.intern_int(kind, Coeff8::from_i128(v, self.big_for(kind)))
+    }
+
+    // ------------------------------------------------------------------
+    // Canonical ordering
+    // ------------------------------------------------------------------
+
+    /// Deterministic total order: `(op, hash64, structural_cmp)`.
+    pub fn cmp_canonical(&self, a: ExprId, b: ExprId) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        if a == b {
+            return Ordering::Equal;
+        }
+        let na = self.node(a);
+        let nb = self.node(b);
+        match (na.op as u8).cmp(&(nb.op as u8)) {
+            Ordering::Equal => {}
+            o => return o,
+        }
+        match self.meta(a).hash64.cmp(&self.meta(b).hash64) {
+            Ordering::Equal => {}
+            o => return o,
+        }
+        self.structural_cmp(a, b)
+    }
+
+    /// Iterative lexicographic structural comparison (explicit stack).
+    pub fn structural_cmp(&self, a: ExprId, b: ExprId) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        if a == b {
+            return Ordering::Equal;
+        }
+        CMP_STACK.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            stack.clear();
+            stack.push((a, b));
+            while let Some((x, y)) = stack.pop() {
+                if x == y {
+                    continue;
+                }
+                let nx = self.node(x);
+                let ny = self.node(y);
+                match (nx.op as u8).cmp(&(ny.op as u8)) {
+                    Ordering::Equal => {}
+                    o => return o,
+                }
+                match nx.flags.cmp(&ny.flags) {
+                    Ordering::Equal => {}
+                    o => return o,
+                }
+                match nx.op() {
+                    Op::Zero => {}
+                    Op::Int | Op::Rat => {
+                        let cx = self.coeff_of(x).unwrap();
+                        let cy = self.coeff_of(y).unwrap();
+                        match self.coeff_cmp(cx, cy) {
+                            Ordering::Equal => {}
+                            o => return o,
+                        }
+                    }
+                    Op::Sym => {
+                        let sx = SymbolId(nx.payload);
+                        let sy = SymbolId(ny.payload);
+                        match self.symbols.name(sx).cmp(self.symbols.name(sy)) {
+                            Ordering::Equal => {}
+                            o => return o,
+                        }
+                        // Different ids with the same name cannot occur.
+                        return Ordering::Equal;
+                    }
+                    Op::Fun => {
+                        if is_custom_fun_flags(nx.flags) {
+                            let sx = self.fun_custom_symbol(x).expect("custom function symbol");
+                            let sy = self.fun_custom_symbol(y).expect("custom function symbol");
+                            match self.symbols.name(sx).cmp(self.symbols.name(sy)) {
+                                Ordering::Equal => {}
+                                o => return o,
+                            }
+                        }
+                    }
+                    Op::Ext => {
+                        let ex = self.ext_of(x).expect("extension node");
+                        let ey = self.ext_of(y).expect("extension node");
+                        match (ex.kind as u8).cmp(&(ey.kind as u8)) {
+                            Ordering::Equal => {}
+                            o => return o,
+                        }
+                        match ex.sub.cmp(&ey.sub) {
+                            Ordering::Equal => {}
+                            o => return o,
+                        }
+                        match ex.aux_lo.cmp(&ey.aux_lo) {
+                            Ordering::Equal => {}
+                            o => return o,
+                        }
+                        match ex.aux_hi.cmp(&ey.aux_hi) {
+                            Ordering::Equal => {}
+                            o => return o,
+                        }
+                    }
+                    Op::Add | Op::Mul | Op::Pow => {}
+                }
+                let cx = self.children_of(x);
+                let cy = self.children_of(y);
+                match cx.len().cmp(&cy.len()) {
+                    Ordering::Equal => {}
+                    o => return o,
+                }
+                for i in (0..cx.len()).rev() {
+                    stack.push((cx[i], cy[i]));
+                }
+            }
+            Ordering::Equal
+        })
+    }
+
+    // ------------------------------------------------------------------
+    // Term decomposition for Add
+    // ------------------------------------------------------------------
+
+    fn term_key(&self, kind: RegionKind, term: ExprId) -> TermKey {
+        let n = self.node(term);
+        match n.op() {
+            Op::Zero | Op::Int | Op::Rat => TermKey {
+                coeff: self.coeff_for(kind, self.coeff_of(term).unwrap()),
+                hash: self.meta(term).hash64,
+                body_op: 0,
+                orig: term,
+                body_id: term.0,
+                body_start: 0,
+                body_len: 1,
+                is_const: true,
+                is_mul_body: false,
+            },
+            Op::Mul => {
+                let children = self.children_of(term);
+                let has_coeff = (n.flags & NodeFlags::HAS_COEFF) != 0;
+                let (coeff, start) = if has_coeff {
+                    (
+                        self.coeff_for(kind, self.coeff_of(children[0]).unwrap()),
+                        1u32,
+                    )
+                } else {
+                    (Coeff8::ONE, 0u32)
+                };
+                let body_len = (children.len() as u32) - start;
+                let (body_op, hash) = if body_len == 1 {
+                    let b = children[start as usize];
+                    (self.node(b).op as u8, self.meta(b).hash64)
+                } else {
+                    (
+                        Op::Mul as u8,
+                        self.hash_body(
+                            Op::Mul,
+                            NodeFlags::COMMUTATIVE | NodeFlags::EXACT,
+                            body_len as usize,
+                            children[start as usize..]
+                                .iter()
+                                .map(|&c| self.meta(c).hash64),
+                        ),
+                    )
+                };
+                TermKey {
+                    coeff,
+                    hash,
+                    body_op,
+                    orig: term,
+                    body_id: term.0,
+                    body_start: start,
+                    body_len,
+                    is_const: false,
+                    is_mul_body: true,
+                }
+            }
+            _ => TermKey {
+                coeff: Coeff8::ONE,
+                hash: self.meta(term).hash64,
+                body_op: n.op as u8,
+                orig: term,
+                body_id: term.0,
+                body_start: 0,
+                body_len: 1,
+                is_const: false,
+                is_mul_body: false,
+            },
+        }
+    }
+
+    #[inline]
+    fn body_children(&self, k: &TermKey) -> &[ExprId] {
+        let children = self.children_of(ExprId(k.body_id));
+        &children[k.body_start as usize..]
+    }
+
+    /// Canonical id of the single factor when `body_len == 1`.
+    #[inline]
+    fn single_body_id(&self, k: &TermKey) -> ExprId {
+        if k.is_mul_body {
+            self.body_children(k)[0]
+        } else {
+            ExprId(k.body_id)
+        }
+    }
+
+    /// Content equality that also unifies same-content nodes living in
+    /// different regions (a Base node and its Scratch twin have different
+    /// `ExprId`s but must fold as like terms).
+    #[inline]
+    fn body_content_eq(&self, a: ExprId, b: ExprId) -> bool {
+        a == b
+            || (self.meta(a).hash64 == self.meta(b).hash64
+                && self.cmp_canonical(a, b) == std::cmp::Ordering::Equal)
+    }
+
+    fn bodies_equal(&self, a: &TermKey, b: &TermKey) -> bool {
+        if a.is_const || b.is_const {
+            return a.is_const && b.is_const;
+        }
+        if a.body_op != b.body_op || a.body_len != b.body_len || a.hash != b.hash {
+            return false;
+        }
+        if a.body_len == 1 {
+            return self.body_content_eq(self.single_body_id(a), self.single_body_id(b));
+        }
+        if a.body_op == Op::Mul as u8 {
+            let ca = self.body_children(a);
+            let cb = self.body_children(b);
+            ca.len() == cb.len()
+                && ca
+                    .iter()
+                    .zip(cb.iter())
+                    .all(|(&x, &y)| self.body_content_eq(x, y))
+        } else {
+            self.body_content_eq(ExprId(a.body_id), ExprId(b.body_id))
+        }
+    }
+
+    /// Factor at position `i` of a term's body. For a bare term the body is
+    /// the single term id; for a `Mul` body it is the factor slice.
+    #[inline]
+    fn body_factor(&self, k: &TermKey, i: usize) -> ExprId {
+        if k.is_mul_body {
+            self.body_children(k)[i]
+        } else {
+            debug_assert_eq!(i, 0);
+            ExprId(k.body_id)
+        }
+    }
+
+    /// Lexicographic comparison of body factor slices. The same routine is
+    /// used for `body_len == 1` and `body_len > 1`, so the induced order on
+    /// term keys is transitive even when 32-bit hashes collide.
+    fn cmp_bodies(&self, a: &TermKey, b: &TermKey) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        if a.is_const || b.is_const {
+            return match (a.is_const, b.is_const) {
+                (true, true) => Ordering::Equal,
+                (true, false) => Ordering::Less,
+                (false, true) => Ordering::Greater,
+                (false, false) => unreachable!(),
+            };
+        }
+        let la = a.body_len as usize;
+        let lb = b.body_len as usize;
+        let n = la.min(lb);
+        for i in 0..n {
+            let x = self.body_factor(a, i);
+            let y = self.body_factor(b, i);
+            if x == y {
+                continue;
+            }
+            match self.cmp_canonical(x, y) {
+                Ordering::Equal => {}
+                o => return o,
+            }
+        }
+        la.cmp(&lb)
+    }
+
+    fn cmp_term_keys(&self, a: &TermKey, b: &TermKey) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match a.body_op.cmp(&b.body_op) {
+            Ordering::Equal => {}
+            o => return o,
+        }
+        match a.hash.cmp(&b.hash) {
+            Ordering::Equal => {}
+            o => return o,
+        }
+        match self.cmp_bodies(a, b) {
+            Ordering::Equal => {}
+            o => return o,
+        }
+        a.coeff.0.cmp(&b.coeff.0)
+    }
+
+    fn rebuild_term(&self, kind: RegionKind, k: &TermKey, coeff: Coeff8) -> ExprId {
+        if k.is_const {
+            return self.intern_int(kind, coeff);
+        }
+        if k.is_mul_body {
+            let body: &[ExprId] = self.body_children(k);
+            if body.len() == 1 && self.coeff_is_one(kind, coeff) {
+                return body[0];
+            }
+            with_ids(|buf| {
+                if !self.coeff_is_one(kind, coeff) {
+                    let c = self.intern_int(kind, coeff);
+                    buf.push(c);
+                }
+                buf.extend_from_slice(body);
+                self.mul(kind, buf)
+            })
+        } else {
+            let base = ExprId(k.body_id);
+            if self.coeff_is_one(kind, coeff) {
+                base
+            } else {
+                let c = self.intern_int(kind, coeff);
+                self.mul(kind, &[c, base])
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Flattening
+    // ------------------------------------------------------------------
+
+    fn flatten_into(&self, op: Op, args: &[ExprId], out: &mut IdBuf) {
+        with_ids(|stack| {
+            stack.clear();
+            for &a in args.iter().rev() {
+                stack.push(a);
+            }
+            while let Some(id) = stack.pop() {
+                let n = self.node(id);
+                if n.op() == op && n.flags & NodeFlags::COMMUTATIVE != 0 {
+                    let children = self.children_of(id);
+                    if out.len() + children.len() <= MAX_FLAT_ARITY {
+                        for &c in children.iter().rev() {
+                            stack.push(c);
+                        }
+                        continue;
+                    }
+                }
+                out.push(id);
+            }
+        });
+    }
+
+    fn sort_terms(&self, keys: &mut SmallVec<[TermKey; 64]>) {
+        if keys.len() < 16 {
+            for i in 1..keys.len() {
+                let mut j = i;
+                while j > 0 && self.cmp_term_keys(&keys[j - 1], &keys[j]).is_gt() {
+                    keys.swap(j - 1, j);
+                    j -= 1;
+                }
+            }
+        } else {
+            sort_by_op_hash(
+                keys,
+                |k| (k.body_op, k.hash),
+                |a, b| self.cmp_term_keys(a, b),
+            );
+        }
+    }
+
+    fn sort_ids_canonical(&self, ids: &mut IdBuf) {
+        if ids.len() < 16 {
+            for i in 1..ids.len() {
+                let mut j = i;
+                while j > 0 && self.cmp_canonical(ids[j - 1], ids[j]).is_gt() {
+                    ids.swap(j - 1, j);
+                    j -= 1;
+                }
+            }
+        } else {
+            let n = ids.len();
+            with_sort_keys(|keyed| {
+                keyed.reserve(n);
+                for &id in ids.iter() {
+                    keyed.push((self.op(id) as u8, self.meta(id).hash64, id));
+                }
+                keyed.sort_unstable_by_key(|&(op, hash, _)| (op, hash));
+                let mut i = 0;
+                while i < n {
+                    let (op, hash) = (keyed[i].0, keyed[i].1);
+                    let mut j = i + 1;
+                    while j < n && keyed[j].0 == op && keyed[j].1 == hash {
+                        j += 1;
+                    }
+                    if j - i > 1 {
+                        keyed[i..j].sort_unstable_by(|a, b| self.cmp_canonical(a.2, b.2));
+                    }
+                    i = j;
+                }
+                for (slot, &(_, _, id)) in ids.iter_mut().zip(keyed.iter()) {
+                    *slot = id;
+                }
+            });
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Public eager constructors
+    // ------------------------------------------------------------------
+
+    #[inline]
+    fn kind_of(&self, id: ExprId) -> RegionKind {
+        if id.is_scratch() {
+            RegionKind::Scratch
+        } else {
+            RegionKind::Base
+        }
+    }
+
+    /// Debug-time structural invariant check for the canonical constructors.
+    ///
+    /// Verifies, for `Add`/`Mul`/`Pow`:
+    ///
+    /// * strictly sorted children (`cmp_canonical` is a strict order here);
+    /// * no nested `Add` inside `Add` and no nested `Mul` inside `Mul`;
+    /// * no redundant `0`/`1` terms or factors (a `Mul` coefficient is never
+    ///   `0` or `1`, and no other child of a `Mul` is a constant);
+    /// * `Add` has at most one constant term and it sits at slot 0;
+    /// * `Pow` has exactly two children, neither the constant `0` nor `1`, and
+    ///   an integer exponent never wraps another `Pow` base.
+    ///
+    /// Cheap enough for debug builds and never compiled into release builds.
+    pub fn is_canonical(&self, id: ExprId) -> bool {
+        match self.op(id) {
+            Op::Zero | Op::Int | Op::Rat | Op::Sym | Op::Fun | Op::Ext => true,
+            Op::Add => {
+                let ch = self.children_of(id);
+                if ch.len() < 2 {
+                    return false;
+                }
+                let mut consts = 0usize;
+                for &c in ch {
+                    if self.op(c) == Op::Zero || self.op(c) == Op::Add {
+                        return false;
+                    }
+                    if self.is_const_node(c) {
+                        consts += 1;
+                    }
+                }
+                if consts > 1 || (consts == 1 && !self.is_const_node(ch[0])) {
+                    return false;
+                }
+                if (self.node(id).flags & NodeFlags::HAS_COEFF != 0) != (consts == 1) {
+                    return false;
+                }
+                ch.windows(2)
+                    .all(|w| self.cmp_canonical(w[0], w[1]).is_lt())
+            }
+            Op::Mul => {
+                let ch = self.children_of(id);
+                if ch.len() < 2 {
+                    return false;
+                }
+                if ch.iter().any(|&c| self.op(c) == Op::Mul) {
+                    return false;
+                }
+                let has_coeff = self.node(id).flags & NodeFlags::HAS_COEFF != 0;
+                let kind = self.kind_of(id);
+                let coeff_len = if has_coeff {
+                    let Some(c) = self.const_coeff(ch[0]) else {
+                        return false;
+                    };
+                    if self.coeff_is_zero(kind, c) || self.coeff_is_one(kind, c) {
+                        return false;
+                    }
+                    1
+                } else {
+                    0
+                };
+                if ch[coeff_len..]
+                    .iter()
+                    .any(|&c| self.const_coeff(c).is_some())
+                {
+                    return false;
+                }
+                ch.windows(2)
+                    .all(|w| self.cmp_canonical(w[0], w[1]).is_lt())
+            }
+            Op::Pow => {
+                let ch = self.children_of(id);
+                if ch.len() != 2 {
+                    return false;
+                }
+                let kind = self.kind_of(id);
+                if let Some(c) = self.const_coeff(ch[1]) {
+                    if self.coeff_is_zero(kind, c) || self.coeff_is_one(kind, c) {
+                        return false;
+                    }
+                }
+                if let Some(c) = self.const_coeff(ch[0]) {
+                    if self.coeff_is_zero(kind, c) || self.coeff_is_one(kind, c) {
+                        return false;
+                    }
+                }
+                // An integer outer exponent flattens `(x^a)^b` only when the
+                // inner exponent is a constant as well; a nested Pow with a
+                // symbolic inner exponent is a genuine canonical node.
+                if self.op(ch[0]) == Op::Pow {
+                    let inner_children = self.children_of(ch[0]);
+                    if inner_children.len() != 2 {
+                        return false;
+                    }
+                    let inner_const = self.const_coeff(inner_children[1]);
+                    let outer_const = self.const_coeff(ch[1]);
+                    if let (Some(outer), Some(_)) = (outer_const, inner_const) {
+                        if self.coeff_is_integer(kind, outer) {
+                            return false;
+                        }
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    /// Canonical `Add`. Flattens, sorts, folds constants and merges like terms.
+    pub fn add(&self, kind: RegionKind, args: &[ExprId]) -> ExprId {
+        let id = self.add_impl(kind, args);
+        debug_assert!(self.is_canonical(id), "add produced a non-canonical node");
+        id
+    }
+
+    fn add_impl(&self, kind: RegionKind, args: &[ExprId]) -> ExprId {
+        if args.is_empty() {
+            return ExprId::ZERO;
+        }
+        if self.has_float.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Some(folded) = self.fold_numeric(kind, NumericOp::Add, args) {
+                return folded;
+            }
+        }
+        // Common rewrite shape: one constant plus one canonical non-constant
+        // term. Nothing flattens, nothing merges, and the constant is already
+        // in canonical (first) position because Int/Rat sort before every
+        // compound operator. This skips the term-key/sort/rebuild machinery.
+        if args.len() == 2 {
+            let a = args[0];
+            let b = args[1];
+            if self.const_coeff(a).is_some() && self.const_coeff(b).is_none() {
+                if let Some(out) = self.add_const_term(kind, a, b) {
+                    return out;
+                }
+            } else if self.const_coeff(b).is_some() && self.const_coeff(a).is_none() {
+                if let Some(out) = self.add_const_term(kind, b, a) {
+                    return out;
+                }
+            }
+        }
+        with_ids(|flat| {
+            self.flatten_into(Op::Add, args, flat);
+            with_keys(|keys| {
+                for &id in flat.iter() {
+                    keys.push(self.term_key(kind, id));
+                }
+                self.sort_terms(keys);
+
+                with_ids(|out| {
+                    out.clear();
+                    let mut const_sum: Option<Coeff8> = None;
+                    let mut i = 0;
+                    while i < keys.len() {
+                        let mut j = i + 1;
+                        while j < keys.len() && self.bodies_equal(&keys[i], &keys[j]) {
+                            j += 1;
+                        }
+                        let mut sum = keys[i].coeff;
+                        for k in (i + 1)..j {
+                            sum = self.coeff_add(kind, sum, keys[k].coeff);
+                        }
+                        if keys[i].is_const {
+                            const_sum = Some(match const_sum {
+                                Some(prev) => self.coeff_add(kind, prev, sum),
+                                None => sum,
+                            });
+                        } else if !self.coeff_is_zero(kind, sum) {
+                            // No like terms merged (and the input term is
+                            // already canonical), so rebuilding through
+                            // `mul` would reproduce exactly this id.
+                            if j == i + 1 && self.is_canonical(keys[i].orig) {
+                                out.push(keys[i].orig);
+                            } else {
+                                out.push(self.rebuild_term(kind, &keys[i], sum));
+                            }
+                        }
+                        i = j;
+                    }
+                    if let Some(c) = const_sum {
+                        if !self.coeff_is_zero(kind, c) {
+                            out.push(self.intern_int(kind, c));
+                        }
+                    }
+
+                    if out.is_empty() {
+                        return ExprId::ZERO;
+                    }
+                    if out.len() == 1 {
+                        return out[0];
+                    }
+                    self.sort_ids_canonical(out);
+                    let has_coeff = self.is_const_node(out[0]);
+                    let mut flags = NodeFlags::COMMUTATIVE | NodeFlags::EXACT;
+                    if has_coeff {
+                        flags |= NodeFlags::HAS_COEFF;
+                    }
+                    self.intern_node(kind, Op::Add, flags, out)
+                })
+            })
+        })
+    }
+
+    /// Direct canonical `const + term` construction for the two-operand case.
+    /// Returns `None` when the general path is required (zero constant or an
+    /// `Add` operand that must be flattened).
+    #[inline]
+    fn add_const_term(&self, kind: RegionKind, c: ExprId, term: ExprId) -> Option<ExprId> {
+        let cc = self.coeff_of(c)?;
+        if self.coeff_is_zero(kind, cc) {
+            return Some(term);
+        }
+        if self.op(term) == Op::Add {
+            return None;
+        }
+        let out = [c, term];
+        Some(self.intern_node(
+            kind,
+            Op::Add,
+            NodeFlags::COMMUTATIVE | NodeFlags::EXACT | NodeFlags::HAS_COEFF,
+            &out,
+        ))
+    }
+
+    /// Canonical `Mul`. Folds coefficients, merges equal bases by adding
+    /// exponents, sorts factors deterministically.
+    pub fn mul(&self, kind: RegionKind, args: &[ExprId]) -> ExprId {
+        let id = self.mul_impl(kind, args);
+        debug_assert!(self.is_canonical(id), "mul produced a non-canonical node");
+        id
+    }
+
+    fn mul_impl(&self, kind: RegionKind, args: &[ExprId]) -> ExprId {
+        if args.is_empty() {
+            return ExprId::ONE;
+        }
+        if self.has_float.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Some(folded) = self.fold_numeric(kind, NumericOp::Mul, args) {
+                return folded;
+            }
+        }
+        with_ids(|flat| {
+            self.flatten_into(Op::Mul, args, flat);
+            let mut coeff = Coeff8::ONE;
+            let mut has_non_const = false;
+            for &id in flat.iter() {
+                match self.const_coeff(id) {
+                    Some(c) => {
+                        coeff = self.coeff_mul(kind, coeff, c);
+                        if self.coeff_is_zero(kind, coeff) {
+                            return ExprId::ZERO;
+                        }
+                    }
+                    None => has_non_const = true,
+                }
+            }
+            if !has_non_const {
+                return self.intern_int(kind, coeff);
+            }
+            if self.coeff_is_zero(kind, coeff) {
+                return ExprId::ZERO;
+            }
+
+            with_factors(|factors| {
+                factors.clear();
+                for &id in flat.iter() {
+                    if self.const_coeff(id).is_some() {
+                        continue;
+                    }
+                    factors.push(self.factor_key(kind, id));
+                }
+                self.sort_factors(factors);
+
+                with_ids(|merged| {
+                    merged.clear();
+                    let mut i = 0;
+                    while i < factors.len() {
+                        let base = factors[i].base;
+                        let mut sum: i128 = match factors[i].exp {
+                            ExpKind::One => 1,
+                            ExpKind::Int(v) => v,
+                        };
+                        let mut j = i + 1;
+                        while j < factors.len() && self.body_content_eq(factors[j].base, base) {
+                            match factors[j].exp {
+                                ExpKind::One => sum += 1,
+                                ExpKind::Int(v) => sum += v,
+                            }
+                            j += 1;
+                        }
+                        if sum == 1 {
+                            // Factor bases were filtered to exclude numeric
+                            // constants, so this is the common no-merge path.
+                            merged.push(base);
+                        } else if sum != 0 {
+                            let e = self.intern_expr_int(kind, sum);
+                            let factor = self.pow(kind, base, e);
+                            // Merging powers can produce a constant
+                            // (I*I -> -1, x*x^-1 -> 1). Fold it into the
+                            // numeric coefficient instead of emitting a Mul
+                            // with two constant children.
+                            if let Some(c) = self.const_coeff(factor) {
+                                coeff = self.coeff_mul(kind, coeff, c);
+                                if self.coeff_is_zero(kind, coeff) {
+                                    return ExprId::ZERO;
+                                }
+                            } else {
+                                merged.push(factor);
+                            }
+                        }
+                        i = j;
+                    }
+                    if merged.is_empty() {
+                        return self.intern_int(kind, coeff);
+                    }
+                    if merged.len() == 1 && self.coeff_is_one(kind, coeff) {
+                        return merged[0];
+                    }
+                    self.sort_ids_canonical(merged);
+                    let mut flags = NodeFlags::COMMUTATIVE | NodeFlags::EXACT;
+                    if !self.coeff_is_one(kind, coeff) {
+                        flags |= NodeFlags::HAS_COEFF;
+                        let c = self.intern_int(kind, coeff);
+                        with_ids(|with_coeff| {
+                            with_coeff.clear();
+                            with_coeff.push(c);
+                            with_coeff.extend_from_slice(merged);
+                            self.intern_node(kind, Op::Mul, flags, with_coeff)
+                        })
+                    } else {
+                        self.intern_node(kind, Op::Mul, flags, merged)
+                    }
+                })
+            })
+        })
+    }
+
+    fn factor_key(&self, kind: RegionKind, id: ExprId) -> FactorKey {
+        let n = self.node(id);
+        if n.op() == Op::Pow {
+            let children = self.children_of(id);
+            let base = children[0];
+            if let Some(c) = self.coeff_of(children[1]) {
+                if let Some(v) = self.coeff_to_i64(kind, c) {
+                    if v != 0 {
+                        return FactorKey {
+                            base,
+                            exp: ExpKind::Int(v as i128),
+                            orig: id,
+                        };
+                    }
+                }
+            }
+            // Symbolic or non-integer exponent: treat the whole Pow as opaque.
+            FactorKey {
+                base: id,
+                exp: ExpKind::One,
+                orig: id,
+            }
+        } else {
+            FactorKey {
+                base: id,
+                exp: ExpKind::One,
+                orig: id,
+            }
+        }
+    }
+
+    fn sort_factors(&self, factors: &mut SmallVec<[FactorKey; 64]>) {
+        let cmp = |a: &FactorKey, b: &FactorKey| -> std::cmp::Ordering {
+            if a.base == b.base {
+                return if a.orig == b.orig {
+                    std::cmp::Ordering::Equal
+                } else {
+                    self.cmp_canonical(a.orig, b.orig)
+                };
+            }
+            self.cmp_canonical(a.base, b.base)
+        };
+        if factors.len() < 16 {
+            for i in 1..factors.len() {
+                let mut j = i;
+                while j > 0 && cmp(&factors[j - 1], &factors[j]).is_gt() {
+                    factors.swap(j - 1, j);
+                    j -= 1;
+                }
+            }
+        } else {
+            factors.sort_unstable_by(cmp);
+        }
+    }
+
+    /// Canonical `Pow`: folds `x^0`, `x^1`, `0^n`, `1^x`, `(x^a)^b`.
+    pub fn pow(&self, kind: RegionKind, base: ExprId, exp: ExprId) -> ExprId {
+        let id = self.pow_impl(kind, base, exp);
+        debug_assert!(self.is_canonical(id), "pow produced a non-canonical node");
+        id
+    }
+
+    fn pow_impl(&self, kind: RegionKind, base: ExprId, exp: ExprId) -> ExprId {
+        let mut base = base;
+        let mut exp = exp;
+
+        // 1^x = 1 for every exponent, including symbolic ones.
+        if let Some(bc) = self.const_coeff(base) {
+            if self.coeff_is_one(kind, bc) {
+                return ExprId::ONE;
+            }
+        }
+
+        loop {
+            let Some(ec) = self.const_coeff(exp) else {
+                break;
+            };
+            if self.coeff_is_zero(kind, ec) {
+                return ExprId::ONE;
+            }
+            if self.coeff_is_one(kind, ec) {
+                return base;
+            }
+            // Exact powers of the imaginary unit: I^(4k+r) -> I^r, with
+            // Euclidean reduction so negative exponents fold correctly
+            // (I^-1 = -I).
+            if self.const_id(base) == Some(ConstId::I) {
+                if let Some(k) = self.coeff_to_i64(kind, ec) {
+                    return match k.rem_euclid(4) {
+                        0 => ExprId::ONE,
+                        1 => base,
+                        2 => self.intern_expr_int(kind, -1),
+                        _ => self.neg(kind, base),
+                    };
+                }
+            }
+            let bn = self.node(base);
+            if bn.op() == Op::Zero {
+                if self.coeff_is_positive(kind, ec) {
+                    return ExprId::ZERO;
+                }
+                break;
+            }
+            // (x^a)^b -> x^(a*b) when b is an integer.
+            if bn.op() == Op::Pow && self.coeff_is_integer(kind, ec) {
+                let children = self.children_of(base);
+                if let Some(inner) = self.const_coeff(children[1]) {
+                    let prod = self.coeff_mul(kind, inner, ec);
+                    base = children[0];
+                    exp = self.intern_int(kind, prod);
+                    continue;
+                }
+            }
+            break;
+        }
+
+        let small_int_exp = {
+            match self.const_coeff(exp) {
+                Some(c) => self.coeff_to_i64(kind, c).is_some(),
+                None => false,
+            }
+        };
+        let mut flags = NodeFlags::EXACT;
+        if self.node(base).op() == Op::Sym && small_int_exp {
+            flags |= NodeFlags::SMALL_INT_EXP;
+        }
+        self.intern_node(kind, Op::Pow, flags, &[base, exp])
+    }
+
+    /// Canonical function application. Accepts either a built-in [`FunKind`]
+    /// or a custom function symbol via [`FunctionId`].
+    pub fn fun<F: Into<FunctionId>>(&self, kind: RegionKind, f: F, args: &[ExprId]) -> ExprId {
+        match f.into() {
+            FunctionId::Builtin(builtin) => self.intern_fun(kind, builtin, args),
+            FunctionId::Custom(sym) => self.intern_custom_fun(kind, sym, args),
+        }
+    }
+
+    /// Canonical user-defined function application. `func` is the symbol naming
+    /// the function; the number of distinct functions is unbounded.
+    pub fn fun_custom(&self, kind: RegionKind, func: SymbolId, args: &[ExprId]) -> ExprId {
+        self.intern_custom_fun(kind, func, args)
+    }
+
+    /// Negation, represented as `-1 * x`.
+    ///
+    /// The fast paths build the already-canonical `Mul` directly: a constant
+    /// is negated in place, an existing coefficient is flipped, and otherwise
+    /// `-1` is prepended to an already sorted factor list.
+    pub fn neg(&self, kind: RegionKind, x: ExprId) -> ExprId {
+        let n = self.node(x);
+        match n.op() {
+            Op::Zero => ExprId::ZERO,
+            Op::Int | Op::Rat => {
+                let c = self.coeff_of(x).expect("constant coefficient");
+                self.intern_int(kind, self.coeff_neg(kind, c))
+            }
+            Op::Mul => {
+                let children = self.children_of(x);
+                let mut buf: SmallVec<[ExprId; 8]> = SmallVec::with_capacity(children.len() + 1);
+                if n.flags & NodeFlags::HAS_COEFF != 0 {
+                    let c = self.coeff_of(children[0]).expect("coefficient");
+                    let nc = self.coeff_neg(kind, c);
+                    if self.coeff_is_one(kind, nc) {
+                        if children.len() == 2 {
+                            return children[1];
+                        }
+                        return self.intern_node(
+                            kind,
+                            Op::Mul,
+                            NodeFlags::COMMUTATIVE | NodeFlags::EXACT,
+                            &children[1..],
+                        );
+                    }
+                    buf.push(self.intern_int(kind, nc));
+                    buf.extend_from_slice(&children[1..]);
+                } else {
+                    buf.push(self.intern_expr_int(kind, -1));
+                    buf.extend_from_slice(children);
+                }
+                self.intern_node(
+                    kind,
+                    Op::Mul,
+                    NodeFlags::COMMUTATIVE | NodeFlags::EXACT | NodeFlags::HAS_COEFF,
+                    &buf,
+                )
+            }
+            Op::Ext => {
+                if let Some(v) = self.float_value(x) {
+                    return self.float(kind, -v);
+                }
+                let minus_one = self.intern_expr_int(kind, -1);
+                self.intern_node(
+                    kind,
+                    Op::Mul,
+                    NodeFlags::COMMUTATIVE | NodeFlags::EXACT | NodeFlags::HAS_COEFF,
+                    &[minus_one, x],
+                )
+            }
+            _ => {
+                let minus_one = self.intern_expr_int(kind, -1);
+                self.intern_node(
+                    kind,
+                    Op::Mul,
+                    NodeFlags::COMMUTATIVE | NodeFlags::EXACT | NodeFlags::HAS_COEFF,
+                    &[minus_one, x],
+                )
+            }
+        }
+    }
+
+    pub fn sub(&self, kind: RegionKind, a: ExprId, b: ExprId) -> ExprId {
+        let neg_b = self.neg(kind, b);
+        self.add(kind, &[a, neg_b])
+    }
+
+    /// Convenience: builds `Int`/`Rat` from an `i64`.
+    pub fn int(&self, kind: RegionKind, v: i64) -> ExprId {
+        self.intern_expr_int(kind, v as i128)
+    }
+
+    /// Convenience: builds a small rational `num/den`.
+    pub fn rat(&self, kind: RegionKind, num: i64, den: i64) -> ExprId {
+        let c = Coeff8::from_rat_i128(num as i128, den as i128, self.big_for(kind))
+            .expect("non-zero denominator");
+        self.intern_int(kind, c)
+    }
+
+    // ------------------------------------------------------------------
+    // Constants, complex and float leaves
+    // ------------------------------------------------------------------
+
+    /// Mathematical constant leaf in `region`.
+    pub fn const_in(&self, region: RegionKind, id: ConstId) -> ExprId {
+        if matches!(id, ConstId::Infinity | ConstId::NegInfinity | ConstId::NaN) {
+            // Non-finite constants participate in numeric folding like Float
+            // leaves (`oo + 1`, `0 * oo = nan`).
+            self.has_float
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.intern_ext(region, ExtNode::new(ExtKind::Const, id as u16, 0, 0), &[])
+    }
+
+    pub fn pi(&self) -> ExprId {
+        self.const_in(RegionKind::Base, ConstId::Pi)
+    }
+
+    pub fn euler_e(&self) -> ExprId {
+        self.const_in(RegionKind::Base, ConstId::E)
+    }
+
+    pub fn imag_i(&self) -> ExprId {
+        self.const_in(RegionKind::Base, ConstId::I)
+    }
+
+    pub fn infinity(&self) -> ExprId {
+        self.const_in(RegionKind::Base, ConstId::Infinity)
+    }
+
+    pub fn neg_infinity(&self) -> ExprId {
+        self.const_in(RegionKind::Base, ConstId::NegInfinity)
+    }
+
+    pub fn nan(&self) -> ExprId {
+        self.const_in(RegionKind::Base, ConstId::NaN)
+    }
+
+    pub fn euler_gamma(&self) -> ExprId {
+        self.const_in(RegionKind::Base, ConstId::EulerGamma)
+    }
+
+    pub fn catalan(&self) -> ExprId {
+        self.const_in(RegionKind::Base, ConstId::Catalan)
+    }
+
+    pub fn golden_ratio(&self) -> ExprId {
+        self.const_in(RegionKind::Base, ConstId::GoldenRatio)
+    }
+
+    /// Canonical `f64` leaf. `-0.0` normalizes to `0.0`, every NaN payload to
+    /// `ConstId::NaN`, and infinities to the corresponding constant.
+    pub fn float(&self, kind: RegionKind, val: f64) -> ExprId {
+        if val.is_nan() {
+            return self.const_in(kind, ConstId::NaN);
+        }
+        if val == f64::INFINITY {
+            return self.const_in(kind, ConstId::Infinity);
+        }
+        if val == f64::NEG_INFINITY {
+            return self.const_in(kind, ConstId::NegInfinity);
+        }
+        let val = if val == 0.0 { 0.0 } else { val };
+        let bits = val.to_bits();
+        self.intern_ext(kind, ExtNode::with_aux_u64(ExtKind::Float, 0, bits), &[])
+    }
+
+    /// Value of a canonical `Float` leaf.
+    pub fn float_value(&self, id: ExprId) -> Option<f64> {
+        let ext = self.ext_of(id)?;
+        if ext.kind == ExtKind::Float {
+            Some(f64::from_bits(ext.aux_u64()))
+        } else {
+            None
+        }
+    }
+
+    /// Exact Gaussian/rational complex constructor.
+    ///
+    /// The canonical representation is the ordinary `re + im*I` expression, so
+    /// `arena.complex(1, 2)` and the literal `1 + 2*I` intern to the same
+    /// `ExprId` by construction. A zero imaginary part demotes to a real
+    /// `Int`/`Rat` leaf.
+    pub fn complex(&self, kind: RegionKind, re: Coeff8, im: Coeff8) -> ExprId {
+        if self.coeff_is_zero(kind, im) {
+            return self.intern_int(kind, re);
+        }
+        let re = self.intern_int(kind, re);
+        let im = self.intern_int(kind, im);
+        self.complex_from_parts(kind, re, im)
+    }
+
+    /// Builds the canonical `re + im*I` form from already-interned parts.
+    pub fn complex_from_parts(&self, kind: RegionKind, re: ExprId, im: ExprId) -> ExprId {
+        let i = self.const_in(kind, ConstId::I);
+        let im_i = self.mul(kind, &[im, i]);
+        self.add(kind, &[re, im_i])
+    }
+
+    // ------------------------------------------------------------------
+    // Relations and sets
+    // ------------------------------------------------------------------
+
+    /// Relation node `lhs <op> rhs`.
+    pub fn relation(&self, kind: RegionKind, op: RelOp, lhs: ExprId, rhs: ExprId) -> ExprId {
+        self.intern_ext(
+            kind,
+            ExtNode::new(ExtKind::Relation, op as u16, 0, 0),
+            &[lhs, rhs],
+        )
+    }
+
+    fn set_node(&self, kind: RegionKind, op: SetOp, aux_lo: u32, children: &[ExprId]) -> ExprId {
+        self.intern_ext(
+            kind,
+            ExtNode::new(ExtKind::Set, op as u16, aux_lo, 0),
+            children,
+        )
+    }
+
+    /// Interval with explicit endpoint openness flags.
+    pub fn interval(
+        &self,
+        kind: RegionKind,
+        lo: ExprId,
+        hi: ExprId,
+        left_open: bool,
+        right_open: bool,
+    ) -> ExprId {
+        let mut flags = 0;
+        if left_open {
+            flags |= SetOp::INTERVAL_LEFT_OPEN;
+        }
+        if right_open {
+            flags |= SetOp::INTERVAL_RIGHT_OPEN;
+        }
+        self.set_node(kind, SetOp::Interval, flags, &[lo, hi])
+    }
+
+    /// Sorted, duplicate-free finite set. An empty input yields the empty set.
+    pub fn finite_set(&self, kind: RegionKind, items: &[ExprId]) -> ExprId {
+        let mut sorted: SmallVec<[ExprId; 16]> = SmallVec::from_slice(items);
+        sorted.sort_unstable_by(|&a, &b| self.cmp_canonical(a, b));
+        sorted.dedup_by(|a, b| self.cmp_canonical(*a, *b) == std::cmp::Ordering::Equal);
+        match sorted.len() {
+            0 => self.empty_set_in(kind),
+            1 => sorted[0],
+            _ => self.set_node(kind, SetOp::FiniteSet, 0, &sorted),
+        }
+    }
+
+    /// The empty set in the base region.
+    pub fn empty_set(&self) -> ExprId {
+        self.empty_set_in(RegionKind::Base)
+    }
+
+    /// The empty set in an explicit region.
+    pub fn empty_set_in(&self, kind: RegionKind) -> ExprId {
+        self.set_node(kind, SetOp::Empty, 0, &[])
+    }
+
+    /// The universal set in the base region.
+    pub fn universal_set(&self) -> ExprId {
+        self.universal_set_in(RegionKind::Base)
+    }
+
+    /// The universal set in an explicit region.
+    pub fn universal_set_in(&self, kind: RegionKind) -> ExprId {
+        self.set_node(kind, SetOp::Universal, 0, &[])
+    }
+
+    fn flatten_set_op(&self, op: SetOp, sets: &[ExprId]) -> IdBuf {
+        let mut out: IdBuf = SmallVec::new();
+        let mut stack: Vec<ExprId> = sets.iter().rev().copied().collect();
+        while let Some(id) = stack.pop() {
+            if let Some(ext) = self.ext_of(id) {
+                if ext.kind == ExtKind::Set && ext.sub == op as u16 {
+                    for &c in self.children_of(id).iter().rev() {
+                        stack.push(c);
+                    }
+                    continue;
+                }
+                if ext.kind == ExtKind::Set && ext.sub == SetOp::Empty as u16 {
+                    continue;
+                }
+            }
+            out.push(id);
+        }
+        out.sort_unstable_by(|&a, &b| self.cmp_canonical(a, b));
+        out.dedup_by(|a, b| self.cmp_canonical(*a, *b) == std::cmp::Ordering::Equal);
+        out
+    }
+
+    /// Union of sets; flattens nested unions and drops the empty set.
+    pub fn set_union(&self, kind: RegionKind, sets: &[ExprId]) -> ExprId {
+        let flat = self.flatten_set_op(SetOp::Union, sets);
+        match flat.len() {
+            0 => self.empty_set_in(kind),
+            1 => flat[0],
+            _ => self.set_node(kind, SetOp::Union, 0, &flat),
+        }
+    }
+
+    /// Intersection of sets; flattens nested intersections. An empty input or
+    /// an explicit empty-set operand yields the empty set.
+    pub fn set_intersection(&self, kind: RegionKind, sets: &[ExprId]) -> ExprId {
+        let flat = self.flatten_set_op(SetOp::Intersection, sets);
+        if flat.is_empty() {
+            return self.universal_set_in(kind);
+        }
+        if flat.len() == 1 {
+            return flat[0];
+        }
+        self.set_node(kind, SetOp::Intersection, 0, &flat)
+    }
+
+    /// Set complement `universal \\ set`.
+    pub fn set_complement(&self, kind: RegionKind, set: ExprId) -> ExprId {
+        self.set_node(kind, SetOp::Complement, 0, &[set])
+    }
+}
+
+#[cfg(test)]
+mod fast_path_tests {
+    use super::*;
+    use crate::node::FunKind;
+
+    fn setup() -> (Arena, ExprId, ExprId) {
+        let arena = Arena::new(4);
+        let x = arena.intern_sym(RegionKind::Base, arena.symbol("x"));
+        let y = arena.intern_sym(RegionKind::Base, arena.symbol("y"));
+        (arena, x, y)
+    }
+
+    #[test]
+    fn neg_fast_path_matches_general_mul() {
+        let (arena, x, y) = setup();
+        let b = RegionKind::Base;
+        let cases = [
+            arena.int(b, 5),
+            arena.rat(b, 2, 3),
+            x,
+            arena.pow(b, x, arena.int(b, 2)),
+            arena.mul(b, &[arena.int(b, 3), x]),
+            arena.mul(b, &[x, y]),
+            arena.mul(b, &[arena.rat(b, -1, 2), x, y]),
+            arena.add(b, &[x, y]),
+        ];
+        let minus_one = arena.int(b, -1);
+        for e in cases {
+            let fast = arena.neg(b, e);
+            let general = arena.mul(b, &[minus_one, e]);
+            assert_eq!(fast, general, "neg diverged for {:?}", arena.op(e));
+            assert!(arena.is_canonical(fast));
+        }
+    }
+
+    #[test]
+    fn add_const_term_fast_path_matches_general_path() {
+        let (arena, x, y) = setup();
+        let b = RegionKind::Base;
+        let cos_x = arena.fun(b, FunKind::Cos, &[x]);
+        let cos_sq = arena.pow(b, cos_x, arena.int(b, 2));
+        let neg_cos_sq = arena.neg(b, cos_sq);
+        let cases = [
+            (arena.int(b, 1), neg_cos_sq),
+            (arena.int(b, -3), arena.mul(b, &[x, y])),
+            (arena.rat(b, 5, 7), x),
+        ];
+        for (c, term) in cases {
+            let fast = arena.add(b, &[c, term]);
+            // A zero operand bypasses the two-operand fast path and forces the
+            // general term-key/sort/merge construction.
+            let general = arena.add(b, &[c, term, ExprId::ZERO]);
+            assert_eq!(fast, general);
+            assert_eq!(fast, arena.add(b, &[term, c]));
+            assert!(arena.is_canonical(fast));
+        }
+    }
+}

@@ -1,0 +1,20 @@
+[package]
+name = "zym-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Zym core: 8-byte POD expression arena, sharded hash-consing, coefficients and finite-field arithmetic"
+
+[dependencies]
+bytemuck.workspace = true
+hashbrown.workspace = true
+foldhash.workspace = true
+smallvec.workspace = true
+parking_lot.workspace = true
+malachite-nz.workspace = true
+malachite-base.workspace = true
+
+[dev-dependencies]
+rayon.workspace = true
+

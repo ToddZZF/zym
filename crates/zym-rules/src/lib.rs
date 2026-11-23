@@ -1,0 +1,58 @@
+//! Zym rules: iterative AC matching, feature-gated strategy DAG rewriting,
+//! Fu trigonometric simplification, symbolic differentiation, algebra bridges
+//! and solver routing.
+//!
+//! Phase 4.5 adds the SimpliPy-inspired monotonic TRS layer:
+//! [`simplify_fast`] (top-down → bottom-up → retry with an `O(1)` ground
+//! cache), the curated [`rules_table`] and the skeleton-normalization helpers
+//! in [`skeleton`].
+
+pub mod ac_matcher;
+pub mod algebra;
+pub mod cost;
+pub mod diff;
+pub mod discr_net;
+pub mod engine;
+pub mod fingerprint;
+pub mod refine;
+pub mod rules_table;
+pub mod skeleton;
+pub mod solve;
+pub mod trig;
+
+pub use ac_matcher::{
+    expr_eq, free_of, match_pattern, replace_all, AcMatcher, Checkpoint, MatchStack,
+    MatchStackEntry, Pattern, SubSliceIterator, WildRestriction, DEFAULT_MAX_STEPS, MAX_AC_DEPTH,
+    MAX_WILD_SLOTS,
+};
+pub use algebra::{
+    apart, cancel, collect, collect_symbols, expand, factor_expr, factor_squarefree_expr, together,
+    MAX_EXPAND_EXPONENT,
+};
+pub use cost::{best_cost, best_measure, CostKey, Measure, MeasureMode};
+pub use diff::{depends_on, diff, diff_in, free_symbols, jacobian, subs};
+pub use discr_net::{DiscriminationNet, Head, NodeKinds, RuleGate};
+pub use engine::{
+    engine_rule_db, fold_ground_exact, ground_table, is_closed, monotonic_trs, rebuild_node,
+    simplify_fast, simplify_fast_with_config, simplify_ground, simplify_local, EngineRuleIds,
+    GroundCache, RewriteConfig, Rewriter, Rule, RuleCtx, RuleDb, RuleId, Strategy,
+    DEFAULT_MAX_ITERATIONS, DEFAULT_MAX_REWRITES,
+};
+pub use fingerprint::{
+    definitely_different, is_definitely_nonzero, probably_equal, probably_zero, sample_points, K,
+    REL_TOL,
+};
+pub use refine::{refine, refine_in};
+pub use rules_table::{
+    apply_table_rule, provably_nonneg_expr, provably_unit_expr, validate_all, validate_rule, Guard,
+    Pat, RuleViolation, TableRule, MAX_RULE_WILDS, MAX_TABLE_ARITY, RULES,
+};
+pub use skeleton::{
+    alpha_canonicalize, extract_skeleton, ExpressionSkeleton, SKELETON_CONST_SYMBOL,
+    SKELETON_VAR_SYMBOL,
+};
+pub use solve::{free_of_all, invert, solve_expr, solve_inequality, solve_linear_system};
+pub use trig::fu::{fu, fu_with, FuDb, FuRuleIds};
+pub use trig::trigsimp::{
+    fast_pass, simplify, trigsimp, FAST_PATTERN_COUNT, FAST_PATTERN_NAMES, SIMPLIFY_RATIO,
+};

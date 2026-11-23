@@ -1,0 +1,2 @@
+FLAG	gate-regression-g06	gate_regression	G06 fateman_z {"d":8,"in_terms":495}: current ratio 1.3224 vs p42 1.1334 (p42 isolated zym + p42 full ref); >15% slower but still passing
+FLAG	gate-regression-g07	gate_regression	G07 fateman_z {"d":10,"in_terms":1001}: current ratio 0.8664 vs p42 0.7516 (p42 isolated zym + p42 full ref); >15% slower but still passing

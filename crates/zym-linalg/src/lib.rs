@@ -1,0 +1,27 @@
+//! Zym linear algebra: multi-modular CRT, exact dense solvers (Cramer,
+//! fraction-free Bareiss/LU, multi-modular CRT + rational reconstruction,
+//! Dixon `p`-adic lifting), exact RREF/rank/inverse/nullspace, and the sparse
+//! circuit MNA symbolic solver.
+
+pub mod crt;
+pub mod dense;
+pub mod sparse;
+
+pub use crt::{
+    coeff_to_integer, integer_mod_u64, integer_to_coeff8, inv_mod_integer, reconstruct_rational,
+    reconstruct_with_denominator, symmetric, CrtAccumulator,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use dense::GPU_LU_MIN_DIM;
+pub use dense::{
+    certify_solution, det, det_bareiss, det_cofactor, det_modular, det_modular_30, det_modular_59,
+    rref_fflu, rref_mul, rref_uses_fflu, solve, solve_cramer, solve_dixon, solve_fflu,
+    solve_multi_mod, DenseMatrix, BAREISS_MAX, COFACTOR_MAX, CRAMER_MAX, CRT_STABLE_BITS, FFLU_MAX,
+    MULTI_MOD_PROBE_BATCH, NMOD_MAT_OPTIMAL_MODULUS_BITS, SIMD_LU_MIN_DIM,
+};
+pub use sparse::{
+    compile_sparse_lu, compile_with_ordering, exact_min_degree_order, fill_for_order,
+    markowitz_order, permutation_odd, solve_transfer_function, solve_transfer_function_with_report,
+    Coeff8Csr, CsrMatrix, ExprIdCsr, MnaError, MnaReport, MnaSystem, Ordering, SPoly, SPolyCsr,
+    SparseElimOp, SparseLuPlan, SparseSolveMod, SparseSolveScratch, TransferFunction,
+};

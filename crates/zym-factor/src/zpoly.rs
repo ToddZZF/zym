@@ -1,0 +1,274 @@
+//! Arithmetic helpers for `MPoly` over `Z`: content/primitive parts, formal
+//! derivatives, evaluation modulo a prime, coefficient extraction, and the
+//! exact-multiple tests used by the gcd fast paths.
+
+use std::collections::BTreeMap;
+
+use malachite_base::num::arithmetic::traits::{Gcd, UnsignedAbs};
+use malachite_nz::integer::Integer;
+use zym_core::{Arena, BigArena, BigVal, Coeff8, Nmod};
+use zym_poly::mpoly::{add_polys, MPoly, NmodMPoly};
+
+/// `a + b`.
+pub fn add(a: &MPoly, b: &MPoly, arena: &Arena) -> MPoly {
+    add_polys(a, b, arena)
+}
+
+/// `a - b`.
+pub fn sub(a: &MPoly, b: &MPoly, arena: &Arena) -> MPoly {
+    add_polys(a, &neg(b, &arena.base_big), arena)
+}
+
+/// `-a`.
+pub fn neg(a: &MPoly, big: &BigArena) -> MPoly {
+    let mut out = MPoly::with_capacity(a.ctx.clone(), a.len());
+    for i in 0..a.len() {
+        out.push_term(a.exps_of(i), a.coeffs[i].neg(big));
+    }
+    out
+}
+
+/// Multiplies every coefficient by `c`.
+pub fn scalar_mul(a: &MPoly, c: Coeff8, big: &BigArena) -> MPoly {
+    let mut out = MPoly::with_capacity(a.ctx.clone(), a.len());
+    for i in 0..a.len() {
+        out.push_term(a.exps_of(i), a.coeffs[i].mul(c, big));
+    }
+    out
+}
+
+/// Divides every coefficient by `c` (exact division assumed by the caller).
+pub fn scalar_div(a: &MPoly, c: Coeff8, big: &BigArena) -> Option<MPoly> {
+    let mut out = MPoly::with_capacity(a.ctx.clone(), a.len());
+    for i in 0..a.len() {
+        let q = a.coeffs[i].div(c, big)?;
+        if !q.is_zero(big) {
+            out.push_term(a.exps_of(i), q);
+        }
+    }
+    Some(out)
+}
+
+pub fn is_constant(p: &MPoly) -> bool {
+    p.len() == 1 && p.exps.iter().all(|&e| e == 0)
+}
+
+/// Degree in one variable.
+pub fn deg_in_var(p: &MPoly, var: usize) -> u64 {
+    if p.is_empty() {
+        0
+    } else {
+        p.max_per_var()[var]
+    }
+}
+
+/// Splits `p` into `(exponent, coefficient polynomial)` pairs ordered by
+/// descending exponent in `var`.
+pub fn coeff_terms(p: &MPoly, var: usize, _arena: &Arena) -> Vec<(u64, MPoly)> {
+    let mut groups: BTreeMap<u64, MPoly> = BTreeMap::new();
+    let mut vars = vec![0u64; p.ctx.nvars];
+    for i in 0..p.len() {
+        p.ctx.unpack(p.exps_of(i), &mut vars);
+        let e = vars[var];
+        vars[var] = 0;
+        let packed = p.ctx.pack(&vars);
+        vars[var] = e;
+        groups
+            .entry(e)
+            .or_insert_with(|| MPoly::new(p.ctx.clone()))
+            .push_term(&packed, p.coeffs[i]);
+    }
+    let mut out: Vec<(u64, MPoly)> = groups.into_iter().collect();
+    out.sort_by(|a, b| b.0.cmp(&a.0));
+    out
+}
+
+/// Extracts the coefficient of `var^e` (the zero polynomial when absent).
+pub fn coeff_in_var(p: &MPoly, var: usize, e: u64, arena: &Arena) -> MPoly {
+    let mut out = MPoly::new(p.ctx.clone());
+    let mut vars = vec![0u64; p.ctx.nvars];
+    for i in 0..p.len() {
+        p.ctx.unpack(p.exps_of(i), &mut vars);
+        if vars[var] != e {
+            continue;
+        }
+        vars[var] = 0;
+        out.push_term(&p.ctx.pack(&vars), p.coeffs[i]);
+        vars[var] = e;
+    }
+    out.normalize(arena);
+    out
+}
+
+/// Leading coefficient with respect to `var`.
+pub fn lc_in_var(p: &MPoly, var: usize, arena: &Arena) -> MPoly {
+    let d = deg_in_var(p, var);
+    coeff_in_var(p, var, d, arena)
+}
+
+/// Formal partial derivative `d p / d var`.
+pub fn derivative(p: &MPoly, var: usize, arena: &Arena) -> MPoly {
+    let mut out = MPoly::with_capacity(p.ctx.clone(), p.len());
+    let mut vars = vec![0u64; p.ctx.nvars];
+    for i in 0..p.len() {
+        p.ctx.unpack(p.exps_of(i), &mut vars);
+        let e = vars[var];
+        if e == 0 {
+            continue;
+        }
+        let c = p.coeffs[i].mul(
+            Coeff8::from_i128(e as i128, &arena.base_big),
+            &arena.base_big,
+        );
+        if c.is_zero(&arena.base_big) {
+            continue;
+        }
+        vars[var] = e - 1;
+        out.push_term(&p.ctx.pack(&vars), c);
+        vars[var] = e;
+    }
+    out.normalize(arena);
+    out
+}
+
+/// Multiplies the polynomial by the least common multiple of the coefficient
+/// denominators, producing an integer polynomial (or `None` when a value is
+/// not a finite rational).
+pub fn clear_denominators(p: &MPoly, big: &BigArena) -> Option<MPoly> {
+    let mut lcm = Integer::from(1u32);
+    let mut any_den = false;
+    let mut vals: Vec<BigVal> = Vec::with_capacity(p.len());
+    for &c in &p.coeffs {
+        let v = c.to_bigval(big);
+        if v.den != 1 {
+            any_den = true;
+            let g = Integer::from(lcm.clone().unsigned_abs().gcd(v.den.clone().unsigned_abs()));
+            lcm = (&lcm / g) * v.den.clone();
+        }
+        vals.push(v);
+    }
+    if !any_den {
+        return Some(p.clone());
+    }
+    let mut out = MPoly::with_capacity(p.ctx.clone(), p.len());
+    for (i, v) in vals.into_iter().enumerate() {
+        let scaled = BigVal {
+            num: v.num * lcm.clone(),
+            den: v.den,
+        };
+        let c = Coeff8::demote(
+            BigVal::from_parts(scaled.num.clone(), scaled.den.clone())
+                .expect("non-zero denominator"),
+            big,
+        );
+        if !c.is_zero(big) {
+            out.push_term(p.exps_of(i), c);
+        }
+    }
+    Some(out)
+}
+
+/// GCD of all integer coefficients (non-negative).
+pub fn content(p: &MPoly, big: &BigArena) -> Coeff8 {
+    let mut g = Coeff8::ZERO;
+    for &c in &p.coeffs {
+        let c = if c.is_negative(big) { c.neg(big) } else { c };
+        g = match g.gcd(c, big) {
+            Some(v) => v,
+            None => return Coeff8::ONE,
+        };
+    }
+    g
+}
+
+/// Splits a polynomial into its integer content and primitive part.
+pub fn content_and_pp(p: &MPoly, big: &BigArena) -> (Coeff8, MPoly) {
+    if p.is_empty() {
+        return (Coeff8::ZERO, p.clone());
+    }
+    let c = content(p, big);
+    if c.is_zero(big) {
+        return (Coeff8::ZERO, p.clone());
+    }
+    let pp = scalar_div(p, c, big).expect("content divides every coefficient");
+    (c, pp)
+}
+
+/// Normalises to a primitive polynomial with a positive leading coefficient.
+pub fn primitive_positive(p: &MPoly, arena: &Arena) -> MPoly {
+    if p.is_empty() {
+        return p.clone();
+    }
+    let big = &arena.base_big;
+    let (_, pp) = content_and_pp(p, big);
+    if pp.is_empty() {
+        return pp;
+    }
+    if pp.coeffs[0].is_negative(big) {
+        neg(&pp, big)
+    } else {
+        pp
+    }
+}
+
+/// Height `(max |coeff|, sum |coeff|)` over the integer coefficients.
+pub fn height(p: &MPoly, big: &BigArena) -> (Integer, Integer) {
+    let mut max = Integer::from(0u32);
+    let mut sum = Integer::from(0u32);
+    for &c in &p.coeffs {
+        let v = c.to_bigval(big);
+        let a = v.num.unsigned_abs();
+        let a = Integer::from(a);
+        if a > max {
+            max = a.clone();
+        }
+        sum += a;
+    }
+    (max, sum)
+}
+
+/// Returns the scalar `c` with `a == c * b` when the two polynomials have the
+/// same support and proportional coefficients.
+pub fn scalar_multiple(a: &MPoly, b: &MPoly, big: &BigArena) -> Option<Coeff8> {
+    if a.len() != b.len() {
+        return None;
+    }
+    if a.is_empty() {
+        return Some(Coeff8::ZERO);
+    }
+    if a.exps != b.exps {
+        return None;
+    }
+    let c = a.coeffs[0].div(b.coeffs[0], big)?;
+    for i in 1..a.len() {
+        let ci = a.coeffs[i].div(b.coeffs[i], big)?;
+        if !ci.content_eq(c, big) {
+            return None;
+        }
+    }
+    Some(c)
+}
+
+/// Reduces every coefficient modulo `p`.
+pub fn reduce_mod(p: &MPoly, m: Nmod, arena: &Arena) -> Option<NmodMPoly> {
+    NmodMPoly::from_mpoly(p, m, arena).ok()
+}
+
+/// GCD of the coefficient polynomials with respect to `var`.
+pub fn content_var(p: &MPoly, var: usize, arena: &Arena) -> MPoly {
+    let coeffs = coeff_terms(p, var, arena);
+    if coeffs.is_empty() {
+        return MPoly::zero(&p.ctx);
+    }
+    let mut acc = primitive_positive(&coeffs[0].1, arena);
+    if is_constant(&acc) && acc.coeffs[0].to_i64(&arena.base_big) == Some(1) {
+        return acc;
+    }
+    for (_, c) in coeffs.iter().skip(1) {
+        acc = crate::gcd_dispatch::gcd(&acc, c, arena);
+        if is_constant(&acc) && acc.coeffs[0].to_i64(&arena.base_big) == Some(1) {
+            break;
+        }
+    }
+    acc
+}

@@ -1,0 +1,17 @@
+[package]
+name = "zym-poly"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Zym polynomial engine: bit-packed multivariate monomials, Johnson heap multiplication"
+
+[dependencies]
+bytemuck.workspace = true
+smallvec.workspace = true
+rayon.workspace = true
+zym-core = { path = "../zym-core" }
+hashbrown.workspace = true
+malachite-nz.workspace = true
+malachite-base.workspace = true
+

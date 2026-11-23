@@ -1,0 +1,19 @@
+[workspace]
+
+[package]
+name = "symbolica-bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+symbolica = { path = "/home/todd/Code/symbolica", default-features = false, features = ["integer-malachite", "float-astro", "binary_size"] }
+
+[patch.crates-io]
+numerica = { path = "/home/todd/Code/symbolica/lib/numerica" }
+graphica = { path = "/home/todd/Code/symbolica/lib/graphica" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

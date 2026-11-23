@@ -1,0 +1,1956 @@
+//! High-level equation and linear-system solver router.
+//!
+//! `solve_expr` follows SymPy's `_solve` decision tree
+//! (`docs/research/06-sympy.md` §4.3):
+//!
+//! 1. `Mul` factor splitting (denominator zeros excluded);
+//! 2. derivative linearity (`df/dx` free of `x` -> `-f(0)/(df/dx)`);
+//! 3. univariate polynomial extraction (exact degree 1/2 closed forms,
+//!    rational-root test + deflation above degree 2);
+//! 4. simple invertible unary functions (`exp`/`log`/`sqrt`/`sin`/`cos`/`tan`
+//!    and powers) via `_invert`.
+//!
+//! `solve_linear_system` extracts `A x = b` with `diff` + `subs(..., 0)`,
+//! splits the variables into connected components, and solves each square
+//! component exactly with `zym-linalg` (symbolic Cramer fallback for small
+//! parametric systems).
+
+use std::collections::HashMap;
+
+use zym_core::{
+    Arena, BigArena, Coeff8, ExprId, ExtKind, FunKind, Op, RegionKind, RelOp, SymbolId,
+};
+use zym_factor::factor_univariate_z;
+use zym_poly::mpoly::MPoly;
+use zym_poly::roots::{
+    canonical_root_order, closed_form_roots, dense_coeffs_in, isolate_real_roots, numerical_roots,
+    root_of_node,
+};
+use zym_poly::Ordering;
+
+use crate::ac_matcher::{expr_eq, free_of};
+use crate::algebra::expand;
+use crate::diff::{depends_on, diff, subs};
+use crate::engine::expr_rational;
+
+const MAX_SOLVE_DEPTH: u8 = 8;
+
+fn base_region() -> RegionKind {
+    RegionKind::Base
+}
+
+fn mk_neg(arena: &Arena, e: ExprId) -> ExprId {
+    arena.neg(base_region(), e)
+}
+
+fn mk_add(arena: &Arena, xs: &[ExprId]) -> ExprId {
+    arena.add(base_region(), xs)
+}
+
+fn mk_mul(arena: &Arena, xs: &[ExprId]) -> ExprId {
+    arena.mul(base_region(), xs)
+}
+
+fn mk_pow(arena: &Arena, b: ExprId, e: ExprId) -> ExprId {
+    arena.pow(base_region(), b, e)
+}
+
+fn mk_fun(arena: &Arena, k: FunKind, x: ExprId) -> ExprId {
+    arena.fun(base_region(), k, &[x])
+}
+
+fn mk_rat(arena: &Arena, n: i128, d: i128) -> ExprId {
+    let (n, d) = if d < 0 { (-n, -d) } else { (n, d) };
+    let n = n.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+    let d = d.clamp(1, i64::MAX as i128) as i64;
+    arena.rat(base_region(), n, d)
+}
+
+fn expr_rat(arena: &Arena, r: (i128, i128)) -> ExprId {
+    mk_rat(arena, r.0, r.1)
+}
+
+/// Division that folds an exact rational quotient.
+fn mk_div(arena: &Arena, n: ExprId, d: ExprId) -> ExprId {
+    if let (Some((n1, d1)), Some((n2, d2))) = (expr_rational(arena, n), expr_rational(arena, d)) {
+        if n2 != 0 {
+            if let (Some(nn), Some(dd)) = (n1.checked_mul(d2), d1.checked_mul(n2)) {
+                return mk_rat(arena, nn, dd);
+            }
+        }
+    }
+    mk_mul(arena, &[n, mk_pow(arena, d, arena.int(base_region(), -1))])
+}
+
+fn push_unique(arena: &Arena, out: &mut Vec<ExprId>, id: ExprId) {
+    if !out.iter().any(|&x| expr_eq(arena, x, id)) {
+        out.push(id);
+    }
+}
+
+// ----------------------------------------------------------------------
+// Exact rational arithmetic on (numerator, denominator)
+// ----------------------------------------------------------------------
+
+fn rgcd(a: i128, b: i128) -> i128 {
+    let (mut a, mut b) = (a.abs(), b.abs());
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a.max(1)
+}
+
+fn rnorm(n: i128, d: i128) -> Option<(i128, i128)> {
+    if d == 0 {
+        return None;
+    }
+    let (n, d) = if d < 0 { (-n, -d) } else { (n, d) };
+    let g = rgcd(n, d);
+    Some((n / g, d / g))
+}
+
+fn r_add(a: (i128, i128), b: (i128, i128)) -> Option<(i128, i128)> {
+    rnorm(
+        a.0.checked_mul(b.1)?.checked_add(b.0.checked_mul(a.1)?)?,
+        a.1.checked_mul(b.1)?,
+    )
+}
+
+fn r_sub(a: (i128, i128), b: (i128, i128)) -> Option<(i128, i128)> {
+    r_add(a, (-b.0, b.1))
+}
+
+fn r_mul(a: (i128, i128), b: (i128, i128)) -> Option<(i128, i128)> {
+    rnorm(a.0.checked_mul(b.0)?, a.1.checked_mul(b.1)?)
+}
+
+fn r_div(a: (i128, i128), b: (i128, i128)) -> Option<(i128, i128)> {
+    if b.0 == 0 {
+        return None;
+    }
+    rnorm(a.0.checked_mul(b.1)?, a.1.checked_mul(b.0)?)
+}
+
+fn r_is_zero(a: (i128, i128)) -> bool {
+    a.0 == 0
+}
+
+// ----------------------------------------------------------------------
+// Univariate polynomials
+// ----------------------------------------------------------------------
+
+fn coeff8_rat(arena: &Arena, c: zym_core::Coeff8) -> Option<(i128, i128)> {
+    if let Some(v) = c.as_small_int() {
+        return Some((v as i128, 1));
+    }
+    if let Some((n, d)) = c.as_small_rat() {
+        return Some((n as i128, d as i128));
+    }
+    let v = c.to_bigval(arena.big_of_coeff(c));
+    let n = i128::try_from(&v.num).ok()?;
+    let d = i128::try_from(&v.den).ok()?;
+    Some((n, d))
+}
+
+/// Dense coefficient vector (index = exponent) of a univariate polynomial.
+fn univariate_coeffs(arena: &Arena, f: ExprId, var: SymbolId) -> Option<Vec<(i128, i128)>> {
+    let gens = [arena.intern_sym(base_region(), var)];
+    let p = MPoly::from_dag(arena, f, &gens, Ordering::Lex).ok()?;
+    let mut max_exp = 0usize;
+    let mut terms = Vec::with_capacity(p.len());
+    for i in 0..p.len() {
+        let mut vars = vec![0u64; p.ctx.nvars];
+        p.ctx.unpack(p.exps_of(i), &mut vars);
+        let e = vars[0] as usize;
+        max_exp = max_exp.max(e);
+        terms.push((e, coeff8_rat(arena, p.coeff_of(i))?));
+    }
+    if max_exp > 512 {
+        return None;
+    }
+    let mut coeffs = vec![(0i128, 1i128); max_exp + 1];
+    for (e, c) in terms {
+        coeffs[e] = c;
+    }
+    Some(coeffs)
+}
+
+fn poly_eval(c: &[(i128, i128)], x: (i128, i128)) -> Option<(i128, i128)> {
+    let mut acc = (0i128, 1i128);
+    for &coeff in c.iter().rev() {
+        acc = r_add(r_mul(acc, x)?, coeff)?;
+    }
+    Some(acc)
+}
+
+fn solve_poly(
+    arena: &Arena,
+    coeffs: &[(i128, i128)],
+    var: SymbolId,
+    depth: u8,
+    out: &mut Vec<ExprId>,
+) {
+    let mut c = coeffs.to_vec();
+    while c.len() > 1 && r_is_zero(c[c.len() - 1]) {
+        c.pop();
+    }
+    match c.len() {
+        0 | 1 => {}
+        2 => {
+            // a x + b = 0
+            let (a, b) = (c[1], c[0]);
+            if let Some(root) = r_div((-b.0, b.1), a) {
+                push_unique(arena, out, expr_rat(arena, root));
+            }
+        }
+        3 => {
+            // a x^2 + b x + c = 0
+            let (a, b, cc) = (c[2], c[1], c[0]);
+            let four_ac = match r_mul(
+                (4, 1),
+                match r_mul(a, cc) {
+                    Some(v) => v,
+                    None => return,
+                },
+            ) {
+                Some(v) => v,
+                None => return,
+            };
+            let disc = match r_sub(
+                match r_mul(b, b) {
+                    Some(v) => v,
+                    None => return,
+                },
+                four_ac,
+            ) {
+                Some(v) => v,
+                None => return,
+            };
+            let sqrt_disc = if disc.0 == 0 {
+                expr_rat(arena, (0, 1))
+            } else if disc.0 > 0 {
+                match crate::engine::exact_sqrt_rational(disc.0, disc.1) {
+                    Some(sq) => expr_rat(arena, sq),
+                    None => mk_pow(arena, expr_rat(arena, disc), arena.rat(base_region(), 1, 2)),
+                }
+            } else {
+                mk_pow(arena, expr_rat(arena, disc), arena.rat(base_region(), 1, 2))
+            };
+            let neg_b = expr_rat(arena, (-b.0, b.1));
+            let two_a = expr_rat(arena, r_mul((2, 1), a).unwrap_or((0, 1)));
+            if two_a == ExprId::ZERO {
+                return;
+            }
+            let r1 = mk_div(arena, mk_add(arena, &[neg_b, sqrt_disc]), two_a);
+            let r2 = mk_div(arena, mk_sub_expr(arena, neg_b, sqrt_disc), two_a);
+            push_unique(arena, out, r1);
+            if disc.0 != 0 {
+                push_unique(arena, out, r2);
+            }
+            let _ = depth;
+        }
+        _ => {
+            solve_poly_factored(arena, &c, var, depth, out);
+        }
+    }
+}
+
+fn rat_to_coeff8(arena: &Arena, r: Rat) -> Option<Coeff8> {
+    Coeff8::from_rat_i128(r.0, r.1, &arena.base_big)
+}
+
+fn mpoly_from_rat_coeffs(arena: &Arena, coeffs: &[Rat]) -> Option<MPoly> {
+    let big: &BigArena = &arena.base_big;
+    let ctx = zym_poly::ctx::MPolyCtx::new(1, Ordering::Lex);
+    let mut p = MPoly::with_capacity(ctx.clone(), coeffs.len());
+    for (e, &r) in coeffs.iter().enumerate() {
+        let c = rat_to_coeff8(arena, r)?;
+        if c.is_zero(big) {
+            continue;
+        }
+        p.push_term(&ctx.pack(&[e as u64]), c);
+    }
+    p.normalize(arena);
+    Some(p)
+}
+
+fn eval_complex_expr(arena: &Arena, e: ExprId) -> Option<[f64; 2]> {
+    let program =
+        zym_jit::ir::compile(arena, &[], &[e], zym_jit::ir::CompileOptions::default()).ok()?;
+    let mut out = [[0.0f64, 0.0f64]];
+    let mut scratch = vec![[0.0f64, 0.0f64]; program.scratch_len()];
+    zym_jit::interp::eval_complex(&program, &[], &mut out, &mut scratch).ok()?;
+    Some(out[0])
+}
+
+fn root_of_exprs(arena: &Arena, f: &MPoly, x_expr: ExprId) -> Vec<ExprId> {
+    let poly_expr = f.to_dag(arena, base_region(), &[x_expr]);
+    let numeric = numerical_roots(f, 0, arena);
+    if numeric.is_empty() {
+        return Vec::new();
+    }
+    let order = canonical_root_order(&numeric);
+    let mut out = Vec::with_capacity(order.len());
+    for (rank, _) in order.iter().enumerate() {
+        out.push(root_of_node(arena, poly_expr, rank as u32));
+    }
+    out
+}
+
+/// Factorizes a univariate polynomial and solves every irreducible factor:
+/// rational roots for degree 1, Cardano/Ferrari radicals for degrees 2–4 and
+/// canonical `RootOf` nodes from degree 5 on.
+fn solve_poly_factored(arena: &Arena, c: &[Rat], var: SymbolId, _depth: u8, out: &mut Vec<ExprId>) {
+    let Some(p) = mpoly_from_rat_coeffs(arena, c) else {
+        return;
+    };
+    let x_expr = arena.intern_sym(base_region(), var);
+    let fac = factor_univariate_z(&p, 0, arena);
+    for (f, _mult) in &fac.factors {
+        let Some(dense) = dense_coeffs_in(f, 0, arena) else {
+            continue;
+        };
+        let Some(d) = dense.len().checked_sub(1) else {
+            continue;
+        };
+        match d {
+            0 => {}
+            1 => {
+                let big = &arena.base_big;
+                if let Some(root) = dense[0].neg(big).div(dense[1], big) {
+                    let (n, d) = coeff8_rat(arena, root).unwrap_or((0, 1));
+                    push_unique(arena, out, mk_rat(arena, n, d));
+                }
+            }
+            2..=4 => {
+                if let Some(exprs) = closed_form_roots(arena, &dense, x_expr) {
+                    for e in exprs {
+                        push_unique(arena, out, e);
+                    }
+                } else {
+                    for e in root_of_exprs(arena, f, x_expr) {
+                        push_unique(arena, out, e);
+                    }
+                }
+            }
+            _ => {
+                for e in root_of_exprs(arena, f, x_expr) {
+                    push_unique(arena, out, e);
+                }
+            }
+        }
+    }
+}
+
+fn mk_sub_expr(arena: &Arena, a: ExprId, b: ExprId) -> ExprId {
+    mk_add(arena, &[a, mk_neg(arena, b)])
+}
+
+// ----------------------------------------------------------------------
+// Unary inversion
+// ----------------------------------------------------------------------
+
+fn invert_unary(arena: &Arena, term: ExprId, rhs: ExprId, var: SymbolId) -> Option<Vec<ExprId>> {
+    let one = ExprId::ONE;
+    match arena.op(term) {
+        Op::Fun => {
+            let kind = arena.fun_kind(term)?;
+            let ch = arena.children_of(term);
+            if ch.len() != 1 || !depends_on(arena, ch[0], var) {
+                return None;
+            }
+            let inner = ch[0];
+            let targets: Vec<ExprId> = match kind {
+                FunKind::Exp => vec![mk_fun(arena, FunKind::Log, rhs)],
+                FunKind::Log => vec![mk_fun(arena, FunKind::Exp, rhs)],
+                FunKind::Sqrt => vec![mk_pow(arena, rhs, arena.int(base_region(), 2))],
+                FunKind::Sin => vec![mk_fun(arena, FunKind::Asin, rhs)],
+                FunKind::Tan => vec![mk_fun(arena, FunKind::Atan, rhs)],
+                FunKind::Cos => {
+                    // cos g = rhs => g = ±(pi/2 - asin(rhs))
+                    let pi = arena.intern_sym(base_region(), arena.symbol("pi"));
+                    let half_pi = mk_mul(arena, &[arena.rat(base_region(), 1, 2), pi]);
+                    let asin = mk_fun(arena, FunKind::Asin, rhs);
+                    let a = mk_sub_expr(arena, half_pi, asin);
+                    vec![a, mk_neg(arena, a)]
+                }
+                _ => return None,
+            };
+            let mut out = Vec::new();
+            for t in targets {
+                let eq = mk_sub_expr(arena, inner, t);
+                for r in solve_expr_inner(arena, eq, var, 1) {
+                    push_unique(arena, &mut out, r);
+                }
+            }
+            if out.is_empty() {
+                None
+            } else {
+                Some(out)
+            }
+        }
+        Op::Pow => {
+            let ch = arena.children_of(term);
+            if ch.len() != 2 {
+                return None;
+            }
+            let (base, exp) = (ch[0], ch[1]);
+            if depends_on(arena, base, var) && !depends_on(arena, exp, var) {
+                let k = expr_rational(arena, exp)?;
+                if k.0 == 0 {
+                    return None;
+                }
+                // g^k = rhs => g = rhs^(1/k); even k gives both signs.
+                let inv = r_div((1, 1), k)?;
+                let root = mk_pow(arena, rhs, expr_rat(arena, inv));
+                let mut out = Vec::new();
+                push_unique(arena, &mut out, root);
+                if k.1 == 1 && k.0 % 2 == 0 {
+                    push_unique(arena, &mut out, mk_neg(arena, root));
+                }
+                Some(out)
+            } else if depends_on(arena, exp, var) && !depends_on(arena, base, var) {
+                // b^g = rhs => g = log(rhs)/log(b)
+                let lb = mk_fun(arena, FunKind::Log, base);
+                let lr = mk_fun(arena, FunKind::Log, rhs);
+                let target = mk_div(arena, lr, lb);
+                let eq = mk_sub_expr(arena, exp, target);
+                let roots = solve_expr_inner(arena, eq, var, 1);
+                if roots.is_empty() {
+                    None
+                } else {
+                    Some(roots)
+                }
+            } else {
+                None
+            }
+        }
+        _ => {
+            let _ = one;
+            None
+        }
+    }
+}
+
+// ----------------------------------------------------------------------
+// Single-equation router
+// ----------------------------------------------------------------------
+
+fn solve_expr_inner(arena: &Arena, eq: ExprId, var: SymbolId, depth: u8) -> Vec<ExprId> {
+    let mut out = Vec::new();
+    if depth > MAX_SOLVE_DEPTH || eq == ExprId::ZERO || !depends_on(arena, eq, var) {
+        return out;
+    }
+    let f = if depth == 0 { expand(arena, eq) } else { eq };
+
+    // 1. Mul factor splitting.
+    if arena.op(f) == Op::Mul {
+        let ch = arena.children_of(f);
+        let mut denominators = Vec::new();
+        let mut factors = Vec::new();
+        for &c in ch {
+            if arena.coeff_of(c).is_some() {
+                continue;
+            }
+            if let Some((base, e)) = pow_int_parts(arena, c) {
+                if e < 0 {
+                    denominators.push(base);
+                    continue;
+                }
+                factors.push(base);
+                continue;
+            }
+            factors.push(c);
+        }
+        for factor in factors {
+            for r in solve_expr_inner(arena, factor, var, depth + 1) {
+                let excluded = denominators
+                    .iter()
+                    .any(|&d| subs(arena, d, &[(var, r)]) == ExprId::ZERO);
+                if !excluded {
+                    push_unique(arena, &mut out, r);
+                }
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
+    // 2. Derivative linearity: df/dx free of x.
+    let df = diff(arena, f, var);
+    if df != ExprId::ZERO && !depends_on(arena, df, var) {
+        let f0 = subs(arena, f, &[(var, ExprId::ZERO)]);
+        let root = mk_div(arena, mk_neg(arena, f0), df);
+        push_unique(arena, &mut out, root);
+        return out;
+    }
+
+    // 3. Univariate polynomial extraction.
+    if let Some(coeffs) = univariate_coeffs(arena, f, var) {
+        solve_poly(arena, &coeffs, var, depth, &mut out);
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
+    // 4. Unary-function inversion: isolate `term + rest = 0`.
+    if arena.op(f) == Op::Add {
+        let ch = arena.children_of(f);
+        for i in 0..ch.len() {
+            let term = ch[i];
+            if !depends_on(arena, term, var) {
+                continue;
+            }
+            let mut rest: Vec<ExprId> = Vec::with_capacity(ch.len() - 1);
+            for (j, &c) in ch.iter().enumerate() {
+                if j != i {
+                    rest.push(c);
+                }
+            }
+            if rest.iter().any(|&c| depends_on(arena, c, var)) {
+                continue;
+            }
+            let rhs = mk_neg(arena, mk_add(arena, &rest));
+            if let Some(roots) = invert_unary(arena, term, rhs, var) {
+                for r in roots {
+                    push_unique(arena, &mut out, r);
+                }
+                return out;
+            }
+        }
+    } else if let Some(roots) = invert_unary(arena, f, ExprId::ZERO, var) {
+        for r in roots {
+            push_unique(arena, &mut out, r);
+        }
+    }
+    out
+}
+
+fn pow_int_parts(arena: &Arena, id: ExprId) -> Option<(ExprId, i64)> {
+    if arena.op(id) != Op::Pow {
+        return None;
+    }
+    let ch = arena.children_of(id);
+    if ch.len() != 2 {
+        return None;
+    }
+    let c = arena.coeff_of(ch[1])?;
+    let kind = if ch[1].is_scratch() {
+        RegionKind::Scratch
+    } else {
+        RegionKind::Base
+    };
+    Some((ch[0], arena.coeff_to_i64(kind, c)?))
+}
+
+/// Solves `eq == 0` for `var`, returning the distinct roots.
+pub fn solve_expr(arena: &Arena, eq: ExprId, var: SymbolId) -> Vec<ExprId> {
+    solve_expr_inner(arena, eq, var, 0)
+}
+
+/// `_invert(lhs = rhs, x)`: returns the isolated right-hand side when the
+/// equation has the form `g(x) = rhs`.
+pub fn invert(arena: &Arena, lhs: ExprId, rhs: ExprId, var: SymbolId) -> Option<ExprId> {
+    let eq = mk_sub_expr(arena, lhs, rhs);
+    let roots = solve_expr_inner(arena, eq, var, 0);
+    roots.first().copied()
+}
+
+// ----------------------------------------------------------------------
+// Linear systems
+// ----------------------------------------------------------------------
+
+fn find(parent: &mut [usize], mut i: usize) -> usize {
+    while parent[i] != i {
+        parent[i] = parent[parent[i]];
+        i = parent[i];
+    }
+    i
+}
+
+fn union(parent: &mut [usize], a: usize, b: usize) {
+    let ra = find(parent, a);
+    let rb = find(parent, b);
+    if ra != rb {
+        parent[ra] = rb;
+    }
+}
+
+fn var_set(arena: &Arena, eq: ExprId, vars: &[SymbolId]) -> Vec<usize> {
+    vars.iter()
+        .enumerate()
+        .filter(|(_, &s)| depends_on(arena, eq, s))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+fn zero_vars(_arena: &Arena, vars: &[SymbolId]) -> Vec<(SymbolId, ExprId)> {
+    vars.iter().map(|&s| (s, ExprId::ZERO)).collect()
+}
+
+/// Expression-matrix determinant for the symbolic Cramer fallback (n <= 3).
+fn det_expr(arena: &Arena, m: &[Vec<ExprId>]) -> ExprId {
+    let n = m.len();
+    match n {
+        0 => ExprId::ONE,
+        1 => m[0][0],
+        2 => mk_sub_expr(
+            arena,
+            mk_mul(arena, &[m[0][0], m[1][1]]),
+            mk_mul(arena, &[m[0][1], m[1][0]]),
+        ),
+        _ => {
+            let mut terms = Vec::new();
+            for j in 0..n {
+                let mut minor = Vec::with_capacity(n - 1);
+                for i in 1..n {
+                    let mut row = Vec::with_capacity(n - 1);
+                    for k in 0..n {
+                        if k != j {
+                            row.push(m[i][k]);
+                        }
+                    }
+                    minor.push(row);
+                }
+                let d = mk_mul(arena, &[m[0][j], det_expr(arena, &minor)]);
+                terms.push(if j % 2 == 0 { d } else { mk_neg(arena, d) });
+            }
+            mk_add(arena, &terms)
+        }
+    }
+}
+
+fn solve_square_symbolic(arena: &Arena, a: &[Vec<ExprId>], b: &[ExprId]) -> Option<Vec<ExprId>> {
+    let n = a.len();
+    if n > 3 || a.iter().any(|r| r.len() != n) || b.len() != n {
+        return None;
+    }
+    let det = det_expr(arena, a);
+    if det == ExprId::ZERO {
+        return None;
+    }
+    let mut out = Vec::with_capacity(n);
+    for col in 0..n {
+        let mut m = a.to_vec();
+        for (i, row) in m.iter_mut().enumerate() {
+            row[col] = b[i];
+        }
+        let num = det_expr(arena, &m);
+        out.push(mk_div(arena, num, det));
+    }
+    Some(out)
+}
+
+fn solve_square_numeric(arena: &Arena, a: &[Vec<ExprId>], b: &[ExprId]) -> Option<Vec<ExprId>> {
+    let n = a.len();
+    let mut am = Vec::with_capacity(n * n);
+    for row in a {
+        for &x in row {
+            let (num, den) = expr_rational(arena, x)?;
+            am.push(zym_core::Coeff8::from_rat_i128(num, den, &arena.base_big)?);
+        }
+    }
+    let mut bm = Vec::with_capacity(n);
+    for &x in b {
+        let (num, den) = expr_rational(arena, x)?;
+        bm.push(zym_core::Coeff8::from_rat_i128(num, den, &arena.base_big)?);
+    }
+    #[cfg(feature = "linalg")]
+    {
+        use zym_linalg::DenseMatrix;
+        let amat = DenseMatrix {
+            rows: n,
+            cols: n,
+            data: am,
+        };
+        let bmat = DenseMatrix {
+            rows: n,
+            cols: 1,
+            data: bm,
+        };
+        let (x, den) = zym_linalg::solve(&amat, &bmat, &arena.base_big)?;
+        // `solve` returns `(X, den)` with `A X == den B`, so the exact
+        // solution is `X_i / den`. Divide the `Coeff8` values directly: the
+        // component determinant routinely exceeds `i64` (and can exceed
+        // `i128`), so any fixed-width detour would lose precision or fail.
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let ratio = x.data[i].div(den, &arena.base_big)?;
+            out.push(arena.intern_int(base_region(), ratio));
+        }
+        return Some(out);
+    }
+    #[allow(unreachable_code)]
+    {
+        // Without the exact dense solver, fall back to symbolic Cramer on the
+        // original expression matrix.
+        let _ = (am, bm);
+        None
+    }
+}
+
+/// Solves a square linear component. Prefers the exact `zym-linalg` path when
+/// every coefficient is numeric, otherwise symbolic Cramer for `n <= 3`.
+fn solve_component(
+    arena: &Arena,
+    equations: &[ExprId],
+    comp_vars: &[SymbolId],
+    all_vars: &[SymbolId],
+) -> Option<Vec<ExprId>> {
+    let n = comp_vars.len();
+    if n == 0 {
+        return Some(Vec::new());
+    }
+    if equations.len() < n {
+        return None;
+    }
+    let zeros = zero_vars(arena, all_vars);
+    let mut a = Vec::with_capacity(n);
+    let mut b = Vec::with_capacity(n);
+    for &eq in equations.iter().take(n) {
+        let mut row = Vec::with_capacity(n);
+        for &v in comp_vars {
+            let d = diff(arena, eq, v);
+            let coeff = subs(arena, d, &zeros);
+            if all_vars.iter().any(|&s| depends_on(arena, coeff, s)) {
+                return None; // nonlinear in the system variables
+            }
+            row.push(coeff);
+        }
+        let c = subs(arena, eq, &zeros);
+        a.push(row);
+        // sum a_i x_i + c = 0  =>  A x = -c
+        b.push(mk_neg(arena, c));
+    }
+    if let Some(x) = solve_square_numeric(arena, &a, &b) {
+        return Some(x);
+    }
+    solve_square_symbolic(arena, &a, &b)
+}
+
+/// Solves a square or over-determined linear system, returning values in the
+/// order of `vars`.
+pub fn solve_linear_system(
+    arena: &Arena,
+    eqs: &[ExprId],
+    vars: &[SymbolId],
+) -> Option<Vec<ExprId>> {
+    let n = vars.len();
+    if n == 0 {
+        return if eqs.is_empty() {
+            Some(Vec::new())
+        } else {
+            None
+        };
+    }
+    if eqs.is_empty() {
+        return None;
+    }
+    let sets: Vec<Vec<usize>> = eqs.iter().map(|&e| var_set(arena, e, vars)).collect();
+    let mut parent: Vec<usize> = (0..n).collect();
+    for set in &sets {
+        for w in set.windows(2) {
+            union(&mut parent, w[0], w[1]);
+        }
+    }
+    let mut components: Vec<Vec<usize>> = Vec::new();
+    let mut root_to_comp: Vec<Option<usize>> = vec![None; n];
+    for i in 0..n {
+        let r = find(&mut parent, i);
+        match root_to_comp[r] {
+            Some(ci) => components[ci].push(i),
+            None => {
+                root_to_comp[r] = Some(components.len());
+                components.push(vec![i]);
+            }
+        }
+    }
+    let mut values = vec![ExprId::ZERO; n];
+    for comp in components {
+        let comp_vars: Vec<SymbolId> = comp.iter().map(|&i| vars[i]).collect();
+        let comp_eqs: Vec<ExprId> = eqs
+            .iter()
+            .zip(sets.iter())
+            .filter(|(_, set)| !set.is_empty() && set.iter().all(|i| comp.contains(i)))
+            .map(|(&e, _)| e)
+            .collect();
+        if comp_eqs.is_empty() {
+            return None;
+        }
+        let sol = solve_component(arena, &comp_eqs, &comp_vars, vars)?;
+        if sol.len() != comp.len() {
+            return None;
+        }
+        for (k, &vi) in comp.iter().enumerate() {
+            values[vi] = sol[k];
+        }
+    }
+    Some(values)
+}
+
+/// Whether `expr` is free of every variable in `vars`.
+pub fn free_of_all(arena: &Arena, expr: ExprId, vars: &[SymbolId]) -> bool {
+    vars.iter().all(|&s| free_of(arena, expr, s))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn x(arena: &Arena) -> ExprId {
+        arena.intern_sym(RegionKind::Base, arena.symbol("x"))
+    }
+
+    #[test]
+    fn linear_and_quadratic_roots() {
+        let arena = Arena::new(4);
+        let xs = x(&arena);
+        let var = arena.symbol("x");
+        // 2x - 6 = 0 -> 3
+        let eq = mk_add(
+            &arena,
+            &[
+                mk_mul(&arena, &[arena.int(RegionKind::Base, 2), xs]),
+                arena.int(RegionKind::Base, -6),
+            ],
+        );
+        let roots = solve_expr(&arena, eq, var);
+        assert_eq!(roots, vec![arena.int(RegionKind::Base, 3)]);
+
+        // x^2 - 5x + 6 = 0 -> {2, 3}
+        let two = arena.int(RegionKind::Base, 2);
+        let eq2 = mk_add(
+            &arena,
+            &[
+                mk_pow(&arena, xs, two),
+                mk_mul(&arena, &[arena.int(RegionKind::Base, -5), xs]),
+                arena.int(RegionKind::Base, 6),
+            ],
+        );
+        let mut roots2 = solve_expr(&arena, eq2, var);
+        roots2.sort_by_key(|&r| {
+            arena
+                .coeff_to_i64(RegionKind::Base, arena.coeff_of(r).unwrap())
+                .unwrap_or(0)
+        });
+        assert_eq!(
+            roots2,
+            vec![
+                arena.int(RegionKind::Base, 2),
+                arena.int(RegionKind::Base, 3)
+            ]
+        );
+    }
+
+    #[test]
+    fn exp_log_inversion() {
+        let arena = Arena::new(4);
+        let xs = x(&arena);
+        let var = arena.symbol("x");
+        let ex = mk_fun(&arena, FunKind::Exp, xs);
+        let eq = mk_add(&arena, &[ex, arena.int(RegionKind::Base, -3)]);
+        let roots = solve_expr(&arena, eq, var);
+        assert_eq!(
+            roots,
+            vec![mk_fun(&arena, FunKind::Log, arena.int(RegionKind::Base, 3))]
+        );
+
+        let lx = mk_fun(&arena, FunKind::Log, xs);
+        let eq2 = mk_add(&arena, &[lx, arena.int(RegionKind::Base, -5)]);
+        let roots2 = solve_expr(&arena, eq2, var);
+        assert_eq!(
+            roots2,
+            vec![mk_fun(&arena, FunKind::Exp, arena.int(RegionKind::Base, 5))]
+        );
+    }
+
+    #[test]
+    fn linear_system_with_two_components() {
+        let arena = Arena::new(4);
+        let xs = x(&arena);
+        let ys = arena.intern_sym(RegionKind::Base, arena.symbol("y"));
+        let zs = arena.intern_sym(RegionKind::Base, arena.symbol("z"));
+        let xv = arena.symbol("x");
+        let yv = arena.symbol("y");
+        let zv = arena.symbol("z");
+        let two = arena.int(RegionKind::Base, 2);
+        let one = arena.int(RegionKind::Base, 1);
+        // x + y = 3, x - y = 1, z = 7
+        let _ = arena.int(RegionKind::Base, 3);
+        let e1 = mk_add(&arena, &[xs, ys, arena.int(RegionKind::Base, -3)]);
+        let e2 = mk_add(
+            &arena,
+            &[xs, mk_neg(&arena, ys), arena.int(RegionKind::Base, -1)],
+        );
+        let e3 = mk_add(&arena, &[zs, arena.int(RegionKind::Base, -7)]);
+        let sol = solve_linear_system(&arena, &[e1, e2, e3], &[xv, yv, zv]).unwrap();
+        assert_eq!(sol, vec![two, one, arena.int(RegionKind::Base, 7)]);
+    }
+}
+
+// ----------------------------------------------------------------------
+// Univariate inequality solving
+// ----------------------------------------------------------------------
+//
+// The solver handles linear and quadratic polynomials in closed form, general
+// polynomials whose rational roots can be extracted with the rational-root
+// theorem (so a factored `(x-1)(x-2)(x-3)` works), and simple `abs(x) < c`
+// families. Results are canonical set expressions built from
+// `ExtKind::Set` nodes (`Interval`, `FiniteSet`, `Union`).
+//
+// Unsupported relations yield the empty set: a sound under-approximation that
+// never claims a wrong interval.
+
+type Rat = (i128, i128); // normalized: denominator > 0, gcd = 1
+
+const MAX_DEGREE: usize = 12;
+const MAX_DIVISOR: i128 = 1_000_000;
+
+fn base() -> RegionKind {
+    RegionKind::Base
+}
+
+fn gcd(a: i128, b: i128) -> i128 {
+    let (mut a, mut b) = (a.abs(), b.abs());
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a.max(1)
+}
+
+fn radd(a: Rat, b: Rat) -> Option<Rat> {
+    rnorm(
+        a.0.checked_mul(b.1)?.checked_add(b.0.checked_mul(a.1)?)?,
+        a.1.checked_mul(b.1)?,
+    )
+}
+
+fn rsub(a: Rat, b: Rat) -> Option<Rat> {
+    radd(a, (-b.0, b.1))
+}
+
+fn rmul(a: Rat, b: Rat) -> Option<Rat> {
+    rnorm(a.0.checked_mul(b.0)?, a.1.checked_mul(b.1)?)
+}
+
+fn rdiv(a: Rat, b: Rat) -> Option<Rat> {
+    rnorm(a.0.checked_mul(b.1)?, a.1.checked_mul(b.0)?)
+}
+
+fn rneg(a: Rat) -> Rat {
+    (-a.0, a.1)
+}
+
+fn r_sign(a: Rat) -> i8 {
+    match a.0.cmp(&0) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    }
+}
+
+fn r_to_f64(a: Rat) -> f64 {
+    a.0 as f64 / a.1 as f64
+}
+
+fn trim(mut p: Vec<Rat>) -> Vec<Rat> {
+    while p.last().map(|c| r_is_zero(*c)).unwrap_or(false) {
+        p.pop();
+    }
+    p
+}
+
+fn poly_add(a: &[Rat], b: &[Rat]) -> Option<Vec<Rat>> {
+    let n = a.len().max(b.len());
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let x = a.get(i).copied().unwrap_or((0, 1));
+        let y = b.get(i).copied().unwrap_or((0, 1));
+        out.push(radd(x, y)?);
+    }
+    Some(trim(out))
+}
+
+fn poly_sub(a: &[Rat], b: &[Rat]) -> Option<Vec<Rat>> {
+    let n = a.len().max(b.len());
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let x = a.get(i).copied().unwrap_or((0, 1));
+        let y = b.get(i).copied().unwrap_or((0, 1));
+        out.push(rsub(x, y)?);
+    }
+    Some(trim(out))
+}
+
+fn poly_mul(a: &[Rat], b: &[Rat]) -> Option<Vec<Rat>> {
+    if a.is_empty() || b.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut out = vec![(0, 1); a.len() + b.len() - 1];
+    for (i, &x) in a.iter().enumerate() {
+        for (j, &y) in b.iter().enumerate() {
+            let prod = rmul(x, y)?;
+            out[i + j] = radd(out[i + j], prod)?;
+        }
+    }
+    Some(trim(out))
+}
+
+fn poly_pow(a: &[Rat], mut e: u32) -> Option<Vec<Rat>> {
+    let mut acc: Vec<Rat> = vec![(1, 1)];
+    let mut base = a.to_vec();
+    while e > 0 {
+        if e & 1 == 1 {
+            acc = poly_mul(&acc, &base)?;
+        }
+        e >>= 1;
+        if e > 0 {
+            base = poly_mul(&base, &base)?;
+        }
+    }
+    Some(acc)
+}
+
+fn poly_deflate(p: &[Rat], r: Rat) -> Option<Vec<Rat>> {
+    let n = p.len();
+    if n <= 1 {
+        return Some(Vec::new());
+    }
+    let mut q = vec![(0, 1); n - 1];
+    let mut carry: Rat = (0, 1);
+    for i in (1..n).rev() {
+        carry = radd(p[i], rmul(r, carry)?)?;
+        q[i - 1] = carry;
+    }
+    Some(trim(q))
+}
+
+/// Extracts univariate rational coefficients; returns `None` for expressions
+/// that are not polynomials in `var` (other symbols, functions, `Ext` nodes).
+fn poly_from_expr(arena: &Arena, root: ExprId, var: SymbolId) -> Option<Vec<Rat>> {
+    let mut memo: HashMap<ExprId, Vec<Rat>> = HashMap::new();
+    let mut stack: Vec<(ExprId, usize)> = vec![(root, 0)];
+    while let Some(&(id, next)) = stack.last() {
+        let children = arena.children_of(id);
+        if next < children.len() {
+            stack.last_mut().expect("non-empty").1 += 1;
+            let c = children[next];
+            if c != id && !memo.contains_key(&c) {
+                stack.push((c, 0));
+            }
+            continue;
+        }
+        stack.pop();
+        let node = arena.node(id);
+        let poly = match node.op() {
+            Op::Zero => Vec::new(),
+            Op::Int | Op::Rat => vec![expr_rational(arena, id)?],
+            Op::Sym => {
+                if node.payload == var.0 {
+                    vec![(0, 1), (1, 1)]
+                } else {
+                    return None;
+                }
+            }
+            Op::Add => {
+                let mut acc: Vec<Rat> = Vec::new();
+                for &c in children {
+                    acc = poly_add(&acc, memo.get(&c)?)?;
+                }
+                acc
+            }
+            Op::Mul => {
+                let mut acc: Vec<Rat> = vec![(1, 1)];
+                for &c in children {
+                    acc = poly_mul(&acc, memo.get(&c)?)?;
+                }
+                acc
+            }
+            Op::Pow => {
+                if children.len() != 2 {
+                    return None;
+                }
+                let e = expr_rational(arena, children[1])?;
+                if e.1 != 1 || e.0 < 0 || e.0 as usize > MAX_DEGREE * 4 {
+                    return None;
+                }
+                poly_pow(memo.get(&children[0])?, e.0 as u32)?
+            }
+            Op::Fun | Op::Ext => return None,
+        };
+        if poly.len() > MAX_DEGREE {
+            return None;
+        }
+        memo.insert(id, trim(poly));
+    }
+    Some(memo.remove(&root)?)
+}
+
+/// Integer coefficients after scaling by the denominators' LCM.
+fn integer_coeffs(p: &[Rat]) -> Option<Vec<i128>> {
+    let mut l = 1i128;
+    for &(_, d) in p {
+        l = l.checked_mul(d / gcd(l, d))?;
+    }
+    let mut out = Vec::with_capacity(p.len());
+    for &(n, d) in p {
+        out.push(n.checked_mul(l / d)?);
+    }
+    Some(out)
+}
+
+fn root_divisors(v: i128) -> Option<Vec<i128>> {
+    let v = v.abs();
+    if v == 0 || v > MAX_DIVISOR {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut i = 1i128;
+    while i * i <= v {
+        if v % i == 0 {
+            out.push(i);
+            if i != v / i {
+                out.push(v / i);
+            }
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
+/// Rational-root candidates for an integer polynomial.
+fn root_candidates(p: &[i128]) -> Option<Vec<Rat>> {
+    let a0 = *p.first()?;
+    let an = *p.last()?;
+    if a0 == 0 || an == 0 {
+        return None;
+    }
+    let nums = root_divisors(a0)?;
+    let dens = root_divisors(an)?;
+    let mut out = Vec::new();
+    for n in nums {
+        for &d in &dens {
+            if let Some(r) = rnorm(n, d) {
+                out.push(r);
+            }
+            if let Some(r) = rnorm(-n, d) {
+                out.push(r);
+            }
+        }
+    }
+    out.sort_by(|a, b| {
+        r_to_f64(*a)
+            .partial_cmp(&r_to_f64(*b))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    out.dedup();
+    Some(out)
+}
+
+/// A real root with its sign-change parity.
+struct RealRoot {
+    expr: ExprId,
+    value: f64,
+    flips_sign: bool,
+}
+
+fn rat_expr(arena: &Arena, r: Rat) -> ExprId {
+    let n = r.0.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+    let d = r.1.clamp(1, i64::MAX as i128) as i64;
+    if d == 1 {
+        arena.int(base(), n)
+    } else {
+        arena.rat(base(), n, d)
+    }
+}
+
+fn abs_relation(arena: &Arena, rel: ExprId, var: SymbolId) -> Option<ExprId> {
+    let ext = arena.ext_of(rel)?;
+    if ext.kind != ExtKind::Relation {
+        return None;
+    }
+    let op = RelOp::from_u16(ext.sub)?;
+    let ch = arena.children_of(rel);
+    if ch.len() != 2 {
+        return None;
+    }
+    let (lhs, rhs) = (ch[0], ch[1]);
+    let (op, other, arg) = if arena.fun_kind(lhs) == Some(FunKind::Abs) {
+        (op, rhs, arena.children_of(lhs)[0])
+    } else if arena.fun_kind(rhs) == Some(FunKind::Abs) {
+        (op.flip(), lhs, arena.children_of(rhs)[0])
+    } else {
+        return None;
+    };
+    let arg_node = arena.node(arg);
+    if arg_node.op() != Op::Sym || arg_node.payload != var.0 {
+        return None;
+    }
+    let (n, d) = expr_rational(arena, other)?;
+    let c = rnorm(n, d)?;
+    let k = base();
+    let c_expr = rat_expr(arena, c);
+    let nc_expr = arena.neg(k, c_expr);
+    let neg_inf = arena.neg_infinity();
+    let inf = arena.infinity();
+    let out = match (op, r_sign(c)) {
+        (RelOp::Lt, 1) => arena.interval(k, nc_expr, c_expr, true, true),
+        (RelOp::Le, 1) => arena.interval(k, nc_expr, c_expr, false, false),
+        (RelOp::Gt, 1) => arena.set_union(
+            k,
+            &[
+                arena.interval(k, neg_inf, nc_expr, true, true),
+                arena.interval(k, c_expr, inf, true, true),
+            ],
+        ),
+        (RelOp::Ge, 1) => arena.set_union(
+            k,
+            &[
+                arena.interval(k, neg_inf, nc_expr, true, false),
+                arena.interval(k, c_expr, inf, false, true),
+            ],
+        ),
+        (RelOp::Eq, 1) => arena.finite_set(k, &[nc_expr, c_expr]),
+        (RelOp::Ne, 1) => arena.set_union(
+            k,
+            &[
+                arena.interval(k, neg_inf, nc_expr, true, true),
+                arena.interval(k, nc_expr, c_expr, true, true),
+                arena.interval(k, c_expr, inf, true, true),
+            ],
+        ),
+        (RelOp::Lt | RelOp::Le | RelOp::Eq, 0) => {
+            if matches!(op, RelOp::Lt | RelOp::Eq) {
+                arena.empty_set()
+            } else {
+                arena.finite_set(k, &[arena.int(k, 0)])
+            }
+        }
+        (RelOp::Gt, 0) => arena.set_union(
+            k,
+            &[
+                arena.interval(k, neg_inf, arena.int(k, 0), true, true),
+                arena.interval(k, arena.int(k, 0), inf, true, true),
+            ],
+        ),
+        (RelOp::Ge, 0) => arena.universal_set(),
+        (RelOp::Ne, 0) => arena.set_union(
+            k,
+            &[
+                arena.interval(k, neg_inf, arena.int(k, 0), true, true),
+                arena.interval(k, arena.int(k, 0), inf, true, true),
+            ],
+        ),
+        (RelOp::Lt | RelOp::Le | RelOp::Eq, -1) => arena.empty_set(),
+        (RelOp::Gt | RelOp::Ge | RelOp::Ne, -1) => arena.universal_set(),
+        _ => arena.empty_set(),
+    };
+    Some(out)
+}
+
+fn coeff8_f64(c: Coeff8, big: &BigArena) -> f64 {
+    if let Some(v) = c.as_small_int() {
+        return v as f64;
+    }
+    if let Some((n, d)) = c.as_small_rat() {
+        return n as f64 / d as f64;
+    }
+    let v = c.to_bigval(big);
+    let n: f64 = v.num.to_string().parse().unwrap_or(f64::NAN);
+    let d: f64 = v.den.to_string().parse().unwrap_or(f64::NAN);
+    n / d
+}
+
+/// Exact sign of `p(x)` with no arena allocation: clears the rational
+/// coefficients and evaluates the resulting integer polynomial at `x = n/d`
+/// as `sum_i a_i n^i d^(deg-i)`.
+fn dense_sign_at(coeffs: &[Coeff8], x: Coeff8, big: &BigArena) -> i8 {
+    use malachite_base::num::arithmetic::traits::{Gcd, UnsignedAbs};
+    use malachite_nz::integer::Integer;
+    let mut lcm = Integer::from(1u32);
+    let mut vals = Vec::with_capacity(coeffs.len());
+    for &c in coeffs {
+        let v = c.to_bigval(big);
+        let g = Integer::from(lcm.clone().unsigned_abs().gcd(v.den.clone().unsigned_abs()));
+        lcm = (&lcm / &g) * v.den.clone();
+        vals.push(v);
+    }
+    let ints: Vec<Integer> = vals.into_iter().map(|v| v.num * (&lcm / &v.den)).collect();
+    if ints.is_empty() {
+        return 0;
+    }
+    let xv = x.to_bigval(big);
+    let d = ints.len().saturating_sub(1);
+    let mut acc = ints[d].clone();
+    let mut weight = Integer::from(1u32);
+    for i in (0..d).rev() {
+        weight = weight * &xv.den;
+        acc = acc * &xv.num + &ints[i] * &weight;
+    }
+    let zero = Integer::from(0u32);
+    match acc.cmp(&zero) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    }
+}
+
+fn build_solution_from_signs(
+    arena: &Arena,
+    roots: &[GeneralRoot],
+    signs: &[i8],
+    mode: Mode,
+) -> ExprId {
+    let k = base();
+    let n = roots.len();
+    let neg_inf = arena.neg_infinity();
+    let inf = arena.infinity();
+    match mode {
+        Mode::Eq => arena.finite_set(k, &roots.iter().map(|r| r.expr).collect::<Vec<_>>()),
+        Mode::Ne => {
+            let mut parts = Vec::new();
+            for i in 0..=n {
+                let lo = if i == 0 { neg_inf } else { roots[i - 1].expr };
+                let hi = if i == n { inf } else { roots[i].expr };
+                parts.push(arena.interval(k, lo, hi, true, true));
+            }
+            arena.set_union(k, &parts)
+        }
+        Mode::Lt => {
+            let mut parts = Vec::new();
+            for i in 0..=n {
+                if signs[i] < 0 {
+                    let lo = if i == 0 { neg_inf } else { roots[i - 1].expr };
+                    let hi = if i == n { inf } else { roots[i].expr };
+                    parts.push(arena.interval(k, lo, hi, true, true));
+                }
+            }
+            arena.set_union(k, &parts)
+        }
+        Mode::Le => {
+            let mut parts = Vec::new();
+            for i in 0..=n {
+                if signs[i] < 0 {
+                    let lo = if i == 0 { neg_inf } else { roots[i - 1].expr };
+                    let hi = if i == n { inf } else { roots[i].expr };
+                    parts.push(arena.interval(k, lo, hi, i == 0, i == n));
+                }
+            }
+            let mut isolated = Vec::new();
+            for i in 0..n {
+                let included = signs[i] < 0 || signs[i + 1] < 0;
+                if !included {
+                    isolated.push(roots[i].expr);
+                }
+            }
+            if !isolated.is_empty() {
+                parts.push(arena.finite_set(k, &isolated));
+            }
+            arena.set_union(k, &parts)
+        }
+    }
+}
+
+/// Builds the exact solution set using `isolate_real_roots` for the sign
+/// structure and exact rational sign evaluation at one test point per open
+/// interval (including the two unbounded intervals).
+fn build_solution_with_isolation(
+    arena: &Arena,
+    coeffs: &[Rat],
+    var: SymbolId,
+    mode: Mode,
+) -> Option<ExprId> {
+    let big: &BigArena = &arena.base_big;
+    let p = mpoly_from_rat_coeffs(arena, coeffs)?;
+    let dense = dense_coeffs_in(&p, 0, arena)?;
+    let roots = general_real_roots(arena, coeffs, var)?;
+    let ivs = isolate_real_roots(&p, 0, arena);
+    if ivs.len() != roots.len() {
+        return None;
+    }
+    // Pair sorted exact roots with the sorted isolating intervals.
+    for (r, (lo, hi)) in roots.iter().zip(ivs.iter()) {
+        let l = coeff8_f64(*lo, big);
+        let h = coeff8_f64(*hi, big);
+        let v = r.value;
+        if v < l - 1e-7 || v > h + 1e-7 {
+            return None;
+        }
+    }
+    if roots.is_empty() {
+        let s = dense_sign_at(&dense, Coeff8::ZERO, big);
+        if s == 0 {
+            return None;
+        }
+        // No real roots: the sign is constant on the real line.
+        return Some(build_solution_from_signs(arena, &roots, &[s], mode));
+    }
+    let mut points: Vec<Coeff8> = Vec::with_capacity(roots.len() + 1);
+    let left = ivs[0].0.sub(Coeff8::ONE, big);
+    points.push(left);
+    for i in 0..roots.len() - 1 {
+        if ivs[i].1.cmp_content(ivs[i + 1].0, big) == std::cmp::Ordering::Greater {
+            return None;
+        }
+        let mid = ivs[i]
+            .1
+            .add(ivs[i + 1].0, big)
+            .div(Coeff8::from_small_int_const(2), big)?;
+        points.push(mid);
+    }
+    let right = ivs[roots.len() - 1].1.add(Coeff8::ONE, big);
+    points.push(right);
+    let mut signs = Vec::with_capacity(points.len());
+    for t in points {
+        let s = dense_sign_at(&dense, t, big);
+        if s == 0 {
+            return None;
+        }
+        signs.push(s);
+    }
+    Some(build_solution_from_signs(arena, &roots, &signs, mode))
+}
+
+/// Solves a univariate relation, returning a canonical set expression.
+///
+/// Supported forms: linear, quadratic (including irrational real roots),
+/// rational-root-factored polynomials and `abs(x) <op> c`. Unsupported
+/// relations yield the empty set (a sound under-approximation).
+pub fn solve_inequality(arena: &Arena, rel_expr: ExprId, var: SymbolId) -> ExprId {
+    if let Some(set) = abs_relation(arena, rel_expr, var) {
+        return set;
+    }
+
+    let Some(ext) = arena.ext_of(rel_expr) else {
+        return arena.empty_set();
+    };
+    if ext.kind != ExtKind::Relation {
+        return arena.empty_set();
+    }
+    let Some(op) = RelOp::from_u16(ext.sub) else {
+        return arena.empty_set();
+    };
+    let ch = arena.children_of(rel_expr);
+    if ch.len() != 2 {
+        return arena.empty_set();
+    }
+    let Some(lhs) = poly_from_expr(arena, ch[0], var) else {
+        return arena.empty_set();
+    };
+    let Some(rhs) = poly_from_expr(arena, ch[1], var) else {
+        return arena.empty_set();
+    };
+    let Some(mut f) = poly_sub(&lhs, &rhs) else {
+        return arena.empty_set();
+    };
+    // Reduce every relation to `f < 0`, `f <= 0`, `f == 0` or `f != 0`.
+    let negate = matches!(op, RelOp::Gt | RelOp::Ge);
+    if negate {
+        f = f.into_iter().map(rneg).collect();
+    }
+    let mode = match op {
+        RelOp::Lt | RelOp::Gt => Mode::Lt,
+        RelOp::Le | RelOp::Ge => Mode::Le,
+        RelOp::Eq => Mode::Eq,
+        RelOp::Ne => Mode::Ne,
+    };
+    let signed = trim(f.clone());
+    if let Some(set) = build_solution_with_isolation(arena, &signed, var, mode) {
+        return set;
+    }
+    if let Some(last) = signed.last() {
+        let lead_sign = r_sign(*last);
+        if let Some(roots) = general_real_roots(arena, &signed, var) {
+            return build_solution_general(arena, lead_sign, &roots, mode);
+        }
+    }
+    build_solution(arena, &f, mode)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Lt,
+    Le,
+    Eq,
+    Ne,
+}
+
+/// Collects real roots and sign flips for `f`.
+fn real_roots(arena: &Arena, f: &[Rat]) -> Option<Vec<RealRoot>> {
+    let mut p = trim(f.to_vec());
+    let mut roots: Vec<(Rat, usize)> = Vec::new();
+    let mut out_quadratic: Option<(ExprId, f64, ExprId, f64)> = None;
+
+    // Factor out `x` roots first.
+    while p.first().map(|c| r_is_zero(*c)).unwrap_or(false) && p.len() > 1 {
+        p.remove(0);
+        roots.push(((0, 1), 1));
+    }
+    if p.len() >= 2 {
+        // Rational-root extraction until the remainder has degree <= 2.
+        while p.len() > 3 {
+            let ints = integer_coeffs(&p)?;
+            let cands = root_candidates(&ints)?;
+            let mut found = false;
+            for &r in &cands {
+                if poly_eval(&p, r).map(r_is_zero).unwrap_or(false) {
+                    p = poly_deflate(&p, r)?;
+                    roots.push((r, 1));
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                break;
+            }
+        }
+    }
+    if p.len() > 3 {
+        // The remaining factor has no rational root and degree >= 3; this
+        // phase does not attempt a general real-root isolation.
+        return None;
+    }
+    if p.len() == 2 {
+        let r = rdiv(rneg(p[0]), p[1])?;
+        roots.push((r, 1));
+    } else if p.len() == 3 {
+        let a = p[2];
+        let b = p[1];
+        let c = p[0];
+        let disc = rsub(rmul(b, b)?, rmul((4, 1), rmul(a, c)?)?)?;
+        match r_sign(disc) {
+            -1 => {}
+            0 => {
+                let r = rdiv(rneg(b), rmul((2, 1), a)?)?;
+                roots.push((r, 2));
+            }
+            _ => {
+                // Perfect-square discriminant -> two rational roots.
+                let sq = exact_sqrt_rat(disc);
+                if let Some((sn, sd)) = sq {
+                    let inv2a = rdiv((1, 1), rmul((2, 1), a)?)?;
+                    let r1 = rmul(rsub(rneg(b), (sn, sd))?, inv2a)?;
+                    let r2 = rmul(radd(rneg(b), (sn, sd))?, inv2a)?;
+                    roots.push((r1, 1));
+                    roots.push((r2, 1));
+                } else {
+                    // Irrational quadratic roots: build exact radical bounds
+                    // and order them by their f64 images.
+                    let disc_expr = rat_expr(arena, disc);
+                    let sqrt_expr = arena.pow(base(), disc_expr, arena.rat(base(), 1, 2));
+                    let neg_b = arena.neg(base(), rat_expr(arena, b));
+                    let inv2a = rdiv((1, 1), rmul((2, 1), a)?)?;
+                    let scale = rat_expr(arena, inv2a);
+                    let minus = arena.add(base(), &[neg_b, arena.neg(base(), sqrt_expr)]);
+                    let plus = arena.add(base(), &[neg_b, sqrt_expr]);
+                    let r_minus = arena.mul(base(), &[scale, minus]);
+                    let r_plus = arena.mul(base(), &[scale, plus]);
+                    let df = r_to_f64(disc).max(0.0).sqrt();
+                    let bf = r_to_f64(b);
+                    let af = r_to_f64(a);
+                    let vmin = (-bf - df) / (2.0 * af);
+                    let vplus = (-bf + df) / (2.0 * af);
+                    let (e1, v1, e2, v2) = if vmin <= vplus {
+                        (r_minus, vmin, r_plus, vplus)
+                    } else {
+                        (r_plus, vplus, r_minus, vmin)
+                    };
+                    out_quadratic = Some((e1, v1, e2, v2));
+                }
+            }
+        }
+    }
+
+    let mut out: Vec<RealRoot> = roots
+        .into_iter()
+        .map(|(r, mult)| RealRoot {
+            expr: rat_expr(arena, r),
+            value: r_to_f64(r),
+            flips_sign: mult % 2 == 1,
+        })
+        .collect();
+    if let Some((e1, v1, e2, v2)) = out_quadratic {
+        out.push(RealRoot {
+            expr: e1,
+            value: v1,
+            flips_sign: true,
+        });
+        out.push(RealRoot {
+            expr: e2,
+            value: v2,
+            flips_sign: true,
+        });
+    }
+    out.sort_by(|a, b| a.value.total_cmp(&b.value));
+    // Merge repeated roots: multiplicities add, so parities XOR.
+    let mut merged: Vec<RealRoot> = Vec::with_capacity(out.len());
+    for r in out {
+        match merged.last_mut() {
+            Some(prev) if prev.value == r.value => {
+                prev.flips_sign ^= r.flips_sign;
+            }
+            _ => merged.push(r),
+        }
+    }
+    Some(merged)
+}
+
+fn exact_sqrt_rat(r: Rat) -> Option<Rat> {
+    if r.0 < 0 {
+        return None;
+    }
+    let n = isqrt_u128(r.0 as u128)?;
+    let d = isqrt_u128(r.1 as u128)?;
+    Some((n as i128, d as i128))
+}
+
+fn isqrt_u128(v: u128) -> Option<u128> {
+    if v == 0 {
+        return Some(0);
+    }
+    let mut lo = 1u128;
+    let mut hi = v.min(1u128 << 64);
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        match mid.checked_mul(mid) {
+            Some(sq) if sq == v => return Some(mid),
+            Some(sq) if sq < v => lo = mid + 1,
+            _ => hi = mid - 1,
+        }
+    }
+    None
+}
+
+fn build_solution(arena: &Arena, f: &[Rat], mode: Mode) -> ExprId {
+    let k = base();
+    let p = trim(f.to_vec());
+    if p.is_empty() {
+        // f = 0 identically.
+        return match mode {
+            Mode::Lt => arena.empty_set(),
+            Mode::Le | Mode::Eq => arena.universal_set(),
+            Mode::Ne => arena.empty_set(),
+        };
+    }
+    let lead_sign = r_sign(*p.last().expect("non-empty"));
+    let Some(roots) = real_roots(arena, &p) else {
+        return arena.empty_set();
+    };
+    let n = roots.len();
+    if n == 0 {
+        return if lead_sign < 0 {
+            match mode {
+                Mode::Lt | Mode::Le => arena.universal_set(),
+                Mode::Eq => arena.empty_set(),
+                Mode::Ne => arena.universal_set(),
+            }
+        } else {
+            // lead_sign > 0: f is strictly positive everywhere.
+            match mode {
+                Mode::Lt | Mode::Le | Mode::Eq => arena.empty_set(),
+                Mode::Ne => arena.universal_set(),
+            }
+        };
+    }
+    let mut signs = vec![lead_sign; n + 1];
+    for i in (0..n).rev() {
+        signs[i] = if roots[i].flips_sign {
+            -signs[i + 1]
+        } else {
+            signs[i + 1]
+        };
+    }
+    let neg_inf = arena.neg_infinity();
+    let inf = arena.infinity();
+
+    match mode {
+        Mode::Eq => arena.finite_set(k, &roots.iter().map(|r| r.expr).collect::<Vec<_>>()),
+        Mode::Ne => {
+            let mut parts = Vec::new();
+            for i in 0..=n {
+                let lo = if i == 0 { neg_inf } else { roots[i - 1].expr };
+                let hi = if i == n { inf } else { roots[i].expr };
+                parts.push(arena.interval(k, lo, hi, true, true));
+            }
+            arena.set_union(k, &parts)
+        }
+        Mode::Lt => {
+            let mut parts = Vec::new();
+            for i in 0..=n {
+                if signs[i] < 0 {
+                    let lo = if i == 0 { neg_inf } else { roots[i - 1].expr };
+                    let hi = if i == n { inf } else { roots[i].expr };
+                    parts.push(arena.interval(k, lo, hi, true, true));
+                }
+            }
+            arena.set_union(k, &parts)
+        }
+        Mode::Le => {
+            let mut parts = Vec::new();
+            for i in 0..=n {
+                if signs[i] < 0 {
+                    let lo = if i == 0 { neg_inf } else { roots[i - 1].expr };
+                    let hi = if i == n { inf } else { roots[i].expr };
+                    parts.push(arena.interval(k, lo, hi, i == 0, i == n));
+                }
+            }
+            // Roots not adjacent to a negative interval are isolated points
+            // (e.g. the double root of `x^2 <= 0`).
+            let mut isolated = Vec::new();
+            for i in 0..n {
+                let included = signs[i] < 0 || signs[i + 1] < 0;
+                if !included {
+                    isolated.push(roots[i].expr);
+                }
+            }
+            if !isolated.is_empty() {
+                parts.push(arena.finite_set(k, &isolated));
+            }
+            arena.set_union(k, &parts)
+        }
+    }
+}
+
+// ----------------------------------------------------------------------
+// General real-root isolation for arbitrary-degree inequalities
+// ----------------------------------------------------------------------
+
+#[derive(Clone)]
+struct GeneralRoot {
+    expr: ExprId,
+    value: f64,
+    flips: bool,
+}
+
+fn coeff_rat(arena: &Arena, c: Coeff8) -> Rat {
+    coeff8_rat(arena, c).unwrap_or((0, 1))
+}
+
+fn real_ordered(arena: &Arena, f: &MPoly, var_expr: ExprId, mult: u32, out: &mut Vec<GeneralRoot>) {
+    let Some(dense) = dense_coeffs_in(f, 0, arena) else {
+        return;
+    };
+    let Some(d) = dense.len().checked_sub(1) else {
+        return;
+    };
+    let big = &arena.base_big;
+    let flips = mult % 2 == 1;
+    match d {
+        0 => {}
+        1 => {
+            if let Some(root) = dense[0].neg(big).div(dense[1], big) {
+                let (n, dd) = coeff_rat(arena, root);
+                out.push(GeneralRoot {
+                    expr: mk_rat(arena, n, dd),
+                    value: r_to_f64((n, dd)),
+                    flips,
+                });
+            }
+        }
+        2 => {
+            let a = dense[2];
+            let b = dense[1];
+            let c = dense[0];
+            let disc = b
+                .mul(b, big)
+                .sub(a.mul(c, big).mul(Coeff8::from_small_int_const(4), big), big);
+            if disc.is_zero(big) {
+                let root = b
+                    .neg(big)
+                    .div(a.mul(Coeff8::from_small_int_const(2), big), big);
+                if let Some(root) = root {
+                    let (n, dd) = coeff_rat(arena, root);
+                    out.push(GeneralRoot {
+                        expr: mk_rat(arena, n, dd),
+                        value: r_to_f64((n, dd)),
+                        flips: false,
+                    });
+                }
+            } else if disc.is_positive(big) {
+                let dr = coeff_rat(arena, disc);
+                if let Some((sn, sd)) = exact_sqrt_rat(dr) {
+                    let two_a = r_mul((2, 1), coeff_rat(arena, a)).unwrap_or((2, 1));
+                    let b_rat = coeff_rat(arena, b);
+                    for sign in [-1i128, 1] {
+                        let num = match r_add(rneg(b_rat), (sign * sn, sd)) {
+                            Some(v) => v,
+                            None => continue,
+                        };
+                        if let Some(root) = r_div(num, two_a) {
+                            out.push(GeneralRoot {
+                                expr: mk_rat(arena, root.0, root.1),
+                                value: r_to_f64(root),
+                                flips,
+                            });
+                        }
+                    }
+                } else if let Some(exprs) = closed_form_roots(arena, &dense, var_expr) {
+                    for e in exprs {
+                        if let Some(z) = eval_complex_expr(arena, e) {
+                            let tol = 1e-7 * z[0].abs().max(1.0);
+                            if z[1].abs() <= tol {
+                                out.push(GeneralRoot {
+                                    expr: e,
+                                    value: z[0],
+                                    flips,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        3..=4 => {
+            let mut pushed = false;
+            if let Some(exprs) = closed_form_roots(arena, &dense, var_expr) {
+                for e in exprs {
+                    if let Some(z) = eval_complex_expr(arena, e) {
+                        let tol = 1e-7 * z[0].abs().max(1.0);
+                        if z[1].abs() <= tol {
+                            out.push(GeneralRoot {
+                                expr: e,
+                                value: z[0],
+                                flips,
+                            });
+                            pushed = true;
+                        }
+                    }
+                }
+            }
+            if !pushed {
+                push_rootof_reals(arena, f, var_expr, flips, out);
+            }
+        }
+        _ => push_rootof_reals(arena, f, var_expr, flips, out),
+    }
+}
+
+fn push_rootof_reals(
+    arena: &Arena,
+    f: &MPoly,
+    var_expr: ExprId,
+    flips: bool,
+    out: &mut Vec<GeneralRoot>,
+) {
+    let numeric = numerical_roots(f, 0, arena);
+    if numeric.is_empty() {
+        return;
+    }
+    let poly_expr = f.to_dag(arena, base_region(), &[var_expr]);
+    let order = canonical_root_order(&numeric);
+    for (rank, &idx) in order.iter().enumerate() {
+        let z = numeric[idx];
+        let tol = 1e-7 * z[0].abs().max(1.0);
+        if z[1].abs() <= tol {
+            out.push(GeneralRoot {
+                expr: root_of_node(arena, poly_expr, rank as u32),
+                value: z[0],
+                flips,
+            });
+        }
+    }
+}
+
+fn general_real_roots(arena: &Arena, coeffs: &[Rat], var: SymbolId) -> Option<Vec<GeneralRoot>> {
+    let p = mpoly_from_rat_coeffs(arena, coeffs)?;
+    let var_expr = arena.intern_sym(base_region(), var);
+    let fac = factor_univariate_z(&p, 0, arena);
+    let mut roots: Vec<GeneralRoot> = Vec::new();
+    for (f, mult) in &fac.factors {
+        real_ordered(arena, f, var_expr, *mult, &mut roots);
+    }
+    roots.sort_by(|a, b| a.value.total_cmp(&b.value));
+    let mut merged: Vec<GeneralRoot> = Vec::with_capacity(roots.len());
+    for r in roots {
+        match merged.last_mut() {
+            Some(prev) if (prev.value - r.value).abs() <= 1e-9 * prev.value.abs().max(1.0) => {
+                prev.flips ^= r.flips;
+            }
+            _ => merged.push(r),
+        }
+    }
+    Some(merged)
+}
+
+fn build_solution_general(
+    arena: &Arena,
+    lead_sign: i8,
+    roots: &[GeneralRoot],
+    mode: Mode,
+) -> ExprId {
+    let k = base();
+    let n = roots.len();
+    if n == 0 {
+        return if lead_sign < 0 {
+            match mode {
+                Mode::Lt | Mode::Le => arena.universal_set(),
+                Mode::Eq => arena.empty_set(),
+                Mode::Ne => arena.universal_set(),
+            }
+        } else {
+            match mode {
+                Mode::Lt | Mode::Le | Mode::Eq => arena.empty_set(),
+                Mode::Ne => arena.universal_set(),
+            }
+        };
+    }
+    let mut signs = vec![lead_sign; n + 1];
+    for i in (0..n).rev() {
+        signs[i] = if roots[i].flips {
+            -signs[i + 1]
+        } else {
+            signs[i + 1]
+        };
+    }
+    let neg_inf = arena.neg_infinity();
+    let inf = arena.infinity();
+    match mode {
+        Mode::Eq => arena.finite_set(k, &roots.iter().map(|r| r.expr).collect::<Vec<_>>()),
+        Mode::Ne => {
+            let mut parts = Vec::new();
+            for i in 0..=n {
+                let lo = if i == 0 { neg_inf } else { roots[i - 1].expr };
+                let hi = if i == n { inf } else { roots[i].expr };
+                parts.push(arena.interval(k, lo, hi, true, true));
+            }
+            arena.set_union(k, &parts)
+        }
+        Mode::Lt => {
+            let mut parts = Vec::new();
+            for i in 0..=n {
+                if signs[i] < 0 {
+                    let lo = if i == 0 { neg_inf } else { roots[i - 1].expr };
+                    let hi = if i == n { inf } else { roots[i].expr };
+                    parts.push(arena.interval(k, lo, hi, true, true));
+                }
+            }
+            arena.set_union(k, &parts)
+        }
+        Mode::Le => {
+            let mut parts = Vec::new();
+            for i in 0..=n {
+                if signs[i] < 0 {
+                    let lo = if i == 0 { neg_inf } else { roots[i - 1].expr };
+                    let hi = if i == n { inf } else { roots[i].expr };
+                    parts.push(arena.interval(k, lo, hi, i == 0, i == n));
+                }
+            }
+            let mut isolated = Vec::new();
+            for i in 0..n {
+                let included = signs[i] < 0 || signs[i + 1] < 0;
+                if !included {
+                    isolated.push(roots[i].expr);
+                }
+            }
+            if !isolated.is_empty() {
+                parts.push(arena.finite_set(k, &isolated));
+            }
+            arena.set_union(k, &parts)
+        }
+    }
+}
