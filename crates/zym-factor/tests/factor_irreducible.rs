@@ -452,3 +452,71 @@ fn determinism_of_factor_lists() {
     let c = p.factor(&arena);
     assert_eq!(a, c);
 }
+
+// ----------------------------------------------------------------------
+// Quadratic split regression (P0: exact-square discriminant)
+// ----------------------------------------------------------------------
+
+/// Asserts `f` factors into exactly `n` primitive irreducible factors and that
+/// `unit * prod f_i^e_i` reconstructs `f` exactly.
+fn assert_factor_count(arena: &Arena, coeffs: &[i64], n: Option<usize>, label: &str) {
+    let p = univar(arena, coeffs);
+    let fac = factor_univariate_z(&p, 0, arena);
+    if let Some(n) = n {
+        assert_eq!(fac.factors.len(), n, "{label}: {fac:?}");
+    }
+    assert!(reconstruct(arena, &fac, &p), "{label}: reconstruction");
+    for (g, _) in &fac.factors {
+        let again = factor_univariate_z(g, 0, arena);
+        assert_eq!(again.factors.len(), 1, "{label}: factor not irreducible");
+        assert_eq!(again.factors[0].1, 1, "{label}: factor multiplicity");
+    }
+}
+
+#[test]
+fn irreducible_monic_quadratics_stay_whole() {
+    let arena = Arena::new(4);
+    // disc = 40400 is not a perfect square: floor sqrt 200 must not be
+    // accepted as an exact root.
+    assert_factor_count(&arena, &[-100, -200, 1], Some(1), "x^2 - 200x - 100");
+    assert_factor_count(&arena, &[-2, -2, 1], Some(1), "x^2 - 2x - 2");
+    assert_factor_count(&arena, &[-2, -3, 1], Some(1), "x^2 - 3x - 2");
+    // Non-monic irreducible: rational-root deflation must not split it.
+    assert_factor_count(&arena, &[-3, 0, 2], Some(1), "2x^2 - 3");
+    // Reducible monic still splits exactly.
+    assert_factor_count(&arena, &[6, -5, 1], Some(2), "x^2 - 5x + 6");
+}
+
+struct TestLcg(u64);
+
+impl TestLcg {
+    fn next(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        self.0
+    }
+
+    fn range(&mut self, lo: i64, hi: i64) -> i64 {
+        lo + (self.next() >> 33) as i64 % (hi - lo + 1)
+    }
+}
+
+#[test]
+fn random_quadratics_round_trip() {
+    let arena = Arena::new(4);
+    let mut rng = TestLcg(0x5EED_2026_1123);
+    for i in 0..200 {
+        let b = rng.range(-200, 200);
+        let c = rng.range(-200, 200);
+        if i % 2 == 0 {
+            // Monic.
+            assert_factor_count(&arena, &[c, b, 1], None, "monic random");
+        } else {
+            // Non-monic.
+            let a = rng.range(2, 12);
+            assert_factor_count(&arena, &[c, b, a], None, "non-monic random");
+        }
+    }
+}

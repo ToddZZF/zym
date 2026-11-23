@@ -1,0 +1,19 @@
+# small-flips: interleaved fresh-process min-of-5
+case	params	zym1t_ms	zym16t_ms	symbolica_ms	r1t	r16t
+diff_nested	{"order":1,"var":"x"}	0.002565	0.002655	0.002224	1.1533	1.1938
+diff_nested	{"order":2,"var":"x"}	0.009257	0.009888	0.008345	1.1093	1.1849
+discriminant_z	{"p":0,"variant":"deg6"}	0.000801	0.000801	0.000582	1.3763	1.3763
+discriminant_z	{"p":0,"variant":"deg8"}	0.001082	0.001082	0.000962	1.1247	1.1247
+fateman_z	{"d":10,"in_terms":1001}	1.666179	0.493498	0.498096	3.3451	0.9908
+fateman_z	{"d":12,"in_terms":1820}	4.16025	0.874397	1.82816	2.2756	0.4783
+fateman_z	{"d":14,"in_terms":3060}	9.3699	1.828781	4.57021	2.0502	0.4002
+fateman_z	{"d":8,"in_terms":495}	0.605827	0.260805	0.154918	3.9106	1.6835
+fateman_zp	{"d":10,"in_terms":1001,"p":998244353}	1.903701	1.046506	0.82281	2.3137	1.2719
+fateman_zp	{"d":15,"in_terms":3876,"p":998244353}	15.89594	3.883455	11.775605	1.3499	0.3298
+fateman_zp	{"d":20,"in_terms":10626,"p":998244353}	94.263022	19.437505	696.954876	0.1352	0.0279
+numerical_roots	{"p":0,"variant":"deg10"}	0.006151	0.006171	0.006111	1.0065	1.0098
+numerical_roots	{"p":0,"variant":"deg20"}	0.029705	0.029725	0.031949	0.9298	0.9304
+resultant_z	{"p":0,"variant":"bivar_deg5"}	0.022001	0.021801	0.019055	1.1546	1.1441
+resultant_z	{"p":0,"variant":"univar_deg8"}	0.001253	0.001282	0.001502	0.8342	0.8535
+rules_together	{"p":0,"variant":"four_terms"}	0.020799	0.020568	0.020288	1.0252	1.0138
+# geomean 1t 1.2724 (3/16 wins); 16t 0.7372 (7/16 wins)

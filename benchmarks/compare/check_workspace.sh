@@ -154,14 +154,14 @@ LOG="$LOGS/cargo-check-wasm32.log"
 echo "== gate: wasm32 no-default-features check =="
 rc=0
 cargo check --target wasm32-unknown-unknown \
-    -p zym-core -p zym-poly -p zym-jit -p zym-rules --no-default-features \
+    -p zym-core -p zym-poly -p zym-factor -p zym-linalg -p zym-jit -p zym-rules --no-default-features \
     >"$LOG" 2>&1 || rc=$?
 [ "$rc" -eq 0 ] || FAILED=1
 {
     echo "## wasm32 no-default-features check"
     echo
     echo '```text'
-    echo '$ cargo check --target wasm32-unknown-unknown -p zym-core -p zym-poly -p zym-jit -p zym-rules --no-default-features'
+    echo '$ cargo check --target wasm32-unknown-unknown -p zym-core -p zym-poly -p zym-factor -p zym-linalg -p zym-jit -p zym-rules --no-default-features'
     echo '```'
     echo
     if [ "$rc" -eq 0 ]; then

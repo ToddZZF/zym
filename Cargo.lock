@@ -1699,6 +1699,7 @@ name = "zym-poly"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "foldhash",
  "hashbrown 0.15.5",
  "malachite-base",
  "malachite-nz",

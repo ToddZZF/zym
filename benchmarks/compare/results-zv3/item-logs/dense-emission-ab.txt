@@ -1,0 +1,24 @@
+# A/B (REJECTED): degree-sliced dense emission counter
+# (crates/zym-poly/src/mul/array.rs) — replaces `idx / stride % bound`
+# unranking per emitted cell with an O(1) mixed-radix carry for the dense
+# forward/backward sweeps.
+#
+# Metric: whole-process retired instructions for the fateman_z family
+# (d = 8,10,12,14; reps 5,5,2,2), `perf stat -e instructions`, one fresh
+# process per row:
+#   ./target/release/examples/cross_bench --only-case fateman_z --tag zym
+#   RAYON_NUM_THREADS=1 ./target/release/examples/cross_bench \
+#     --only-case fateman_z --tag zym-1t
+#
+# variant                              zym-1t Ir      zym Ir
+# original (pack_cell on nonzero)        640,879,670    699,877,100
+# counter, pack on every step (eager)  1,241,656,759  1,304,431,002
+# counter, pack only on emission         721,017,809    779,742,018
+#
+# Decision: REVERT. The carry is executed once per accumulator cell (~83k per
+# slice for d=8) while `pack_cell` only runs for nonzero cells, so on these
+# fixtures the counter costs 12-13% more instructions than the original loop.
+# (Some early wall-clock readings suggested 2x wins for d=12/14; those were
+# host-load artifacts — the instruction counts are load-independent and show
+# the opposite.) The file is back to its pre-sprint state; the gate regression
+# that the eager variant caused in fateman_z d=8 (0.274 vs flint 0.115) is gone.

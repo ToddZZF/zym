@@ -1905,3 +1905,84 @@ impl Drop for ScratchScope<'_> {
         }
     }
 }
+
+// ----------------------------------------------------------------------
+// Thread-local private arena pool
+// ----------------------------------------------------------------------
+//
+// `factor_expr`, `factor_multivariate_z` and `apart` work in a private arena
+// so they never touch the caller's regions. Allocating a fresh `Arena` per
+// call pays the shard tables, the `BigArena` vectors and the zero/one
+// interning every time; the pool keeps one reset arena per thread instead.
+//
+// Reentrancy: the guard owns the arena it hands out (the pool slot is empty
+// while it lives), so a nested call simply builds a fresh arena. On drop the
+// regions and `base_big` are cleared before the arena returns to the slot, so
+// a pooled arena is byte-for-byte as empty as a fresh one — in particular a
+// caller's `base_big_delta == 0` invariant is unaffected.
+
+thread_local! {
+    static PRIVATE_ARENA_POOL: RefCell<Option<Arena>> = const { RefCell::new(None) };
+}
+
+/// RAII borrow of the thread-local private arena.
+///
+/// Dereferences to [`Arena`]; on drop the arena is reset (all regions and
+/// `base_big` cleared, `ExprId::ZERO`/`ONE` re-interned) and returned to the
+/// pool when no outer guard owns it.
+pub struct PrivateArenaGuard {
+    arena: Option<Arena>,
+}
+
+impl PrivateArenaGuard {
+    #[inline]
+    pub fn arena(&self) -> &Arena {
+        self.arena.as_ref().expect("private arena guard is live")
+    }
+}
+
+impl std::ops::Deref for PrivateArenaGuard {
+    type Target = Arena;
+
+    #[inline]
+    fn deref(&self) -> &Arena {
+        self.arena()
+    }
+}
+
+impl Drop for PrivateArenaGuard {
+    fn drop(&mut self) {
+        let Some(mut arena) = self.arena.take() else {
+            return;
+        };
+        reset_private_arena(&mut arena);
+        PRIVATE_ARENA_POOL.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(arena);
+            }
+        });
+    }
+}
+
+/// Restores an arena to the exact state of `Arena::new(1)`.
+fn reset_private_arena(arena: &mut Arena) {
+    arena.base.clear();
+    arena.scratch.reset_shared();
+    arena.base_big.clear();
+    arena.scratch_big.clear();
+    // `Arena::new` interns zero and one first; the frozen ids depend on it.
+    let zero = arena.intern_int(RegionKind::Base, Coeff8::ZERO);
+    let one = arena.intern_int(RegionKind::Base, Coeff8::ONE);
+    debug_assert_eq!(zero, ExprId::ZERO, "zero must keep the frozen id");
+    debug_assert_eq!(one, ExprId::ONE, "one must keep the frozen id");
+}
+
+/// Borrows the thread-local private arena, creating one on first use and on
+/// reentrant calls.
+pub fn private_arena() -> PrivateArenaGuard {
+    let pooled = PRIVATE_ARENA_POOL.with(|slot| slot.borrow_mut().take());
+    PrivateArenaGuard {
+        arena: Some(pooled.unwrap_or_else(|| Arena::new(1))),
+    }
+}

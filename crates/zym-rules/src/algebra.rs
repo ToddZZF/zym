@@ -716,7 +716,7 @@ fn substitute_nodes(arena: &Arena, root: ExprId, map: &[(ExprId, ExprId)]) -> Ex
 /// expression is copied back, promoting a big coefficient only when a factor
 /// genuinely needs one.
 pub fn factor_expr(arena: &Arena, expr: ExprId) -> ExprId {
-    let local = Arena::new(1);
+    let local = zym_core::private_arena();
     let Some(local_expr) = local.copy_expr_from(arena, expr, base_region()) else {
         return factor_expr_impl(arena, expr);
     };
@@ -1326,7 +1326,7 @@ fn egcd_dense(
 /// Like [`factor_expr`], the decomposition is computed in a private arena and
 /// only the final expression is copied back into the caller's arena.
 pub fn apart(arena: &Arena, expr: ExprId, var: SymbolId) -> ExprId {
-    let local = Arena::new(1);
+    let local = zym_core::private_arena();
     let name = arena.symbols.name(var).to_string();
     let Some(local_expr) = local.copy_expr_from(arena, expr, base_region()) else {
         return apart_impl(arena, expr, var);

@@ -1,0 +1,23 @@
+# baseline-targets: interleaved fresh-process min-of-5
+case	params	zym1t_ms	zym16t_ms	symbolica_ms	r1t	r16t
+ac_replace_sum	{"hits":0,"rule":"pair","terms":1000}	0.490633	0.490953	6.28948	0.0780	0.0781
+ac_replace_sum	{"hits":0,"rule":"pow","terms":1000}	3e-05	3e-05	0.127637	0.0002	0.0002
+ac_replace_sum	{"hits":1000,"rule":"pow","terms":1000}	0.482347	0.474713	1.017402	0.4741	0.4666
+ac_replace_sum	{"hits":500,"rule":"pair","terms":1000}	0.748292	0.74716	3.216875	0.2326	0.2323
+fateman_zp	{"d":10,"in_terms":1001,"p":998244353}	0.916725	0.89195	0.824493	1.1119	1.0818
+fateman_zp	{"d":15,"in_terms":3876,"p":998244353}	10.744486	2.984201	11.269833	0.9534	0.2648
+fateman_zp	{"d":20,"in_terms":10626,"p":998244353}	76.615294	13.479142	693.743122	0.1104	0.0194
+gcd_z	{"a_terms":12,"b_terms":12,"size":"small","vars":3}	0.012724	0.012593	None	nan	nan
+gcd_z	{"a_terms":34,"b_terms":33,"size":"medium","vars":3}	0.025778	0.025497	0.056064	0.4598	0.4548
+gcd_zp	{"a_terms":12,"b_terms":12,"p":998244353,"size":"small","vars":3}	0.017293	0.017583	None	nan	nan
+gcd_zp	{"a_terms":34,"b_terms":33,"p":998244353,"size":"medium","vars":3}	0.034835	0.034213	0.040555	0.8590	0.8436
+jacobian_5var	{"entries":25,"vars":5}	0.030898	0.031368	0.039724	0.7778	0.7896
+rules_cancel	{"deg":6,"vars":3}	0.018755	0.018815	0.0109	1.7206	1.7261
+solve_lin_sys_16	{"component_size":8,"components":2,"regime":"large","vars":16}	0.102851	0.103903	1.653976	0.0622	0.0628
+solve_lin_sys_16	{"component_size":8,"components":2,"regime":"small","vars":16}	0.093264	0.093153	1.447473	0.0644	0.0644
+solve_univar	{"eq":"exp_log"}	0.005821	0.005761	None	nan	nan
+solve_univar	{"eq":"factored5"}	0.025447	0.025598	0.077715	0.3274	0.3294
+solve_univar	{"eq":"quad"}	0.006903	0.006943	0.028473	0.2424	0.2438
+sparse_mul_zp	{"p":998244353,"terms":1000,"vars":3}	44.724906	15.510092	110.826799	0.4036	0.1399
+sparse_mul_zp	{"p":998244353,"terms":4000,"vars":3}	438.466499	191.576142	None	nan	nan
+# geomean 1t 0.2115 (14/16 wins); 16t 0.1636 (14/16 wins)

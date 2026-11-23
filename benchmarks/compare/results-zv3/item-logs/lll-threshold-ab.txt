@@ -1,0 +1,23 @@
+# A/B: Zassenhaus LLL proposal threshold (crates/zym-factor/src/factor_z.rs LLL_THRESHOLD)
+# Metric: whole-process retired instructions (`perf stat -e instructions`), one
+# fresh process per (threshold, fixture) after `cargo build --release --example
+# cross_bench`. Command:
+#   perf stat -e instructions ./target/release/examples/cross_bench \
+#     --only-case factor_z --only-param '{"variant":"<v>","p":0}' --tag zym-1t
+#   perf stat -e instructions ./target/release/examples/cross_bench \
+#     --only-case rules_factor_expr --only-param '{"variant":"x12_minus_1","p":0}' --tag zym-1t
+# The process total covers preflight + reps; identical harness work per row.
+#
+# threshold  cyclotomic_24  non_monic_prod  swinnerton_s3  swinnerton_s4  x12_minus_1
+8            18832502       5190725         5310447        18215046       9472398
+10           18798769       5170634         5349486        18148804       9461814
+12           11637536       5193085         5340508        18164152       9520832
+14           11664491       5202941         5297728        18122083       9487994
+16           11629268       5191924         5303330        18168486       9476391
+#
+# Decision: threshold 12. cyclotomic_24 drops 38.2% versus 8 because the
+# trace-lattice proposal loop (O(n) Integer polynomial products) no longer runs
+# for its 12 modular factors; the u64 recombination search absorbs those
+# subsets. 14/16 are within measurement noise of 12.
+# Row "8" is the run recorded before the threshold was raised (same harness,
+# same build flags, instructions-only metric is stable across host load).

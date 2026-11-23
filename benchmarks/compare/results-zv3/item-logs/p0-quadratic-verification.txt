@@ -1,0 +1,27 @@
+# P0 monic-quadratic mis-split — fix verification
+#
+# Probe: /tmp/zym_p0_probe (path dependencies on the workspace crates; builds
+# against the final zv3 tree). It replays the pre-fix discriminant test
+# verbatim next to zym_factor::factor_univariate_z.
+#
+# Command:
+#   cd /tmp/zym_p0_probe && cargo build --release && ./target/release/zym_p0_probe
+#
+# Output (2026-11-23):
+# x^2 - 200x - 100   | old: split into (x - 200)(x - 0), reconstructs=false         | new: 1 factor(s), reconstructs=true
+# x^2 - 2x - 2       | old: no split                                                | new: 1 factor(s), reconstructs=true
+# x^2 - 3x - 2       | old: no split                                                | new: 1 factor(s), reconstructs=true
+# 2x^2 - 3           | old: no split                                                | new: 1 factor(s), reconstructs=true
+# x^2 - 5x + 6       | old: split into (x - 3)(x - 2), reconstructs=true            | new: 2 factor(s), reconstructs=true
+#
+# Root cause: disc(b=-200, c=-100) = 40400; floor sqrt = 200 (200^2 = 40000,
+# 201^2 = 40401). The old parity check |2*r + b| == sqrt_disc passes for
+# r1 = 200, r2 = 0, so the code returned x * (x - 200), which does not
+# reconstruct the input. exact_isqrt_i128 now requires s*s == disc.
+#
+# Regression tests (crates/zym-factor/tests/factor_irreducible.rs):
+#   irreducible_monic_quadratics_stay_whole  (the five fixtures above)
+#   random_quadratics_round_trip             (200 deterministic random monic
+#                                             and non-monic quadratics; exact
+#                                             reconstruction + irreducibility)
+# Both pass in debug and release.

@@ -24,7 +24,9 @@ pub mod primes;
 pub mod symbol;
 pub mod visitor;
 
-pub use arena::{Arena, ChunkedVec, RegionKind, RegionStorage, ScratchScope};
+pub use arena::{
+    private_arena, Arena, ChunkedVec, PrivateArenaGuard, RegionKind, RegionStorage, ScratchScope,
+};
 pub use assumptions::{AssumptionError, Assumptions, Predicate, Tri};
 pub use coeff::bigint::{BigArena, BigId, BigVal};
 pub use coeff::fp30::{

@@ -1,0 +1,17 @@
+# A/B: Hensel prime floor (crates/zym-factor/src/factor_z.rs HENSEL_PRIME_FLOOR)
+# Metric: whole-process retired instructions (`perf stat -e instructions`) per
+# fixture, one fresh process each, at LLL_THRESHOLD = 12. Command:
+#   perf stat -e instructions ./target/release/examples/cross_bench \
+#     --only-case factor_z --only-param '{"variant":"<v>","p":0}' --tag zym-1t
+#
+# floor  cyclotomic_24  non_monic_prod  swinnerton_s3  swinnerton_s4  x12_minus_1
+3        11594249       5172688         5308162        18119921       9472398
+11       12325738       5195781         5585659        17926131       9590745
+29       13333740       5258140         5652721        19847723       11390232
+101      17487400       5422179         6658405        21204454       10271631
+257      25902230       5226395         6156333        21926076       10605640
+#
+# Decision: floor 3 (unchanged). Only swinnerton_s4 prefers 11 (-1.1%), while
+# every other fixture is 1-50% worse (at 257, cyclotomic_24 is 2.2x worse); the
+# shorter p-adic schedule does not repay the wider digits after the u64/u128
+# fast path removed the Integer allocation cost.

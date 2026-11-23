@@ -1,0 +1,15 @@
+# A/B: numerical_roots Horner fusion + pairwise reciprocals; discriminant_z
+#      in-place i128 pseudo-remainder and single-division exactness test.
+# Interleaved fresh-process min-of-5 (results-zv3/item-logs/small-flips.summary.tsv
+# is the raw record; this file adds the pre-change baseline columns).
+#   numerical_roots deg10   0.007764 -> 0.006151 ms
+#   numerical_roots deg20   0.041387 -> 0.029705 ms
+#   discriminant_z deg6     0.000882 -> 0.000801 ms
+#   discriminant_z deg8     0.001272 -> 0.001082 ms
+#   resultant_z univar_deg8 0.001433 -> 0.001253 ms
+#   resultant_z bivar_deg5  0.021460 -> 0.022001 ms (noise; bivariate path is
+#                                                   the modular resultant, not
+#                                                   the i128 kernel)
+# Checksum note: numerical_roots aggregate sums move by <= 1e-15 (they are
+# cancellation sums of f64 roots); the spec thresholds (maxres < 1e-10 deg10,
+# < 1e-8 deg20) still pass, and verify_p5ab's sre/sim tolerance is 1e-9.

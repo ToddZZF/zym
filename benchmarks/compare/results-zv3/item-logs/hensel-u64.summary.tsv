@@ -1,0 +1,11 @@
+# hensel-u64: interleaved fresh-process min-of-5
+case	params	zym1t_ms	zym16t_ms	symbolica_ms	r1t	r16t
+factor_mpoly	{"p":0,"variant":"bivar_deg6"}	0.132116	0.135311	0.036798	3.5903	3.6771
+factor_mpoly	{"p":0,"variant":"trivar_lcc"}	0.136364	0.136925	0.018976	7.1861	7.2157
+factor_z	{"p":0,"variant":"cyclotomic_24"}	0.272517	0.265444	0.169054	1.6120	1.5702
+factor_z	{"p":0,"variant":"non_monic_prod"}	0.039674	0.040786	0.023303	1.7025	1.7502
+factor_z	{"p":0,"variant":"swinnerton_dyer_s3"}	0.039163	0.039975	0.03747	1.0452	1.0669
+factor_z	{"p":0,"variant":"swinnerton_dyer_s4"}	0.625223	0.629731	0.300138	2.0831	2.0981
+rules_factor_expr	{"p":0,"variant":"x12_minus_1"}	0.065071	0.06485	0.030937	2.1033	2.0962
+rules_factor_expr	{"p":0,"variant":"xy_squared_diff"}	0.06417	0.064039	0.010279	6.2428	6.2301
+# geomean 1t 2.5899 (0/8 wins); 16t 2.6067 (0/8 wins)

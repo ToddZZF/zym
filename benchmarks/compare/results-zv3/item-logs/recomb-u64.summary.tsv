@@ -1,0 +1,11 @@
+# recomb-u64: interleaved fresh-process min-of-5
+case	params	zym1t_ms	zym16t_ms	symbolica_ms	r1t	r16t
+factor_mpoly	{"p":0,"variant":"bivar_deg6"}	0.13405	0.13469	0.037259	3.5978	3.6150
+factor_mpoly	{"p":0,"variant":"trivar_lcc"}	0.137095	0.137416	0.018133	7.5605	7.5782
+factor_z	{"p":0,"variant":"cyclotomic_24"}	0.24747	0.245136	0.427446	0.5790	0.5735
+factor_z	{"p":0,"variant":"non_monic_prod"}	0.041246	0.040094	0.023644	1.7445	1.6957
+factor_z	{"p":0,"variant":"swinnerton_dyer_s3"}	0.035917	0.035226	0.036588	0.9817	0.9628
+factor_z	{"p":0,"variant":"swinnerton_dyer_s4"}	0.19339	0.191816	0.278037	0.6956	0.6899
+rules_factor_expr	{"p":0,"variant":"x12_minus_1"}	0.047227	0.047108	0.030216	1.5630	1.5590
+rules_factor_expr	{"p":0,"variant":"xy_squared_diff"}	0.034314	0.034684	0.010219	3.3579	3.3941
+# geomean 1t 1.7748 (3/8 wins); 16t 1.7637 (3/8 wins)

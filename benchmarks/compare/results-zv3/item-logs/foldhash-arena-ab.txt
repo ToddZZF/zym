@@ -1,0 +1,15 @@
+# A/B: foldhash in zym-poly div/mpoly + thread-local private arena pool
+# Interleaved min-of-5, fresh process per leg, Symbolica measured in the same
+# window (item-logs/foldhash-arena.summary.tsv is the raw record).
+#   case                         baseline ms   after ms
+#   rules_factor_expr x12_minus_1   0.119002    0.045455
+#   rules_factor_expr xy_diff       0.036077    0.039714
+#   rules_apart a1                  0.025918    0.024997
+#   rules_apart a2                  0.016570    0.015859
+#   rules_together four_terms       0.020808    0.020909
+#   gcd_zp medium                   0.034835    0.034795
+#   gcd_z medium                    0.025778    0.025608
+#   factor_mpoly trivar_lcc         0.137205    0.134120
+#   factor_mpoly bivar_deg6         0.130272    0.131374
+# Note: factor_z rows in that same log also include the u64 Hensel change, so
+# they are reported in u64-hensel-ab.txt/recombine-u64-ab.txt instead.

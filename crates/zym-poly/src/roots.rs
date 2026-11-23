@@ -36,17 +36,6 @@ fn deg(v: &[Coeff8]) -> Option<usize> {
     }
 }
 
-fn dderiv(a: &[Coeff8], big: &BigArena) -> Vec<Coeff8> {
-    if a.len() <= 1 {
-        return Vec::new();
-    }
-    let mut out = Vec::with_capacity(a.len() - 1);
-    for (i, &c) in a.iter().enumerate().skip(1) {
-        out.push(c.mul(Coeff8::from_i128(i as i128, big), big));
-    }
-    trim(out, big)
-}
-
 /// Dense coefficient extraction for a polynomial that is univariate in `var`.
 pub fn dense_coeffs_in(p: &MPoly, var: usize, arena: &Arena) -> Option<Vec<Coeff8>> {
     let big: &BigArena = &arena.base_big;
@@ -918,6 +907,7 @@ fn cabs2(a: C64) -> f64 {
     a[0] * a[0] + a[1] * a[1]
 }
 
+#[cfg(test)]
 fn horner_complex(coeffs: &[f64], z: C64) -> C64 {
     let mut acc = [0.0, 0.0];
     for &c in coeffs.iter().rev() {
@@ -925,6 +915,24 @@ fn horner_complex(coeffs: &[f64], z: C64) -> C64 {
         acc = cadd(acc, [c, 0.0]);
     }
     acc
+}
+
+/// Evaluates `p(z)` and `p'(z)` in a single Horner pass.
+///
+/// The simultaneous recurrence `d <- d*z + p; p <- p*z + c_i` costs two
+/// complex multiply-adds per coefficient, half of what two separate Horner
+/// sweeps pay, and both results are bit-identical to [`horner_complex`].
+#[inline]
+fn horner_complex_with_deriv(coeffs: &[f64], z: C64) -> (C64, C64) {
+    let mut p = [0.0, 0.0];
+    let mut dp = [0.0, 0.0];
+    for &c in coeffs.iter().rev() {
+        let ndp = cadd(cmul(dp, z), p);
+        let np = cadd(cmul(p, z), [c, 0.0]);
+        dp = ndp;
+        p = np;
+    }
+    (p, dp)
 }
 
 /// Numerical approximations of every root, sorted by `(re, im)`.
@@ -970,20 +978,28 @@ pub fn numerical_roots(p: &MPoly, var: usize, arena: &Arena) -> Vec<[f64; 2]> {
             [r * theta.cos(), r * theta.sin()]
         })
         .collect();
-    let deriv = dderiv(&dense, big);
-    let dcoeffs: Vec<f64> = deriv.iter().map(|&c| coeff_to_f64(c, big)).collect();
+    // Pairwise reciprocals: `1/(z_k - z_j)` for `j != k` is the negative of
+    // `1/(z_j - z_k)`, so one complex division per unordered pair replaces the
+    // two the Aberth sum performs per ordered pair. Negation is exact, so the
+    // values (and their summation order) are unchanged.
+    let mut inv = vec![[0.0f64; 2]; n * n];
     for _ in 0..500 {
         let mut max_delta = 0.0f64;
         let mut scale = 1.0f64;
         for k in 0..n {
-            let pz = horner_complex(&coeffs, z[k]);
-            let dpz = horner_complex(&dcoeffs, z[k]);
+            for j in (k + 1)..n {
+                let r = cdiv([1.0, 0.0], csub(z[k], z[j]));
+                inv[k * n + j] = r;
+                inv[j * n + k] = [-r[0], -r[1]];
+            }
+        }
+        for k in 0..n {
+            let (pz, dpz) = horner_complex_with_deriv(&coeffs, z[k]);
             let ratio = cdiv(pz, dpz);
             let mut sum = [0.0, 0.0];
             for j in 0..n {
                 if j != k {
-                    let diff = csub(z[k], z[j]);
-                    sum = cadd(sum, cdiv([1.0, 0.0], diff));
+                    sum = cadd(sum, inv[k * n + j]);
                 }
             }
             let denom = csub([1.0, 0.0], cmul(ratio, sum));
@@ -1006,15 +1022,20 @@ pub fn numerical_roots(p: &MPoly, var: usize, arena: &Arena) -> Vec<[f64; 2]> {
             break;
         }
     }
-    // Newton polish (simple roots) to squeeze out the last few digits.
+    // Newton polish (simple roots) to squeeze out the last few digits; stop as
+    // soon as a full pass no longer moves any root at the f64 floor.
     for _ in 0..3 {
+        let mut max_delta = 0.0f64;
         for k in 0..n {
-            let pz = horner_complex(&coeffs, z[k]);
-            let dpz = horner_complex(&dcoeffs, z[k]);
+            let (pz, dpz) = horner_complex_with_deriv(&coeffs, z[k]);
             let delta = cdiv(pz, dpz);
             if delta[0].is_finite() && delta[1].is_finite() {
                 z[k] = csub(z[k], delta);
+                max_delta = max_delta.max(cabs2(delta));
             }
+        }
+        if max_delta < 1e-30 {
+            break;
         }
     }
     z.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));

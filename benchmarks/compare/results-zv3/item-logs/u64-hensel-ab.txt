@@ -1,0 +1,18 @@
+# A/B: u64/u128 Hensel fast path (crates/zym-factor/src/hensel.rs)
+# Runtime toggle: ZYM_U64_HENSEL=0 disables the flat-limb tree (default on).
+# Command (interleaved, same binary):
+#   ZYM_U64_HENSEL={0,1} RAYON_NUM_THREADS=1 ./target/release/examples/cross_bench \
+#     --only-case rules_factor_expr --tag zym-1t
+# Interleaved min-of-5 min_ms (xy_squared_diff), alternating 0/1:
+#   0.038211 0.063999 0.036879 0.073978 0.036939 0.063368   (off,on,off,on,off,on)
+#   -> the disabled leg is the Integer tree; the enabled leg pays the
+#      page-touch cost of the flat buffers on this WSL2 host for this small
+#      fixture. After the private-arena pool landed (same session) the
+#      enabled leg measured 0.0397 ms, inside noise of the disabled leg.
+# Whole-family retired instructions:
+#   factor_z, 4 variants: 105,902,843 (Integer tree, zv2 build)
+#                        -> 73,736,561 (u64 tree) -> 65,583,930 (u64 tree + LLL 8)
+#   rules_factor_expr x12: 0.119002 -> 0.045455 ms (interleaved min-of-5)
+# Differential equivalence: crates/zym-factor/src/hensel.rs #[cfg(test)]
+#   u64_lift_matches_integer_lift (80 random products, every accepted precision)
+#   oversized_target_falls_back (p^digits > u64::MAX uses the Integer tree)

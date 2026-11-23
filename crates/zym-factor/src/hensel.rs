@@ -388,7 +388,28 @@ pub fn hensel_lift_univariate(
 
 /// Dense-integer core of [`hensel_lift_univariate`]: lifts monic integer
 /// factors of `fd mod p` to `mod p^digits`, entirely in local `Vec<Integer>`.
+///
+/// When the target modulus `p^digits` fits in a `u64` the whole balanced-tree
+/// lift runs in flat `Vec<u64>` with `u128` intermediates and no
+/// `malachite::Integer` allocation; the arbitrary-precision tree is only used
+/// when `p^digits > u64::MAX`.
 pub fn hensel_lift_univariate_dense(
+    fd: &[Integer],
+    gs: &[Vec<Integer>],
+    prime: u64,
+    digits: u32,
+) -> Result<Vec<Vec<Integer>>, HliftError> {
+    if u64_hensel_enabled() {
+        if let Some(fast) = hensel_lift_univariate_dense_u64(fd, gs, prime, digits) {
+            return Ok(fast);
+        }
+    }
+    hensel_lift_univariate_dense_integer(fd, gs, prime, digits)
+}
+
+/// Arbitrary-precision implementation of [`hensel_lift_univariate_dense`].
+/// Kept as the reference the u64 path is differentially tested against.
+pub(crate) fn hensel_lift_univariate_dense_integer(
     fd: &[Integer],
     gs: &[Vec<Integer>],
     prime: u64,
@@ -471,6 +492,428 @@ pub fn hensel_lift_univariate_dense(
         out.push(prod);
     }
     Ok(out)
+}
+
+// ----------------------------------------------------------------------
+// u64 fast path: the balanced-tree lift with flat limb polynomials
+// ----------------------------------------------------------------------
+//
+// Every intermediate modulus in the doubling schedule divides `p^digits`, so
+// when `p^digits <= u64::MAX` the entire lift — subtree products, residual
+// digits, monic quotients and the Bézout Newton updates — runs on `Vec<u64>`
+// with `u128` intermediates.  Coefficients stay below the current modulus and
+// no `malachite::Integer` is allocated inside the loop; the arbitrary
+// precision tree above is used only when the modulus leaves the u64 range.
+
+/// Runtime escape hatch for the A/B ledger: `ZYM_U64_HENSEL=0` disables the
+/// u64/u128 fast path (default on). The switch is read once per process.
+fn u64_hensel_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("ZYM_U64_HENSEL")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+    })
+}
+
+/// `p^digits` when it fits in a `u64`.
+fn lift_target_u64(prime: u64, digits: u32) -> Option<u64> {
+    if digits == 0 {
+        return None;
+    }
+    let mut m: u64 = 1;
+    for _ in 0..digits {
+        m = m.checked_mul(prime)?;
+    }
+    Some(m)
+}
+
+/// `a * b mod m`; the `u32` branch keeps the product inside one limb.
+#[inline]
+pub(crate) fn umul(a: u64, b: u64, m: u64) -> u64 {
+    if m <= u32::MAX as u64 {
+        (a * b) % m
+    } else {
+        ((a as u128 * b as u128) % m as u128) as u64
+    }
+}
+
+#[inline]
+fn usub_mod(a: u64, b: u64, m: u64) -> u64 {
+    if a >= b {
+        a - b
+    } else {
+        (a as u128 + m as u128 - b as u128) as u64
+    }
+}
+
+pub(crate) fn utrim(mut a: Vec<u64>) -> Vec<u64> {
+    while a.last() == Some(&0) {
+        a.pop();
+    }
+    a
+}
+
+pub(crate) fn umul_poly(a: &[u64], b: &[u64], m: u64) -> Vec<u64> {
+    if a.is_empty() || b.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![0u64; a.len() + b.len() - 1];
+    if m <= u32::MAX as u64 {
+        // One reduction per coefficient: a sum of at most `len` products below
+        // 2^64 stays inside a u128, so the u128 `%` count drops from O(n^2) to
+        // O(n) — the single biggest cost in the u64 Hensel/recombination loops.
+        let na = a.len();
+        let nb = b.len();
+        for (k, slot) in out.iter_mut().enumerate() {
+            let lo = k.saturating_sub(nb - 1);
+            let hi = if k < na { k } else { na - 1 };
+            let mut acc: u128 = 0;
+            for i in lo..=hi {
+                acc += a[i] as u128 * b[k - i] as u128;
+            }
+            *slot = (acc % m as u128) as u64;
+        }
+    } else {
+        for (i, &x) in a.iter().enumerate() {
+            if x == 0 {
+                continue;
+            }
+            for (j, &y) in b.iter().enumerate() {
+                out[i + j] = ((out[i + j] as u128 + x as u128 * y as u128) % m as u128) as u64;
+            }
+        }
+    }
+    utrim(out)
+}
+
+fn usub_poly(a: &[u64], b: &[u64], m: u64) -> Vec<u64> {
+    let n = a.len().max(b.len());
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        out.push(usub_mod(x, y, m));
+    }
+    utrim(out)
+}
+
+fn ured(a: &[u64], m: u64) -> Vec<u64> {
+    utrim(a.iter().map(|&c| c % m).collect())
+}
+
+fn umul_scalar(a: &[u64], s: u64, m: u64) -> Vec<u64> {
+    utrim(a.iter().map(|&c| umul(c, s, m)).collect())
+}
+
+/// Division with remainder by a monic polynomial over `Z/mZ`.
+fn udivrem_monic(a: &[u64], b: &[u64], m: u64) -> Option<(Vec<u64>, Vec<u64>)> {
+    let b = utrim(b.to_vec());
+    if b.is_empty() || b.last() != Some(&1) {
+        return None;
+    }
+    let mut rem = ured(a, m);
+    let db = b.len() - 1;
+    if rem.len() <= db {
+        return Some((Vec::new(), rem));
+    }
+    let mut quot = vec![0u64; rem.len() - db];
+    while rem.len() > db {
+        let shift = rem.len() - 1 - db;
+        let lead = rem[rem.len() - 1];
+        quot[shift] = lead;
+        for (i, &c) in b.iter().enumerate() {
+            let sub = umul(lead, c, m);
+            rem[i + shift] = usub_mod(rem[i + shift], sub, m);
+        }
+        rem = utrim(rem);
+    }
+    Some((utrim(quot), rem))
+}
+
+fn uexact_div_monic(a: &[u64], b: &[u64], m: u64) -> Option<Vec<u64>> {
+    let (q, r) = udivrem_monic(a, b, m)?;
+    if r.is_empty() {
+        Some(q)
+    } else {
+        None
+    }
+}
+
+fn umod_monic(a: &[u64], b: &[u64], m: u64) -> Option<Vec<u64>> {
+    udivrem_monic(a, b, m).map(|(_, r)| r)
+}
+
+/// Coefficient-wise exact division by `m`, then reduction modulo `q`.
+fn udivide_by_scalar(a: &[u64], m: u64, q: u64) -> Option<Vec<u64>> {
+    let mut out = Vec::with_capacity(a.len());
+    for &c in a {
+        if c % m != 0 {
+            return None;
+        }
+        out.push((c / m) % q);
+    }
+    Some(utrim(out))
+}
+
+/// `base + m * delta` reduced modulo `m2 = m * q`.
+///
+/// The result is already below `m2`: `base < m` and `delta < q`, so
+/// `base + m * delta < m * q`. The u128 intermediate only prevents overflow.
+fn ulift_linear(base: &[u64], m: u64, delta: &[u64], m2: u64) -> Vec<u64> {
+    let n = base.len().max(delta.len());
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let b = base.get(i).copied().unwrap_or(0);
+        let d = delta.get(i).copied().unwrap_or(0);
+        let v = (b as u128 + m as u128 * d as u128) as u64;
+        debug_assert!(
+            (v as u128) < m2 as u128,
+            "lifted coefficient must stay below m*q"
+        );
+        out.push(v);
+    }
+    utrim(out)
+}
+
+struct UNode {
+    left: Option<usize>,
+    right: Option<usize>,
+    leaf: Option<usize>,
+    deg: usize,
+    /// Current subtree product (residues in `[0, m)`).
+    prod: Vec<u64>,
+    /// `s * left + t * right == 1 (mod m)` on internal nodes.
+    s: Vec<u64>,
+    t: Vec<u64>,
+}
+
+fn u_build_tree(
+    leaves: &[Vec<u64>],
+    lo: usize,
+    hi: usize,
+    p: u64,
+    nodes: &mut Vec<UNode>,
+) -> Option<usize> {
+    if hi - lo == 1 {
+        let idx = nodes.len();
+        nodes.push(UNode {
+            left: None,
+            right: None,
+            leaf: Some(lo),
+            deg: leaves[lo].len().saturating_sub(1),
+            prod: utrim(leaves[lo].to_vec()),
+            s: Vec::new(),
+            t: Vec::new(),
+        });
+        return Some(idx);
+    }
+    let mut prefix = vec![0usize; hi - lo + 1];
+    for i in lo..hi {
+        prefix[i - lo + 1] = prefix[i - lo] + leaves[i].len().saturating_sub(1);
+    }
+    let total = prefix[hi - lo];
+    let mut split = lo + 1;
+    let mut best = usize::MAX;
+    for k in (lo + 1)..hi {
+        let left = prefix[k - lo];
+        let right = total - left;
+        let diff = left.abs_diff(right);
+        if diff < best {
+            best = diff;
+            split = k;
+        }
+    }
+    let l = u_build_tree(leaves, lo, split, p, nodes)?;
+    let r = u_build_tree(leaves, split, hi, p, nodes)?;
+    let lp = nodes[l].prod.clone();
+    let rp = nodes[r].prod.clone();
+    let prod = mul_mod(&lp, &rp, p);
+    let (g, s, t) = egcd_mod(&lp, &rp, p);
+    if g.len() != 1 || g[0] != 1 {
+        return None;
+    }
+    let idx = nodes.len();
+    nodes.push(UNode {
+        left: Some(l),
+        right: Some(r),
+        leaf: None,
+        deg: nodes[l].deg + nodes[r].deg,
+        prod,
+        s,
+        t,
+    });
+    Some(idx)
+}
+
+fn u_collect_leaves(idx: usize, nodes: &[UNode], out: &mut Vec<usize>) {
+    match (nodes[idx].left, nodes[idx].right) {
+        (Some(l), Some(r)) => {
+            u_collect_leaves(l, nodes, out);
+            u_collect_leaves(r, nodes, out);
+        }
+        _ => {
+            if nodes[idx].leaf.is_some() {
+                out.push(idx);
+            }
+        }
+    }
+}
+
+fn u_lift_tree_node(
+    idx: usize,
+    target: &[u64],
+    m: u64,
+    q: u64,
+    m2: u64,
+    nodes: &mut [UNode],
+) -> Option<()> {
+    let (l, r) = match (nodes[idx].left, nodes[idx].right) {
+        (Some(l), Some(r)) => (l, r),
+        _ => {
+            nodes[idx].prod = ured(target, m2);
+            return Some(());
+        }
+    };
+    let lp = nodes[l].prod.clone();
+    let rp = nodes[r].prod.clone();
+    let prod = umul_poly(&lp, &rp, m2);
+    let diff = usub_poly(target, &prod, m2);
+    let e = udivide_by_scalar(&diff, m, q)?;
+    let lq = ured(&lp, q);
+    let rq = ured(&rp, q);
+    let sq = ured(&nodes[idx].s, q);
+    let tq = ured(&nodes[idx].t, q);
+    let u = umod_monic(&umul_poly(&e, &tq, q), &lq, q)?;
+    let ur = umul_poly(&u, &rq, q);
+    let num = usub_poly(&e, &ur, q);
+    let v = uexact_div_monic(&num, &lq, q)?;
+    let a = ulift_linear(&lp, m, &u, m2);
+    let b = ulift_linear(&rp, m, &v, m2);
+    if a.len() != lp.len() || b.len() != rp.len() {
+        return None;
+    }
+    nodes[l].prod = a.clone();
+    nodes[r].prod = b.clone();
+
+    let s_old = nodes[idx].s.clone();
+    let t_old = nodes[idx].t.clone();
+    let sa = umul_poly(&s_old, &a, m2);
+    let tb = umul_poly(&t_old, &b, m2);
+    let one = vec![1u64];
+    let mut residual = usub_poly(&one, &sa, m2);
+    residual = usub_poly(&residual, &tb, m2);
+    let delta = udivide_by_scalar(&residual, m, q)?;
+    let aq = ured(&a, q);
+    let bq = ured(&b, q);
+    let ds = umod_monic(&umul_poly(&delta, &sq, q), &bq, q)?;
+    let ds_a = umul_poly(&ds, &aq, q);
+    let dt_num = usub_poly(&delta, &ds_a, q);
+    let dt = uexact_div_monic(&dt_num, &bq, q)?;
+    nodes[idx].s = ulift_linear(&s_old, m, &ds, m2);
+    nodes[idx].t = ulift_linear(&t_old, m, &dt, m2);
+
+    u_lift_tree_node(l, &a, m, q, m2, nodes)?;
+    u_lift_tree_node(r, &b, m, q, m2, nodes)?;
+    nodes[idx].prod = ured(target, m2);
+    Some(())
+}
+
+/// u64/u128 implementation of [`hensel_lift_univariate_dense`]. Returns
+/// `None` whenever the input is outside the fast path's domain (modulus too
+/// large, non-monic factors, level-sum mismatch, non-coprime modular image),
+/// in which case the caller falls back to the arbitrary-precision tree.
+fn hensel_lift_univariate_dense_u64(
+    fd: &[Integer],
+    gs: &[Vec<Integer>],
+    prime: u64,
+    digits: u32,
+) -> Option<Vec<Vec<Integer>>> {
+    if prime < 2 || fd.is_empty() || gs.is_empty() {
+        return None;
+    }
+    for g in gs {
+        if !is_monic(g) {
+            return None;
+        }
+    }
+    let total_deg: usize = gs.iter().map(|g| g.len() - 1).sum();
+    if total_deg != fd.len() - 1 {
+        return None;
+    }
+    let p = prime;
+    let target = lift_target_u64(p, digits)?;
+    let c = fd.last()?.clone();
+    let c_mod_p = int_mod_u64(&c, p);
+    if c_mod_p == 0 {
+        return None;
+    }
+    let fp = poly_mod_p_vec(fd, p);
+    let gp: Vec<Vec<u64>> = gs.iter().map(|g| poly_mod_p_vec(g, p)).collect();
+    let mut prod = vec![1u64];
+    for g in &gp {
+        prod = mul_mod(&prod, g, p);
+    }
+    let new_prod = scale_mod(&prod, c_mod_p, p);
+    if !poly_eq(&new_prod, &fp) {
+        return None;
+    }
+
+    let mut nodes: Vec<UNode> = Vec::with_capacity(2 * gs.len());
+    let root = u_build_tree(&gp, 0, gp.len(), p, &mut nodes)?;
+
+    // `c^-1` at full precision; every intermediate modulus divides `target`,
+    // so reducing it is valid throughout the schedule.
+    let c_inv_full = scalar_inverse_mod(&c, &Integer::from(target)).ok()?;
+    let c_inv_u64 = u64::try_from(&c_inv_full).ok()?;
+    let fd_u64: Vec<u64> = fd.iter().map(|v| int_mod_u64(v, target)).collect();
+
+    let mut m = p;
+    let mut guard = 0u32;
+    while m < target {
+        guard += 1;
+        if guard > 4096 {
+            return None;
+        }
+        let remainder = target / m;
+        let q = if m <= remainder { m } else { remainder };
+        if q <= 1 {
+            break;
+        }
+        let m2 = m.checked_mul(q)?;
+        let c_inv = c_inv_u64 % m2;
+        let fd_mod: Vec<u64> = fd_u64.iter().map(|&v| v % m2).collect();
+        let h = umul_scalar(&fd_mod, c_inv, m2);
+        if h.last() != Some(&1) {
+            return None;
+        }
+        u_lift_tree_node(root, &h, m, q, m2, &mut nodes)?;
+        m = m2;
+    }
+
+    let mut leaves = Vec::with_capacity(gs.len());
+    u_collect_leaves(root, &nodes, &mut leaves);
+    if leaves.len() != gs.len() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(leaves.len());
+    for leaf in leaves {
+        let dense = nodes[leaf]
+            .prod
+            .iter()
+            .map(|&c| {
+                let r = c % m;
+                let s: i128 = if 2 * (r as u128) > m as u128 {
+                    r as i128 - m as i128
+                } else {
+                    r as i128
+                };
+                Integer::from(s)
+            })
+            .collect::<Vec<_>>();
+        out.push(trim_int(dense));
+    }
+    Some(out)
 }
 
 // ----------------------------------------------------------------------
@@ -1303,4 +1746,107 @@ pub fn hensel_lift_multivariate(
             shift_nonmain(&shifted, main_var, alpha, false, arena)
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::factor_fp::is_squarefree_dense;
+
+    fn int_poly(coeffs: &[i64]) -> Vec<Integer> {
+        coeffs.iter().map(|&c| Integer::from(c)).collect()
+    }
+
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+
+        fn range(&mut self, lo: i64, hi: i64) -> i64 {
+            lo + (self.next() % (hi - lo + 1) as u64) as i64
+        }
+    }
+
+    /// The u64/u128 lift must agree coefficient-for-coefficient with the
+    /// arbitrary-precision tree on random monic products, for every precision
+    /// the u64 fast path accepts.
+    #[test]
+    fn u64_lift_matches_integer_lift() {
+        let mut rng = Lcg(0xD1FF_2026_1123);
+        for case in 0..80 {
+            let nfac = 2 + (rng.next() % 3) as usize;
+            let mut prod = vec![Integer::from(1u32)];
+            let mut factors: Vec<Vec<Integer>> = Vec::new();
+            for _ in 0..nfac {
+                let d = 1 + (rng.next() % 3) as usize;
+                let mut f: Vec<Integer> = (0..d).map(|_| Integer::from(rng.range(-4, 4))).collect();
+                f.push(Integer::from(1u32));
+                let f = trim_int(f);
+                if f.len() <= 1 {
+                    continue;
+                }
+                factors.push(f.clone());
+                prod = poly_mul_int(&prod, &f);
+            }
+            if factors.len() < 2 {
+                continue;
+            }
+            // A prime where the product image stays squarefree keeps every
+            // factor degree and makes the modular factors pairwise coprime.
+            let mut p = 3u64;
+            let mut chosen = None;
+            while p < 400 {
+                let mut pp = vec![1u64];
+                for g in &factors {
+                    pp = mul_mod(&pp, &poly_mod_p_vec(g, p), p);
+                }
+                if poly_eq(&pp, &poly_mod_p_vec(&prod, p))
+                    && is_squarefree_dense(&pp, zym_core::Nmod::new(p))
+                {
+                    chosen = Some(p);
+                    break;
+                }
+                p = zym_core::primes::next_prime(p + 1);
+            }
+            let Some(p) = chosen else { continue };
+            let digits = 3 + (rng.next() % 4) as u32;
+            let fast = hensel_lift_univariate_dense_u64(&prod, &factors, p, digits)
+                .expect("u64 path accepts a u64-sized target");
+            let slow = hensel_lift_univariate_dense_integer(&prod, &factors, p, digits)
+                .expect("integer lifter");
+            assert_eq!(fast, slow, "case {case}: p={p} digits={digits}");
+            // End-to-end: the leaves satisfy `lc * prod == f (mod p^digits)`.
+            let m = Integer::from(p).pow(digits as u64);
+            let mut acc = int_poly(&[1]);
+            for g in &fast {
+                acc = poly_mul_int(&acc, g);
+            }
+            let lead = prod.last().cloned().unwrap_or_else(|| Integer::from(1u32));
+            let scaled = poly_mul_scalar_mod(&acc, &lead, &m);
+            assert_eq!(
+                scaled,
+                poly_red(&prod, &m),
+                "case {case}: lifted product must match modulo p^digits"
+            );
+        }
+    }
+
+    /// Targets above `u64::MAX` must fall back to the arbitrary-precision
+    /// tree; the dispatcher must never fail because of the fast-path guard.
+    #[test]
+    fn oversized_target_falls_back() {
+        let f = int_poly(&[1, 1]); // x + 1
+        let g = int_poly(&[2, 1]); // x + 2
+        let prod = poly_mul_int(&f, &g);
+        // 3^41 ~ 3.6e19 exceeds u64::MAX, so the u64 path must decline.
+        assert!(hensel_lift_univariate_dense_u64(&prod, &[f.clone(), g.clone()], 3, 41).is_none());
+        let lifted = hensel_lift_univariate_dense(&prod, &[f, g], 3, 41).expect("integer fallback");
+        assert_eq!(lifted.len(), 2);
+    }
 }

@@ -765,18 +765,20 @@ fn small_pseudo_rem(a: &[i128], b: &[i128]) -> Option<SmallPoly> {
         let dr = r.len() - 1;
         let lr = r[dr];
         let shift = dr - nb;
-        let mut nr: SmallPoly = SmallVec::with_capacity(r.len() + shift);
-        for i in 0..(r.len() + shift) {
-            let lhs = small_mul(r.get(i).copied().unwrap_or(0), h)?;
+        // In-place pseudo-reduction: `r_i <- r_i * h - lr * b_{i-shift}` reads
+        // only its own slot, so no per-row buffer (and no copy) is needed.
+        let old_len = r.len();
+        r.resize(old_len + shift, 0);
+        for (i, slot) in r.iter_mut().enumerate() {
+            let lhs = small_mul(*slot, h)?;
             let rhs = if i >= shift && i - shift < b.len() {
                 small_mul(lr, b[i - shift])?
             } else {
                 0
             };
-            nr.push(lhs.checked_sub(rhs)?);
+            *slot = lhs.checked_sub(rhs)?;
         }
-        small_trim(&mut nr);
-        r = nr;
+        small_trim(&mut r);
         mults += 1;
         if r.is_empty() {
             break;
@@ -834,12 +836,15 @@ fn small_resultant_chain(a: &[i128], b: &[i128]) -> SmallResult {
         let next: SmallPoly = if beta == 1 {
             rem
         } else {
-            let mut out: SmallPoly = SmallVec::new();
+            // One `i128` division per coefficient: the quotient times `beta`
+            // proves exactness, avoiding a second (remainder) division.
+            let mut out: SmallPoly = SmallVec::with_capacity(rem.len());
             for &c in rem.iter() {
-                if c % beta != 0 {
+                let q = c / beta;
+                if q.wrapping_mul(beta) != c {
                     return SmallResult::Gap;
                 }
-                out.push(c / beta);
+                out.push(q);
             }
             out
         };

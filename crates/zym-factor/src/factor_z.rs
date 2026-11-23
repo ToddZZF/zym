@@ -29,12 +29,16 @@ use zym_poly::Ordering;
 use crate::factor::Factorization;
 use crate::factor_fp::{factor_count_dense, factor_dense, is_squarefree_dense};
 use crate::hensel::{
-    dtrim, hensel_lift_univariate, hensel_lift_univariate_dense, int_mod_u64, lifting_modulus,
-    poly_mul_int, sym_mod, trim_int,
+    self, dtrim, hensel_lift_univariate, hensel_lift_univariate_dense, int_mod_u64,
+    lifting_modulus, poly_mul_int, sym_mod, trim_int,
 };
 use crate::zpoly;
 
 const MAX_RATIONAL_ROOT_CANDIDATES: usize = 4096;
+
+/// Smallest odd prime tried when selecting the Hensel prime. Larger floors
+/// shorten the `p`-adic schedule but widen each digit; A/B-tuned per fixture.
+const HENSEL_PRIME_FLOOR: u64 = 3;
 
 // ----------------------------------------------------------------------
 // Dense conversions
@@ -490,7 +494,7 @@ fn scaled_divides(
 /// Above this many lifted factors, the trace-lattice LLL proposals are tried
 /// before the exhaustive subset search. The proposals are only a candidate
 /// generator: every one is certified by exact division below.
-const LLL_THRESHOLD: usize = 8;
+const LLL_THRESHOLD: usize = 12;
 
 struct Search<'a> {
     /// `lc * h`, the exact dividend every candidate must divide.
@@ -591,6 +595,374 @@ fn lll_proposals(lifted: &[Vec<Integer>], m: &Integer) -> Vec<Vec<usize>> {
 /// which brings each true factor into the symmetric range for the modulus
 /// chosen by [`digits_for_bound`].
 fn recombine_zassenhaus(
+    h: &[Integer],
+    lifted: &[Vec<Integer>],
+    m: &Integer,
+    lc: &Integer,
+) -> Vec<Vec<Integer>> {
+    // Whenever the lifting modulus fits in a `u64` the exhaustive subset
+    // search runs on flat residues: products are maintained modulo `m` with
+    // `u128` intermediates and every candidate first passes a one-prime
+    // divisibility screen, so the expensive `Integer` division only runs for
+    // candidates that can still be true factors.
+    if let Some(out) = recombine_u64(h, lifted, m, lc) {
+        return out;
+    }
+    recombine_integer(h, lifted, m, lc)
+}
+
+/// Screening prime for the u64 recombination: a true factor divides the
+/// dividend over `Z`, hence also modulo every prime where the division is
+/// well defined. A nonzero remainder proves the candidate wrong; a zero
+/// remainder is only necessary, so the exact division still decides.
+const RECOMBINE_SCREEN_PRIME: u64 = 998_244_353;
+
+/// Residue of `v mod m` mapped to the symmetric range `(-m/2, m/2]`.
+#[inline]
+fn sym_i128(v: u64, m: u64) -> i128 {
+    if 2 * (v as u128) > m as u128 {
+        v as i128 - m as i128
+    } else {
+        v as i128
+    }
+}
+
+/// Dense remainder of `dividend` by `divisor` over `F_p`, written through
+/// caller buffers. `lead_inv` is the inverse of the divisor's leading
+/// coefficient; `None` means the screening prime divides it and the test is
+/// inconclusive.
+fn rem_mod_prime_into(
+    dividend: &[u64],
+    divisor: &[u64],
+    p: u64,
+    lead_inv: u64,
+    rem: &mut Vec<u64>,
+) -> bool {
+    rem.clear();
+    rem.extend(dividend.iter().map(|&c| c % p));
+    while rem.last() == Some(&0) {
+        rem.pop();
+    }
+    let db = divisor.len() - 1;
+    if rem.len() <= db {
+        return rem.is_empty();
+    }
+    while rem.len() > db {
+        let shift = rem.len() - 1 - db;
+        let lead = rem[rem.len() - 1];
+        let f = ((lead as u128 * lead_inv as u128) % p as u128) as u64;
+        if f != 0 {
+            for (i, &c) in divisor.iter().enumerate() {
+                let sub = ((f as u128 * c as u128) % p as u128) as u64;
+                let slot = &mut rem[i + shift];
+                *slot = if *slot >= sub {
+                    *slot - sub
+                } else {
+                    *slot + p - sub
+                };
+            }
+        }
+        while rem.last() == Some(&0) {
+            rem.pop();
+        }
+    }
+    rem.is_empty()
+}
+
+/// Product of the selected lifted factors modulo `m`.
+fn subset_prod(lifted: &[Vec<u64>], subset: &[usize], m: u64) -> Vec<u64> {
+    let mut prod = vec![1u64];
+    for &i in subset {
+        prod = hensel::umul_poly(&prod, &lifted[i], m);
+    }
+    prod
+}
+
+/// Incremental subset search over `Z/mZ` using residues instead of
+/// arbitrary-precision integers.
+struct USearch<'a> {
+    /// Residues of the scaled dividend `lc * h` modulo the screening prime.
+    dividend_p: &'a [u64],
+    /// Lifted factors as residues in `[0, m)`.
+    lifted: &'a [Vec<u64>],
+    lc_mod: u64,
+    m: u64,
+    p: u64,
+    /// Inverse of the scaled candidate's leading coefficient modulo `p`.
+    /// Every subset product is monic modulo `m`, so after scaling by `lc`
+    /// this is a constant; `None` means `p | lc` and the screen is skipped.
+    lead_inv: Option<u64>,
+    avail: &'a [bool],
+    max_deg: usize,
+    target_size: usize,
+    /// Subsets the screen accepted but the exact division rejected.
+    rejected: &'a [Vec<usize>],
+}
+
+/// Reusable buffers for [`USearch`]; one allocation per recombination.
+#[derive(Default)]
+struct USearchScratch {
+    scaled: Vec<u64>,
+    rem: Vec<u64>,
+}
+
+impl USearch<'_> {
+    fn dfs(
+        &self,
+        idx: usize,
+        product: Option<Vec<u64>>,
+        chosen: &mut Vec<usize>,
+        scratch: &mut USearchScratch,
+    ) -> Option<Vec<u64>> {
+        if let Some(ref prod) = product {
+            if chosen.len() == self.target_size
+                && !self.rejected.contains(chosen)
+                && self.passes(prod, scratch)
+            {
+                return Some(prod.clone());
+            }
+        }
+        if idx >= self.lifted.len() || chosen.len() >= self.target_size {
+            return None;
+        }
+        if !self.avail[idx] {
+            return self.dfs(idx + 1, product, chosen, scratch);
+        }
+        let next = match &product {
+            Some(prod) => Some(hensel::umul_poly(prod, &self.lifted[idx], self.m)),
+            None => Some(self.lifted[idx].clone()),
+        };
+        if let Some(q) = next {
+            if q.len() - 1 <= self.max_deg {
+                chosen.push(idx);
+                if let Some(found) = self.dfs(idx + 1, Some(q), chosen, scratch) {
+                    return Some(found);
+                }
+                chosen.pop();
+            }
+        }
+        self.dfs(idx + 1, product, chosen, scratch)
+    }
+
+    /// Cheap necessary condition: the candidate scaled by `lc`, reduced into
+    /// the symmetric range and then modulo the screening prime, must divide
+    /// the same image of `lc * h`.
+    fn passes(&self, cand: &[u64], scratch: &mut USearchScratch) -> bool {
+        if cand.len() <= 1 {
+            return false;
+        }
+        let Some(lead_inv) = self.lead_inv else {
+            return true;
+        };
+        scratch.scaled.clear();
+        scratch.scaled.extend(cand.iter().map(|&c| {
+            let v = hensel::umul(c, self.lc_mod, self.m);
+            let s = sym_i128(v, self.m);
+            (s.rem_euclid(self.p as i128)) as u64
+        }));
+        while scratch.scaled.last() == Some(&0) {
+            scratch.scaled.pop();
+        }
+        if scratch.scaled.len() <= 1 {
+            return true;
+        }
+        rem_mod_prime_into(
+            self.dividend_p,
+            &scratch.scaled,
+            self.p,
+            lead_inv,
+            &mut scratch.rem,
+        )
+    }
+}
+
+/// u64 residue search part of [`recombine_zassenhaus`]; `None` when the
+/// modulus does not fit in a `u64`.
+fn recombine_u64(
+    h: &[Integer],
+    lifted: &[Vec<Integer>],
+    m: &Integer,
+    lc: &Integer,
+) -> Option<Vec<Vec<Integer>>> {
+    let m_u64 = u64::try_from(m).ok()?;
+    if m_u64 < 3 {
+        return None;
+    }
+    let p = RECOMBINE_SCREEN_PRIME;
+    let lc_mod = hensel::int_mod_u64(lc, m_u64);
+    let lifted_u64: Vec<Vec<u64>> = lifted
+        .iter()
+        .map(|f| hensel::utrim(f.iter().map(|c| hensel::int_mod_u64(c, m_u64)).collect()))
+        .collect();
+    let n = lifted_u64.len();
+    let mut avail = vec![true; n];
+    let mut rem = trim_int(h.to_vec());
+    let mut out = Vec::new();
+
+    // The dividend residues modulo the screening prime are fixed.
+    let mut dividend_p: Vec<u64> = Vec::new();
+    let refresh_dividend = |rem: &[Integer], dividend_p: &mut Vec<u64>| {
+        let one = Integer::from(1u32);
+        dividend_p.clear();
+        dividend_p.extend(rem.iter().map(|c| {
+            let scaled = if *lc == one { c.clone() } else { c * lc };
+            hensel::int_mod_u64(&scaled, p)
+        }));
+        while dividend_p.last() == Some(&0) {
+            dividend_p.pop();
+        }
+    };
+    refresh_dividend(&rem, &mut dividend_p);
+    // A subset product is monic modulo `m`, so the scaled candidate's leading
+    // coefficient is always `lc` reduced symmetrically; its inverse modulo the
+    // screening prime is a loop invariant.
+    let lead_res = sym_i128(lc_mod, m_u64).rem_euclid(p as i128) as u64;
+    let lead_inv = if lead_res == 0 {
+        None
+    } else {
+        Some(zym_core::primes::pow_mod_u64(lead_res, p - 2, p))
+    };
+    let mut scratch = USearchScratch::default();
+    // The `F_p` screen is a necessary condition only: a candidate that passes
+    // it but fails the exact division must be rejected and the search must
+    // continue, otherwise the remaining cofactor would be reported as an
+    // irreducible factor of a reducible polynomial.
+    let mut rejected: Vec<Vec<usize>> = Vec::new();
+
+    // Trace-lattice proposals first, exactly like the arbitrary-precision
+    // search: same proposals, same acceptance order, so the returned factor
+    // order (and every checksum derived from it) is unchanged.
+    if n > LLL_THRESHOLD && rem.len() > 1 {
+        for subset in lll_proposals(lifted, m) {
+            if subset.is_empty() || subset.len() >= n || subset.iter().any(|&i| !avail[i]) {
+                continue;
+            }
+            if rem.len() <= 1 {
+                break;
+            }
+            let prod = subset_prod(&lifted_u64, &subset, m_u64);
+            if prod.len() <= 1 || prod.len() - 1 > (rem.len() - 1) / 2 {
+                continue;
+            }
+            let search = USearch {
+                dividend_p: &dividend_p,
+                lifted: &lifted_u64,
+                lc_mod,
+                m: m_u64,
+                p,
+                lead_inv,
+                avail: &avail,
+                max_deg: (rem.len() - 1) / 2,
+                target_size: subset.len(),
+                rejected: &rejected,
+            };
+            if !search.passes(&prod, &mut scratch) {
+                continue;
+            }
+            let cand: Vec<Integer> = prod
+                .iter()
+                .map(|&r| Integer::from(sym_i128(r, m_u64)))
+                .collect();
+            let dividend = mul_scalar_z(&rem, lc);
+            match scaled_divides(&dividend, &cand, lc, m) {
+                Some((scaled, q)) => {
+                    let factor = zprimitivez(scaled);
+                    if factor.len() > 1 {
+                        out.push(factor);
+                    }
+                    rem = zprimitivez(q);
+                    for &i in &subset {
+                        avail[i] = false;
+                    }
+                    // The dividend changed: a subset rejected against the old
+                    // remainder may be the true factor of the new one.
+                    rejected.clear();
+                    refresh_dividend(&rem, &mut dividend_p);
+                }
+                None => rejected.push(subset.clone()),
+            }
+        }
+    }
+
+    let mut guard = 0usize;
+    loop {
+        guard += 1;
+        if guard > n + 8 {
+            break;
+        }
+        let Some(d) = rem.len().checked_sub(1) else {
+            break;
+        };
+        if d == 0 {
+            break;
+        }
+        let remaining = avail.iter().filter(|&&a| a).count();
+        if remaining == 0 {
+            break;
+        }
+        let max_deg = d / 2;
+        let mut found: Option<(Vec<usize>, Vec<Integer>, Vec<Integer>)> = None;
+        // Every candidate the screen proposes is certified by exact division;
+        // a false positive is recorded in `rejected` and the search resumes
+        // with the next subset of the same size, exactly as if the division
+        // had been part of the search predicate.
+        'sizes: for size in 1..remaining {
+            loop {
+                let search = USearch {
+                    dividend_p: &dividend_p,
+                    lifted: &lifted_u64,
+                    lc_mod,
+                    m: m_u64,
+                    p,
+                    lead_inv,
+                    avail: &avail,
+                    max_deg,
+                    target_size: size,
+                    rejected: &rejected,
+                };
+                let mut chosen = Vec::with_capacity(size);
+                // No subset of this size passes: move to the next size, the
+                // exhaustive search may still find a larger true factor.
+                let Some(prod) = search.dfs(0, None, &mut chosen, &mut scratch) else {
+                    continue 'sizes;
+                };
+                let cand: Vec<Integer> = prod
+                    .iter()
+                    .map(|&r| Integer::from(sym_i128(r, m_u64)))
+                    .collect();
+                let dividend = mul_scalar_z(&rem, lc);
+                match scaled_divides(&dividend, &cand, lc, m) {
+                    Some((scaled, q)) => {
+                        found = Some((chosen, scaled, q));
+                        break 'sizes;
+                    }
+                    None => rejected.push(chosen),
+                }
+            }
+        }
+        let Some((indices, scaled, q)) = found else {
+            break;
+        };
+        let factor = zprimitivez(scaled);
+        if factor.len() > 1 {
+            out.push(factor);
+        }
+        rem = zprimitivez(q);
+        for i in indices {
+            avail[i] = false;
+        }
+        // Same as above: rejections are only valid for the remainder they
+        // were tested against.
+        rejected.clear();
+        refresh_dividend(&rem, &mut dividend_p);
+    }
+    if rem.len() > 1 {
+        out.push(zprimitivez(rem));
+    }
+    Some(out)
+}
+
+fn recombine_integer(
     h: &[Integer],
     lifted: &[Vec<Integer>],
     m: &Integer,
@@ -722,7 +1094,7 @@ fn factor_primitive_squarefree(h: &[Coeff8], arena: &Arena) -> Vec<Vec<Coeff8>> 
     let work_int = dense_int(&work, big).unwrap_or_default();
     let scout = needs_prime_scout(&work_int, work.len() - 1);
     let mut best: Option<(u64, usize)> = None;
-    let mut p = 3u64;
+    let mut p = HENSEL_PRIME_FLOOR;
     let mut primes = 0usize;
     let mut tried = 0usize;
     while tried < if scout { MAX_SCOUT_PRIMES } else { 1 } && primes < MAX_PRIME_ATTEMPTS {
@@ -1091,6 +1463,7 @@ fn int_poly_from_u64(d: &[u64]) -> Vec<Integer> {
     d.iter().map(|&c| Integer::from(c)).collect()
 }
 
+/// Floor integer square root, or `None` for negative input / overflow.
 fn isqrt_i128(n: i128) -> Option<i128> {
     if n < 0 {
         return None;
@@ -1103,6 +1476,17 @@ fn isqrt_i128(n: i128) -> Option<i128> {
         x -= 1;
     }
     Some(x)
+}
+
+/// Exact integer square root: `Some(s)` only when `s * s == n`.
+///
+/// [`isqrt_i128`] returns the *floor* root, so a plain `is_some()` on it
+/// accepts every non-negative discriminant. Using it to decide that a
+/// quadratic splits mis-split irreducible quadratics such as `x^2 - 200x - 100`
+/// (disc = 40400, floor sqrt = 200) into `x * (x - 200)`.
+fn exact_isqrt_i128(n: i128) -> Option<i128> {
+    let s = isqrt_i128(n)?;
+    (s.checked_mul(s) == Some(n)).then_some(s)
 }
 
 /// Factors a primitive squarefree integer polynomial (monic or not) into
@@ -1120,15 +1504,35 @@ fn factor_primitive_squarefree_z(h: &[Integer]) -> Vec<Vec<Integer>> {
             h[1].to_string().parse::<i128>(),
             h[0].to_string().parse::<i128>(),
         ) {
-            let disc = b * b - 4 * c;
-            if let Some(sqrt_disc) = isqrt_i128(disc) {
-                let r1 = (-b + sqrt_disc) / 2;
-                let r2 = (-b - sqrt_disc) / 2;
-                if (2 * r1 + b).abs() == sqrt_disc && (2 * r2 + b).abs() == sqrt_disc {
-                    return vec![
-                        vec![Integer::from(-r1), Integer::from(1u32)],
-                        vec![Integer::from(-r2), Integer::from(1u32)],
-                    ];
+            let disc = b
+                .checked_mul(b)
+                .and_then(|b2| c.checked_mul(4).and_then(|four_c| b2.checked_sub(four_c)));
+            // A monic quadratic is reducible over Z iff its discriminant is a
+            // perfect square *and* the two roots are integral. `exact_isqrt_i128`
+            // guarantees `s * s == disc`; the parity test then guarantees the
+            // roots `(-b ± s) / 2` are integers.
+            if let Some(disc) = disc {
+                // A monic quadratic is reducible over Z iff its discriminant is a
+                // perfect square *and* the two roots are integral. `exact_isqrt_i128`
+                // guarantees `s * s == disc`; the parity test then guarantees the
+                // roots `(-b ± s) / 2` are integers.
+                if let Some(s) = exact_isqrt_i128(disc) {
+                    let neg_b = b.checked_neg();
+                    let num1 = neg_b.and_then(|nb| nb.checked_add(s));
+                    let num2 = neg_b.and_then(|nb| nb.checked_sub(s));
+                    if let (Some(n1), Some(n2)) = (num1, num2) {
+                        if n1 % 2 == 0 && n2 % 2 == 0 {
+                            let r1 = n1 / 2;
+                            let r2 = n2 / 2;
+                            debug_assert_eq!(s * s, disc, "discriminant must be a perfect square");
+                            debug_assert_eq!(r1 + r2, -b, "quadratic roots must sum to -b");
+                            debug_assert_eq!(r1 * r2, c, "quadratic roots must multiply to c");
+                            return vec![
+                                vec![Integer::from(-r1), Integer::from(1u32)],
+                                vec![Integer::from(-r2), Integer::from(1u32)],
+                            ];
+                        }
+                    }
                 }
             }
             return vec![h];
@@ -1147,7 +1551,7 @@ fn factor_primitive_squarefree_z(h: &[Integer]) -> Vec<Vec<Integer>> {
     // Cantor–Zassenhaus. Only the prime finally chosen runs a full EDF.
     let scout = needs_prime_scout(&work, work.len() - 1);
     let mut best: Option<(u64, usize)> = None;
-    let mut p = 3u64;
+    let mut p = HENSEL_PRIME_FLOOR;
     let mut primes = 0usize;
     let mut tried = 0usize;
     while tried < if scout { MAX_SCOUT_PRIMES } else { 1 } && primes < MAX_PRIME_ATTEMPTS {

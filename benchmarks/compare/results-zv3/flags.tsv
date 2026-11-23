@@ -1,0 +1,5 @@
+FLAG	gate-regression-g10	gate_regression	G10 diff_nested {"order":2,"var":"x"}: current ratio 1.1830 vs p42 1.0016 (p42 isolated zym + p42 full ref); >15% slower but still passing
+FLAG	case-regression-jit-eval-large-dag-phase-compile-variant-scalar-zym-1t	case_regression	full-suite zym-1t jit_eval_large_dag {"phase":"compile","variant":"scalar"}: current=0.092822 ms baseline=0.072485 ms ratio=1.2806 > 1.15
+FLAG	case-regression-jit-eval-medium-n-pts-1000000-phase-eval-tier-gpu-f32-zym-1t	case_regression	full-suite zym-1t jit_eval_medium {"n_pts":1000000,"phase":"eval","tier":"gpu-f32"}: current=18.246746 ms baseline=10.260749 ms ratio=1.7783 > 1.15
+FLAG	case-regression-solve-univar-eq-factored5-zym-1t	case_regression	full-suite zym-1t solve_univar {"eq":"factored5"}: current=0.089196 ms baseline=0.060984 ms ratio=1.4626 > 1.15
+FLAG	case-regression-solve-univar-eq-quad-zym-1t	case_regression	full-suite zym-1t solve_univar {"eq":"quad"}: current=0.030617 ms baseline=0.024496 ms ratio=1.2499 > 1.15

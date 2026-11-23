@@ -13,7 +13,8 @@
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::BinaryHeap;
 
-use hashbrown::HashMap;
+use foldhash::fast::FixedState;
+use hashbrown::HashMap as HashbrownMap;
 use smallvec::SmallVec;
 use zym_core::{BigArena, Coeff8, Nmod};
 
@@ -24,6 +25,15 @@ use crate::mpoly::{MPoly, NmodMPoly};
 /// Exponent vectors up to four words stay inline; wider packings fall back to
 /// a heap allocation, exactly like `HeapEntry` in the multiplication kernels.
 type ExpVec = SmallVec<[u64; 4]>;
+
+/// Remainder map with the same fast hasher the arena uses. `hashbrown`'s
+/// default `SipHash13` costs more than the cancellation itself on small
+/// quotients, and every key here is a packed monomial (`u64` or `SmallVec`).
+type HashMap<K, V> = HashbrownMap<K, V, FixedState>;
+
+fn new_map<K, V>(cap: usize) -> HashMap<K, V> {
+    HashMap::with_capacity_and_hasher(cap, FixedState::default())
+}
 
 fn exp_vec(words: usize) -> ExpVec {
     let mut v = ExpVec::new();
@@ -95,7 +105,7 @@ impl MPoly {
         }
         let (dlead_exp, dlead_coeff) = leading_term(&divisor.exps, &divisor.coeffs, ctx);
         let w = ctx.words_per_exp;
-        let mut cur: HashMap<ExpVec, Coeff8> = HashMap::with_capacity(self.len() * 2);
+        let mut cur: HashMap<ExpVec, Coeff8> = new_map(self.len() * 2);
         let mut heap: BinaryHeap<HeapTerm<Coeff8>> = BinaryHeap::with_capacity(self.len() * 2);
         for i in 0..self.len() {
             let exp = ExpVec::from_slice(self.exps_of(i));
@@ -147,7 +157,7 @@ impl MPoly {
         let mask = ctx.cmpmask[0];
         let overflow = ctx.overflow_mask[0];
         let (dlead_exp, dlead_coeff) = leading_term_word(&divisor.exps, &divisor.coeffs, ctx);
-        let mut cur: HashMap<u64, Coeff8> = HashMap::with_capacity(self.len() * 2);
+        let mut cur: HashMap<u64, Coeff8> = new_map(self.len() * 2);
         let mut heap: BinaryHeap<WordTerm<Coeff8>> = BinaryHeap::with_capacity(self.len() * 2);
         for i in 0..self.len() {
             let exp = self.exps[i];
@@ -246,7 +256,7 @@ impl NmodMPoly {
             return None;
         };
         let w = ctx.words_per_exp;
-        let mut cur: HashMap<ExpVec, u64> = HashMap::with_capacity(self.len() * 2);
+        let mut cur: HashMap<ExpVec, u64> = new_map(self.len() * 2);
         let mut heap: BinaryHeap<HeapTerm<u64>> = BinaryHeap::with_capacity(self.len() * 2);
         for i in 0..self.len() {
             let exp = ExpVec::from_slice(self.exps_of(i));
@@ -297,7 +307,7 @@ impl NmodMPoly {
         let overflow = ctx.overflow_mask[0];
         let (dlead_exp, dlead_coeff) = leading_term_word_u64(&divisor.exps, &divisor.coeffs, ctx);
         let dlead_inv = m.inv(dlead_coeff)?;
-        let mut cur: HashMap<u64, u64> = HashMap::with_capacity(self.len() * 2);
+        let mut cur: HashMap<u64, u64> = new_map(self.len() * 2);
         let mut heap: BinaryHeap<WordTerm<u64>> = BinaryHeap::with_capacity(self.len() * 2);
         for i in 0..self.len() {
             let exp = self.exps[i];

@@ -12,6 +12,7 @@ smallvec.workspace = true
 rayon.workspace = true
 zym-core = { path = "../zym-core" }
 hashbrown.workspace = true
+foldhash.workspace = true
 malachite-nz.workspace = true
 malachite-base.workspace = true
 

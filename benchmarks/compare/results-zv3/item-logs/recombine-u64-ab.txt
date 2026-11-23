@@ -1,0 +1,23 @@
+# A/B: u64 subset recombination + one-prime screen (crates/zym-factor/src/factor_z.rs)
+# Metric: whole-process retired instructions per family run.
+# Command: perf stat -e instructions ./target/release/examples/cross_bench \
+#            --only-case factor_z --tag zym-1t
+#   before (Integer Search::dfs + int_mul_reduced): 65,583,930
+#   after  (USearch over Z/mZ + F_p screen):         41,207,328
+#   after  (caller buffers, fixed inverse, fast umul_poly): 39,801,082
+#   after  (certification result reused; rejected-subset retry): 32,596,865
+# Interleaved min-of-5 wall clock (fresh process per run, Symbolica interleaved):
+#   swinnerton_s4   0.799406 -> 0.193390 ms (before the final certification
+#                   reuse; the final binary is at least as fast)
+#   cyclotomic_24   0.718577 -> 0.247470 ms (0.168 ms in the full suite)
+# Checksums: every factor_z / rules_factor_expr ordered signature is byte-identical
+# to the baseline run (checked against item-logs/baseline-p5ab.raw.jsonl).
+#
+# Soundness note (caught by the existing cyclotomic test during the sprint):
+# the F_p screen is a *necessary* condition only, so a screened candidate must
+# still be certified by exact division. A rejected candidate is recorded and
+# the search resumes with the next subset of the same size (and the rejection
+# list is cleared whenever the remainder changes). An earlier revision stopped
+# the search on the first failed certification and could report a reducible
+# cofactor as one factor; `cyclotomic_polynomials_factor_completely`
+# (x^12-1 -> 6 factors) failed exactly that way and now guards the loop.

@@ -1,6 +1,7 @@
 //! Sparse multivariate polynomials in SoA form, plus DAG conversion.
 
-use std::collections::HashMap;
+use foldhash::fast::FixedState;
+use std::collections::HashMap as StdHashMap;
 
 use zym_core::{Arena, BigArena, Coeff8, ExprId, Nmod, NodeFlags, Op, RegionKind};
 
@@ -274,7 +275,8 @@ impl MPoly {
         ord: Ordering,
     ) -> Result<MPoly, PolyError> {
         let ctx = MPolyCtx::new(gens.len(), ord);
-        let mut gen_index: HashMap<u32, usize> = HashMap::new();
+        let mut gen_index: StdHashMap<u32, usize, FixedState> =
+            StdHashMap::with_hasher(FixedState::default());
         for (i, &g) in gens.iter().enumerate() {
             if arena.op(g) != Op::Sym {
                 return Err(PolyError::SymbolNotAGenerator);
@@ -289,7 +291,8 @@ impl MPoly {
         // subexpression may sit at a high id in a large arena, and sizing a
         // table to that id would cost more than the conversion itself.
         let mut memo: Vec<Option<MPoly>> = Vec::new();
-        let mut slot_of: HashMap<ExprId, u32> = HashMap::new();
+        let mut slot_of: StdHashMap<ExprId, u32, FixedState> =
+            StdHashMap::with_hasher(FixedState::default());
         let mut vars = vec![0u64; gens.len()];
         for item in arena.post_order(root) {
             let id = match item {
@@ -715,14 +718,16 @@ impl NmodMPoly {
         mod_ctx: Nmod,
     ) -> Result<NmodMPoly, PolyError> {
         let ctx = MPolyCtx::new(gens.len(), ord);
-        let mut gen_index: HashMap<u32, usize> = HashMap::new();
+        let mut gen_index: StdHashMap<u32, usize, FixedState> =
+            StdHashMap::with_hasher(FixedState::default());
         for (i, &g) in gens.iter().enumerate() {
             if arena.op(g) != Op::Sym {
                 return Err(PolyError::SymbolNotAGenerator);
             }
             gen_index.insert(g.0, i);
         }
-        let mut memo: HashMap<ExprId, NmodMPoly> = HashMap::new();
+        let mut memo: StdHashMap<ExprId, NmodMPoly, FixedState> =
+            StdHashMap::with_hasher(FixedState::default());
         for item in arena.post_order(root) {
             let id = match item {
                 Ok((id, _)) => id,
@@ -827,7 +832,7 @@ impl NmodMPoly {
 #[inline]
 fn memo_poly<'a>(
     memo: &'a [Option<MPoly>],
-    slot_of: &HashMap<ExprId, u32>,
+    slot_of: &StdHashMap<ExprId, u32, FixedState>,
     id: ExprId,
 ) -> Option<&'a MPoly> {
     memo.get(*slot_of.get(&id)? as usize)?.as_ref()

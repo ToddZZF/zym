@@ -19,6 +19,10 @@ SYMBOLICA_BIN="$HERE/../symbolica_bench/target/release/symbolica-bench"
 PYTHON_RUNNER="$HERE/run_python.py"
 
 ALL_TAGS=(zym zym-1t flint sympy symengine numpy symbolica)
+# Every timed family that carries a Symbolica leg.  The last nine were
+# previously left to the full-suite fallback; they now get the same
+# interleaved isolated best-of-five basis as the Phase 5A/5B families so all
+# 61 timed pairs share one measurement basis.
 FAMILIES=(
     det_z
     solve_q
@@ -43,6 +47,15 @@ FAMILIES=(
     rules_collect
     rules_together
     rules_refine
+    rules_cancel
+    fateman_zp
+    gcd_z
+    gcd_zp
+    jacobian_5var
+    solve_lin_sys_16
+    solve_univar
+    sparse_mul_zp
+    ac_replace_sum
 )
 
 cd "$ROOT"
@@ -124,8 +137,18 @@ for family in "${FAMILIES[@]}"; do
                 cmd=("$SYMBOLICA_BIN" --only-case "$family" --tag symbolica)
                 filter=json
             else
+                # The reference CAS legs are unhurried but very slow on the
+                # large expansion fixtures; use the same per-library effort
+                # scaling run_all.sh uses so one sympy family cannot dominate
+                # the window. The zym/zym-1t/symbolica legs stay unscaled, so
+                # the pair basis is unaffected.
+                case "$tag" in
+                    sympy) scale=(--reps-scale 0.2) ;;
+                    symengine) scale=(--reps-scale 0.5) ;;
+                    *) scale=() ;;
+                esac
                 cmd=(python3 "$PYTHON_RUNNER" --lib "$tag" \
-                     --only-case "$family")
+                     --only-case "$family" "${scale[@]}")
                 filter=plain
             fi
             run_case "$label" "$dest" "$filter" "${cmd[@]}"

@@ -1203,7 +1203,7 @@ pub fn factor_multivariate_z(f: &MPoly, arena: &Arena) -> Factorization {
     if let Some(var) = univariate_var(f) {
         return factor_univariate_z(f, var, arena);
     }
-    let local = Arena::new(1);
+    let local = zym_core::private_arena();
     let localized = copy_mpoly_between(f, arena, &local);
     let fac = factor_multivariate_z_inner(&localized, &local);
     export_factorization(fac, &local, arena)
