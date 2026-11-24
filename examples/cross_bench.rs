@@ -18,6 +18,9 @@ use std::time::Instant;
 use malachite_nz::integer::Integer;
 use malachite_nz::natural::Natural;
 
+use zym_calculus::{
+    definite_integrate, integrate, limit, series, series_struct, summation, Direction,
+};
 use zym_core::visitor::count_ops;
 use zym_core::{
     Arena, Assumptions, BigArena, BigVal, Coeff8, ExprId, ExtKind, FeatFlags, FunKind, Nmod, Op,
@@ -982,6 +985,230 @@ fn coeff_f64(arena: &Arena, c: Coeff8) -> f64 {
         }
         None => s.parse().unwrap_or(f64::NAN),
     }
+}
+
+// ----------------------------------------------------------------------
+// Phase 5C.1: exact rational calculus checksums
+// ----------------------------------------------------------------------
+
+/// Reduced rational with a positive denominator.
+type Qr = (i128, i128);
+
+fn qr_gcd(mut a: i128, mut b: i128) -> i128 {
+    a = a.abs();
+    b = b.abs();
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a
+}
+
+fn qr(n: i128, d: i128) -> Qr {
+    assert!(d != 0, "zero denominator");
+    let (mut n, mut d) = if d < 0 { (-n, -d) } else { (n, d) };
+    let g = qr_gcd(n, d);
+    if g > 1 {
+        n /= g;
+        d /= g;
+    }
+    (n, d)
+}
+
+fn qr_parse(s: &str) -> Option<Qr> {
+    match s.split_once('/') {
+        Some((n, d)) => Some(qr(n.trim().parse().ok()?, d.trim().parse().ok()?)),
+        None => Some(qr(s.trim().parse().ok()?, 1)),
+    }
+}
+
+fn qr_add(a: Qr, b: Qr) -> Option<Qr> {
+    let g = qr_gcd(a.1, b.1);
+    let l = (a.1 / g).checked_mul(b.1)?;
+    let n =
+        a.0.checked_mul(b.1 / g)?
+            .checked_add(b.0.checked_mul(a.1 / g)?)?;
+    Some(qr(n, l))
+}
+
+fn qr_mul(a: Qr, b: Qr) -> Option<Qr> {
+    Some(qr(a.0.checked_mul(b.0)?, a.1.checked_mul(b.1)?))
+}
+
+fn qr_powi(a: Qr, e: i64) -> Option<Qr> {
+    if e < 0 {
+        if a.0 == 0 {
+            return None;
+        }
+        let n = a.1.checked_pow(e.unsigned_abs() as u32)?;
+        let d = a.0.checked_pow(e.unsigned_abs() as u32)?;
+        return Some(qr(n, d));
+    }
+    let n = a.0.checked_pow(e as u32)?;
+    let d = a.1.checked_pow(e as u32)?;
+    Some(qr(n, d))
+}
+
+fn qr_f64(a: Qr) -> f64 {
+    a.0 as f64 / a.1 as f64
+}
+
+fn qr_str(a: Qr) -> String {
+    if a.1 == 1 {
+        format!("{}", a.0)
+    } else {
+        format!("{}/{}", a.0, a.1)
+    }
+}
+
+/// Exact value of a coefficient expression that is a rational function of
+/// `subs` symbols (add/mul/integer-pow only). Returns `None` for anything
+/// else; every calculus fixture's series coefficients stay in this ring.
+fn rat_expr_eval(arena: &Arena, expr: ExprId, subs: &[(SymbolId, Qr)]) -> Option<Qr> {
+    match arena.op(expr) {
+        Op::Zero => Some((0, 1)),
+        Op::Int | Op::Rat => qr_parse(&arena.coeff_of(expr)?.to_string_value(&arena.base_big)),
+        Op::Sym => {
+            let id = SymbolId(arena.node(expr).payload as u32);
+            subs.iter().find(|(s, _)| *s == id).map(|&(_, v)| v)
+        }
+        Op::Add => {
+            let mut acc = (0i128, 1i128);
+            for &ch in arena.children_of(expr) {
+                acc = qr_add(acc, rat_expr_eval(arena, ch, subs)?)?;
+            }
+            Some(acc)
+        }
+        Op::Mul => {
+            let mut acc = (1i128, 1i128);
+            for &ch in arena.children_of(expr) {
+                acc = qr_mul(acc, rat_expr_eval(arena, ch, subs)?)?;
+            }
+            Some(acc)
+        }
+        Op::Pow => {
+            let ch = arena.children_of(expr);
+            if ch.len() != 2 {
+                return None;
+            }
+            let base = rat_expr_eval(arena, ch[0], subs)?;
+            let (pn, pd) = rat_expr_eval(arena, ch[1], subs)?;
+            if pd != 1 || pn < i64::MIN as i128 || pn > i64::MAX as i128 {
+                return None;
+            }
+            qr_powi(base, pn as i64)
+        }
+        _ => None,
+    }
+}
+
+/// `calc_series` checksum: exact term signature (`sig`, `lead`, `top`), term
+/// count and 12-digit evaluations of the truncated polynomial at three fixed
+/// points. The order term is never included.
+fn calc_series_checksum(
+    arena: &Arena,
+    expr: ExprId,
+    var: SymbolId,
+    order: u32,
+    subs: &[(SymbolId, Qr)],
+    points: &[Qr],
+) -> String {
+    let mut sig: Vec<String> = Vec::new();
+    let mut evals = [0.0f64; 3];
+    if let Ok(s) = series_struct(arena, expr, var, ExprId::ZERO, order) {
+        for &(ec, c) in &s.terms {
+            let Some(er) = qr_parse(&ec.to_string_value(&arena.base_big)) else {
+                continue;
+            };
+            let Some(cr) = rat_expr_eval(arena, c, subs) else {
+                continue;
+            };
+            if cr.0 == 0 {
+                continue;
+            }
+            sig.push(format!("{}:{}", qr_str(er), qr_str(cr)));
+            if er.1 != 1 || er.0 < i32::MIN as i128 || er.0 > i32::MAX as i128 {
+                continue;
+            }
+            let cf = qr_f64(cr);
+            for (i, &p) in points.iter().enumerate() {
+                evals[i] += cf * qr_f64(p).powi(er.0 as i32);
+            }
+        }
+    }
+    let lead = sig.first().cloned().unwrap_or_else(|| "na".to_string());
+    let top = sig.last().cloned().unwrap_or_else(|| "na".to_string());
+    let sig_text = if sig.is_empty() {
+        "na".to_string()
+    } else {
+        sig.join(",")
+    };
+    format!(
+        "n_terms={};sig={};lead={};top={};v0={};v1={};v2={}",
+        sig.len(),
+        sig_text,
+        lead,
+        top,
+        fmt_g12(evals[0]),
+        fmt_g12(evals[1]),
+        fmt_g12(evals[2])
+    )
+}
+
+/// `calc_limit` checksum: canonical `oo` / `-oo` tag, `inert` for an
+/// unevaluated limit, otherwise a 12-digit numeric value.
+fn calc_limit_checksum(arena: &Arena, out: ExprId) -> String {
+    match arena.const_id(out) {
+        Some(zym_core::ConstId::Infinity) => return "v0=oo".to_string(),
+        Some(zym_core::ConstId::NegInfinity) => return "v0=-oo".to_string(),
+        _ => {}
+    }
+    if arena.ext_of(out).map(|e| e.kind) == Some(ExtKind::Limit) {
+        return "v0=inert".to_string();
+    }
+    match eval_outputs(arena, &[out], &[], &[]) {
+        Some(v) => format!("v0={}", fmt_g12(v[0])),
+        None => "v0=eval_failed".to_string(),
+    }
+}
+
+/// `calc_integrate` checksum: `F(x_k) - F(x_0)` at four interior points, so
+/// the arbitrary integration constant cancels exactly.
+fn calc_integrate_checksum(arena: &Arena, f: ExprId, points: &[f64]) -> String {
+    let vals: Vec<f64> = points
+        .iter()
+        .map(|&p| {
+            eval_outputs(arena, &[f], &["x"], &[p])
+                .map(|v| v[0])
+                .unwrap_or(f64::NAN)
+        })
+        .collect();
+    let base = vals[0];
+    let mut s = String::new();
+    for (i, v) in vals.iter().enumerate() {
+        if i > 0 {
+            s.push(';');
+        }
+        s.push_str(&format!("v{i}={}", fmt_g12(v - base)));
+    }
+    s
+}
+
+/// `calc_sum` checksum: the closed form evaluated at `n = 7, 15, 29`.
+fn calc_sum_checksum(arena: &Arena, s: ExprId) -> String {
+    let mut parts = Vec::new();
+    for (i, n) in [7.0f64, 15.0, 29.0].iter().enumerate() {
+        let v = eval_outputs(arena, &[s], &["n"], &[*n])
+            .map(|v| v[0])
+            .unwrap_or(f64::NAN);
+        parts.push(format!("v{i}={}", fmt_g12(v)));
+    }
+    parts.join(";")
+}
+
+fn ediv(arena: &Arena, a: ExprId, b: ExprId) -> ExprId {
+    emul(arena, &[a, epowi(arena, b, -1)])
 }
 
 /// Univariate `MPoly` from ascending integer coefficients (`c0 + c1 x + ...`).
@@ -3880,6 +4107,361 @@ fn main() {
                 "sqrt(x^2)+abs(y)+log(exp(z)) under sign assumptions",
             );
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Phase 5C.1: calculus — series, limits, integration, summation
+    // ------------------------------------------------------------------
+    if enabled(&filter, "calc_series") {
+        let xs = arena.symbol("x");
+        let x = arena.intern_sym(RegionKind::Base, xs);
+        let a_sym = arena.symbol("a");
+        let b_sym = arena.symbol("b");
+        let a = arena.intern_sym(RegionKind::Base, a_sym);
+        let b = arena.intern_sym(RegionKind::Base, b_sym);
+        let points = [qr(13, 100), qr(-21, 100), qr(37, 100)];
+        let cases: [(&str, u32, ExprId, Vec<(SymbolId, Qr)>); 6] = [
+            ("exp_sin_12", 12, eexp(&arena, esin(&arena, x)), Vec::new()),
+            ("tan_16", 16, etan(&arena, x), Vec::new()),
+            (
+                "inv_sin_laurent_12",
+                12,
+                ediv(&arena, eint(&arena, 1), esin(&arena, x)),
+                Vec::new(),
+            ),
+            ("log_cos_12", 12, elog(&arena, ecos(&arena, x)), Vec::new()),
+            (
+                "sqrt_1_plus_sin_10",
+                10,
+                esqrt(&arena, eadd(&arena, &[eint(&arena, 1), esin(&arena, x)])),
+                Vec::new(),
+            ),
+            (
+                "symbolic_param_8",
+                8,
+                emul(
+                    &arena,
+                    &[
+                        eexp(&arena, emul(&arena, &[a, x])),
+                        esin(&arena, emul(&arena, &[b, x])),
+                    ],
+                ),
+                vec![(a_sym, qr(17, 10)), (b_sym, qr(9, 10))],
+            ),
+        ];
+        for (variant, order, expr, subs) in cases {
+            report(
+                "calc_series",
+                &format!("{{\"variant\":\"{variant}\"}}"),
+                5,
+                || series(&arena, expr, xs, ExprId::ZERO, order),
+                |_out| calc_series_checksum(&arena, expr, xs, order, &subs, &points),
+                "series around x=0; exact rational coefficients + 3-point evals",
+            );
+        }
+        arena.reset_scratch();
+    }
+
+    if enabled(&filter, "calc_limit") {
+        let xs = arena.symbol("x");
+        let x = arena.intern_sym(RegionKind::Base, xs);
+        let oo = arena.const_in(RegionKind::Base, zym_core::ConstId::Infinity);
+        let cases: [(&str, ExprId, ExprId, Direction); 5] = [
+            (
+                "sin_over_x",
+                ediv(&arena, esin(&arena, x), x),
+                ExprId::ZERO,
+                Direction::Both,
+            ),
+            (
+                "tan_minus_sin",
+                ediv(
+                    &arena,
+                    eadd(&arena, &[etan(&arena, x), eneg(&arena, esin(&arena, x))]),
+                    epowi(&arena, x, 3),
+                ),
+                ExprId::ZERO,
+                Direction::Both,
+            ),
+            (
+                "euler_e",
+                epow(
+                    &arena,
+                    eadd(&arena, &[eint(&arena, 1), epowi(&arena, x, -1)]),
+                    x,
+                ),
+                oo,
+                Direction::Both,
+            ),
+            (
+                "gruntz_exp_ratio",
+                eadd(
+                    &arena,
+                    &[
+                        eexp(&arena, eadd(&arena, &[x, eexp(&arena, eneg(&arena, x))])),
+                        eneg(&arena, eexp(&arena, x)),
+                    ],
+                ),
+                oo,
+                Direction::Both,
+            ),
+            (
+                "x_log_x",
+                emul(&arena, &[x, elog(&arena, x)]),
+                ExprId::ZERO,
+                Direction::Right,
+            ),
+        ];
+        for (variant, expr, point, dir) in cases {
+            report(
+                "calc_limit",
+                &format!("{{\"variant\":\"{variant}\"}}"),
+                5,
+                || limit(&arena, expr, xs, point, dir),
+                |out| calc_limit_checksum(&arena, *out),
+                "12-digit value or canonical oo/-oo/inert tag",
+            );
+        }
+        arena.reset_scratch();
+    }
+
+    if enabled(&filter, "calc_integrate") {
+        let xs = arena.symbol("x");
+        let x = arena.intern_sym(RegionKind::Base, xs);
+        let x4 = epowi(&arena, x, 4);
+        let cases: [(&str, ExprId, &[f64]); 4] = [
+            (
+                "rational_x4",
+                ediv(
+                    &arena,
+                    eadd(&arena, &[x4, eint(&arena, 1)]),
+                    eadd(&arena, &[x4, eint(&arena, -1)]),
+                ),
+                &[2.0, 2.5, 3.0, 4.0],
+            ),
+            (
+                "rational_hermite",
+                ediv(
+                    &arena,
+                    eadd(
+                        &arena,
+                        &[
+                            emul(&arena, &[eint(&arena, 2), epowi(&arena, x, 2)]),
+                            emul(&arena, &[eint(&arena, 3), x]),
+                            eint(&arena, 4),
+                        ],
+                    ),
+                    emul(
+                        &arena,
+                        &[
+                            epowi(&arena, eadd(&arena, &[x, eint(&arena, -1)]), 2),
+                            eadd(&arena, &[epowi(&arena, x, 2), eint(&arena, 1)]),
+                        ],
+                    ),
+                ),
+                &[2.0, 2.5, 3.0, 4.0],
+            ),
+            (
+                "ibp_x2_sin",
+                emul(&arena, &[epowi(&arena, x, 2), esin(&arena, x)]),
+                &[0.5, 1.3, 2.1, 3.7],
+            ),
+            (
+                "ibp_exp_cos",
+                emul(
+                    &arena,
+                    &[
+                        eexp(&arena, emul(&arena, &[eint(&arena, 2), x])),
+                        ecos(&arena, emul(&arena, &[eint(&arena, 3), x])),
+                    ],
+                ),
+                &[0.2, 0.7, 1.4, 2.3],
+            ),
+        ];
+        for (variant, expr, pts) in cases {
+            report(
+                "calc_integrate",
+                &format!("{{\"variant\":\"{variant}\"}}"),
+                5,
+                || integrate(&arena, expr, xs),
+                |f| calc_integrate_checksum(&arena, *f, pts),
+                "indefinite integral; F(x_k)-F(x_0) at 4 interior points",
+            );
+        }
+        let improper = ediv(
+            &arena,
+            eint(&arena, 1),
+            eadd(&arena, &[epowi(&arena, x, 2), eint(&arena, 1)]),
+        );
+        let oo = arena.const_in(RegionKind::Base, zym_core::ConstId::Infinity);
+        report(
+            "calc_integrate",
+            "{\"variant\":\"def_improper_atan\"}",
+            5,
+            || definite_integrate(&arena, improper, xs, ExprId::ZERO, oo),
+            |out| {
+                let v = eval_outputs(&arena, &[*out], &[], &[])
+                    .map(|v| v[0])
+                    .unwrap_or(f64::NAN);
+                format!("v0={}", fmt_g12(v))
+            },
+            "definite integral of 1/(1+x^2) on [0, +oo] = pi/2",
+        );
+        arena.reset_scratch();
+    }
+
+    if enabled(&filter, "calc_sum") {
+        let ks = arena.symbol("k");
+        let k = arena.intern_sym(RegionKind::Base, ks);
+        let ns = arena.symbol("n");
+        let n = arena.intern_sym(RegionKind::Base, ns);
+        let cases: [(&str, ExprId); 3] = [
+            ("poly_k3", epowi(&arena, k, 3)),
+            (
+                "gosper_telescope",
+                ediv(
+                    &arena,
+                    eint(&arena, 1),
+                    emul(&arena, &[k, eadd(&arena, &[k, eint(&arena, 1)])]),
+                ),
+            ),
+            (
+                "gosper_k_2k",
+                emul(&arena, &[k, epow(&arena, eint(&arena, 2), k)]),
+            ),
+        ];
+        for (variant, expr) in cases {
+            report(
+                "calc_sum",
+                &format!("{{\"variant\":\"{variant}\"}}"),
+                5,
+                || summation(&arena, expr, ks, ExprId::ONE, n),
+                |s| calc_sum_checksum(&arena, *s),
+                "closed form evaluated at n = 7, 15, 29",
+            );
+        }
+        arena.reset_scratch();
+    }
+
+    if enabled(&filter, "audit_calculus_leak") {
+        let xs = arena.symbol("x");
+        let x = arena.intern_sym(RegionKind::Base, xs);
+        let ks = arena.symbol("k");
+        let k = arena.intern_sym(RegionKind::Base, ks);
+        let ns = arena.symbol("n");
+        let n = arena.intern_sym(RegionKind::Base, ns);
+        let one = eint(&arena, 1);
+        let mut series_v = Vec::with_capacity(1000);
+        let mut limit_v = Vec::with_capacity(1000);
+        let mut integrate_v = Vec::with_capacity(1000);
+        let mut definite_v = Vec::with_capacity(1000);
+        let mut sum_v = Vec::with_capacity(1000);
+        let mut orders = Vec::with_capacity(1000);
+        for kk in 0..1000i64 {
+            let off = eint(&arena, kk);
+            let sh = eadd(&arena, &[x, off]);
+            series_v.push(eexp(&arena, esin(&arena, sh)));
+            orders.push(10 + (kk % 3) as u32);
+            limit_v.push(ediv(
+                &arena,
+                eadd(&arena, &[emul(&arena, &[eint(&arena, kk % 7 + 1), x]), off]),
+                x,
+            ));
+            integrate_v.push(emul(
+                &arena,
+                &[
+                    eint(&arena, kk % 5 + 1),
+                    epowi(&arena, sh, 2),
+                    esin(&arena, esin(&arena, sh)),
+                ],
+            ));
+            definite_v.push(ediv(
+                &arena,
+                eint(&arena, kk % 3 + 1),
+                eadd(&arena, &[epowi(&arena, x, 2), eint(&arena, 1)]),
+            ));
+            sum_v.push(ediv(
+                &arena,
+                one,
+                emul(&arena, &[k, eadd(&arena, &[k, eint(&arena, kk % 4 + 1)])]),
+            ));
+        }
+        for op in [
+            "series",
+            "limit",
+            "integrate",
+            "definite_integrate",
+            "summation",
+        ] {
+            for managed in [true, false] {
+                arena.reset_scratch();
+                let before = arena_counts(&arena);
+                let ext_before = [arena.base_ext_count(), arena.scratch_ext_count()];
+                let rss0 = rss_kb();
+                let t0 = Instant::now();
+                for i in 0..1000 {
+                    if managed {
+                        arena.reset_scratch();
+                    }
+                    match op {
+                        "series" => {
+                            std::hint::black_box(series(
+                                &arena,
+                                series_v[i],
+                                xs,
+                                ExprId::ZERO,
+                                orders[i],
+                            ));
+                        }
+                        "limit" => {
+                            std::hint::black_box(limit(
+                                &arena,
+                                limit_v[i],
+                                xs,
+                                ExprId::ZERO,
+                                Direction::Both,
+                            ));
+                        }
+                        "integrate" => {
+                            std::hint::black_box(integrate(&arena, integrate_v[i], xs));
+                        }
+                        "definite_integrate" => {
+                            std::hint::black_box(definite_integrate(
+                                &arena,
+                                definite_v[i],
+                                xs,
+                                ExprId::ZERO,
+                                one,
+                            ));
+                        }
+                        _ => {
+                            std::hint::black_box(summation(&arena, sum_v[i], ks, one, n));
+                        }
+                    }
+                }
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let after = arena_counts(&arena);
+                let ext_after = [arena.base_ext_count(), arena.scratch_ext_count()];
+                let rss1 = rss_kb();
+                let mut times = [ms];
+                emit(
+                    "audit_calculus_leak",
+                    &format!(
+                        "{{\"op\":\"{op}\",\"managed\":{managed},\"vary\":true,\"calls\":1000}}"
+                    ),
+                    1000,
+                    &mut times,
+                    &format!(
+                        "base_before={};base_after={};scratch_before={};scratch_after={};base_ext_before={};base_ext_after={};scratch_ext_before={};scratch_ext_after={};base_big={};scratch_big={};base_big_after={};scratch_big_after={};rss_before_kb={rss0};rss_after_kb={rss1}",
+                        before[0], after[0], before[1], after[1],
+                        ext_before[0], ext_after[0], ext_before[1], ext_after[1],
+                        before[2], before[3], after[2], after[3]
+                    ),
+                    "calculus-op arena/BigArena/RSS stability over 1,000 varying calls",
+                );
+            }
+        }
+        arena.reset_scratch();
     }
 
     // ------------------------------------------------------------------

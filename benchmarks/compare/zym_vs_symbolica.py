@@ -26,13 +26,13 @@ NEW_CASES = {
     "factor_fp", "factor_z", "factor_mpoly", "resultant_z", "discriminant_z",
     "isolate_real_roots", "numerical_roots", "solve_poly_higher",
     "solve_inequality", "rules_factor_expr", "rules_apart", "rules_collect",
-    "rules_together", "rules_refine",
+    "rules_together", "rules_refine", "calc_series",
 }
 
 TOL_EXACT = {"n_factors", "unit", "sign", "bits", "modp", "res", "disc", "deg",
              "eval5", "n", "n_real", "m", "nb", "nsqrt", "nabs", "nlog", "nexp",
              "fx7", "hits"}
-TOL_STR = {"sig", "evals"}
+TOL_STR = {"sig", "evals", "lead", "top"}
 INFO = {"terms", "nodes", "ngroups", "n_terms", "maxres", "ops", "backend",
         "inputs", "outputs", "slots", "instrs"}
 

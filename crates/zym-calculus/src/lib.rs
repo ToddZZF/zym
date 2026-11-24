@@ -20,6 +20,7 @@ pub mod sum;
 
 mod dpoly;
 mod inert;
+mod ratq;
 mod util;
 
 pub use error::CalculusError;

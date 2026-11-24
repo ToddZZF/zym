@@ -22,6 +22,7 @@ NAMES=(
     factor_mpoly
     audit_rules_leak
     audit_algebra_leak
+    audit_calculus_leak
 )
 
 cd "$ROOT"

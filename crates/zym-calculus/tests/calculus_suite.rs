@@ -1089,3 +1089,78 @@ fn series_log_singularity_is_explicit() {
         fx.arena.sub(b(), s.terms[0].1, expected)
     ));
 }
+
+#[test]
+fn limits_gruntz_exp_difference_and_symbolic_parameter() {
+    let fx = Fx::new();
+    let zero = fx.int(0);
+    let oo = fx.arena.const_in(b(), ConstId::Infinity);
+
+    // exp(x + exp(-x)) - exp(x) = exp(x)(exp(exp(-x)) - 1) -> 1.
+    let decaying = fx.exp(fx.mul(&[fx.int(-1), fx.xe]));
+    let target = fx.add(&[
+        fx.exp(fx.add(&[fx.xe, decaying])),
+        fx.mul(&[fx.int(-1), fx.exp(fx.xe)]),
+    ]);
+    assert_limit(
+        &fx,
+        "exp(x+exp(-x))-exp(x)",
+        target,
+        oo,
+        Direction::Right,
+        fx.int(1),
+    );
+
+    // (tan x - sin x)/x^3 -> 1/2.
+    let tan_minus_sin = fx.div(
+        fx.add(&[fx.tan(fx.xe), fx.mul(&[fx.int(-1), fx.sin(fx.xe)])]),
+        fx.pow(fx.xe, fx.int(3)),
+    );
+    assert_limit(
+        &fx,
+        "(tan(x)-sin(x))/x^3",
+        tan_minus_sin,
+        zero,
+        Direction::Both,
+        fx.num(1, 2),
+    );
+
+    // (1 + a/x)^x -> exp(a) for a symbolic parameter of unknown sign.
+    let a_sym = fx.arena.symbol("a");
+    let a = fx.arena.intern_sym(b(), a_sym);
+    let body = fx.add(&[fx.int(1), fx.div(a, fx.xe)]);
+    let euler_a = fx.pow(body, fx.xe);
+    assert_limit(&fx, "(1 + a/x)^x", euler_a, oo, Direction::Right, fx.exp(a));
+}
+
+#[test]
+fn limits_symbolic_sign_stays_honest() {
+    let arena = Arena::new(4);
+    let x = arena.symbol("x");
+    let xe = arena.intern_sym(b(), x);
+    let oo = arena.const_in(b(), ConstId::Infinity);
+    let int = |v: i64| arena.int(b(), v);
+    let mul = |f: &[ExprId]| arena.mul(b(), f);
+    let exp = |a: ExprId| arena.fun(b(), FunKind::Exp, &[a]);
+
+    let a_pos = arena.symbol_with_assumptions("a", Assumptions::POSITIVE);
+    let a_neg = arena.symbol_with_assumptions("b", Assumptions::NEGATIVE);
+    let a_none = arena.symbol("c");
+    let a_pos_e = arena.intern_sym(b(), a_pos);
+    let a_neg_e = arena.intern_sym(b(), a_neg);
+    let a_none_e = arena.intern_sym(b(), a_none);
+
+    // exp(-a*x): a > 0 decays to 0, a < 0 diverges; an unknown sign must not
+    // be guessed.
+    let neg_x = |a: ExprId| mul(&[int(-1), a, xe]);
+    let pos = limit(&arena, exp(neg_x(a_pos_e)), x, oo, Direction::Right);
+    assert!(zero_expr(&arena, pos), "exp(-a x), a>0 -> 0");
+    let neg = limit(&arena, exp(neg_x(a_neg_e)), x, oo, Direction::Right);
+    assert_eq!(is_infinity(&arena, neg), Some(1), "exp(-b x), b<0 -> +oo");
+    let unknown = limit(&arena, exp(neg_x(a_none_e)), x, oo, Direction::Right);
+    assert_eq!(
+        ext_kind(&arena, unknown),
+        Some(ExtKind::Limit),
+        "exp(-c x) with unknown sign stays inert"
+    );
+}

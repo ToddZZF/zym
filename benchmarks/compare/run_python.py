@@ -300,6 +300,142 @@ def p5_skip_case(lib: str, args, case: str, variants, reason: str) -> None:
                    reason)
 
 
+def p5c_skip_case(lib: str, args, case: str, variants, reason: str) -> None:
+    """Skip records use exactly the implementing legs' params (no `p` key)."""
+    if not enabled(args.only, case):
+        return
+    for variant in variants:
+        emit_skip(lib, case, {"variant": variant}, reason)
+
+
+def p5c_skip_all(lib: str, args, reason: str) -> None:
+    """Honest API-absence records for all four Phase 5C.1 families."""
+    p5c_skip_case(lib, args, "calc_series", P5C_SERIES_VARIANTS, reason)
+    p5c_skip_case(lib, args, "calc_limit", P5C_LIMIT_VARIANTS, reason)
+    p5c_skip_case(lib, args, "calc_integrate", P5C_INTEGRATE_VARIANTS, reason)
+    p5c_skip_case(lib, args, "calc_sum", P5C_SUM_VARIANTS, reason)
+
+
+# ----------------------------------------------------------------------
+# Phase 5C.1 calculus fixtures and checksums
+#
+# Series checksums are shared with examples/cross_bench.rs and the Symbolica
+# leg: exact rational term signature + 12-digit evaluations of the truncated
+# polynomial (order term removed) at x = 0.13, -0.21, 0.37.
+# ----------------------------------------------------------------------
+
+P5C_SERIES_POINTS = (Fraction(13, 100), Fraction(-21, 100), Fraction(37, 100))
+P5C_SERIES_VARIANTS = (
+    "exp_sin_12", "tan_16", "inv_sin_laurent_12", "log_cos_12",
+    "sqrt_1_plus_sin_10", "symbolic_param_8",
+)
+P5C_LIMIT_VARIANTS = (
+    "sin_over_x", "tan_minus_sin", "euler_e", "gruntz_exp_ratio", "x_log_x",
+)
+P5C_INTEGRATE_VARIANTS = (
+    "rational_x4", "rational_hermite", "ibp_x2_sin", "ibp_exp_cos",
+    "def_improper_atan",
+)
+P5C_SUM_VARIANTS = ("poly_k3", "gosper_telescope", "gosper_k_2k")
+
+P5C_INTEGRATE_POINTS = {
+    "rational_x4": (Fraction(2), Fraction(5, 2), Fraction(3), Fraction(4)),
+    "rational_hermite": (Fraction(2), Fraction(5, 2), Fraction(3),
+                         Fraction(4)),
+    "ibp_x2_sin": (Fraction(1, 2), Fraction(13, 10), Fraction(21, 10),
+                   Fraction(37, 10)),
+    "ibp_exp_cos": (Fraction(1, 5), Fraction(7, 10), Fraction(7, 5),
+                    Fraction(23, 10)),
+}
+
+
+def p5c_fmt(x: float) -> str:
+    return "%.12g" % x
+
+
+def p5c_rat_str(c) -> str:
+    """Canonical `n` or `n/d` for an exact sympy Rational."""
+    return str(c.p) if c.q == 1 else f"{c.p}/{c.q}"
+
+
+def p5c_series_terms(sp, trunc, x, subs):
+    """Ascending `(exponent, coefficient)` list of a truncated series."""
+    if subs:
+        trunc = trunc.subs(subs)
+    trunc = sp.expand(trunc)
+    terms = []
+    for t in sp.Add.make_args(trunc):
+        if t == 0:
+            continue
+        c, e = t.as_coeff_exponent(x)
+        c = sp.Rational(c)
+        e = sp.Rational(e)
+        if c == 0:
+            continue
+        terms.append((e, c))
+    terms.sort(key=lambda pair: pair[0])
+    return terms
+
+
+def p5c_series_checksum(sp, trunc, x, subs, points, order=None) -> str:
+    terms = p5c_series_terms(sp, trunc, x, subs)
+    if order is not None:
+        # Reference legs may compute one guard term past the requested
+        # absolute order; only terms strictly below it are compared.
+        terms = [pair for pair in terms if pair[0] < order]
+    sig = [f"{p5c_rat_str(e)}:{p5c_rat_str(c)}" for e, c in terms]
+    vals = []
+    for p in points:
+        pr = sp.Rational(p.numerator, p.denominator)
+        vals.append(float(sum(c * pr ** e for e, c in terms)))
+    lead = sig[0] if sig else "na"
+    top = sig[-1] if sig else "na"
+    sig_text = ",".join(sig) if sig else "na"
+    return (f"n_terms={len(terms)};sig={sig_text};lead={lead};top={top};"
+            + ";".join(f"v{i}={p5c_fmt(v)}" for i, v in enumerate(vals)))
+
+
+def p5c_limit_checksum(sp, res) -> str:
+    if res is sp.oo:
+        return "v0=oo"
+    if res is -sp.oo:
+        return "v0=-oo"
+    if isinstance(res, sp.Limit) or res.has(sp.oo, -sp.oo, sp.zoo, sp.nan):
+        return "v0=inert"
+    return "v0=" + p5c_fmt(float(res.evalf(30)))
+
+
+def p5c_se_series_checksum(se, expr, x, variant: str, order: int) -> str:
+    """SymEngine result converted to SymPy for the shared exact checksum."""
+    import sympy as sp
+
+    out = sp.sympify(expr)
+    subs = None
+    if variant == "symbolic_param_8":
+        subs = {
+            sp.Symbol("a"): sp.Rational(17, 10),
+            sp.Symbol("b"): sp.Rational(9, 10),
+        }
+    return p5c_series_checksum(sp, out, sp.Symbol(str(x)), subs,
+                               P5C_SERIES_POINTS, order)
+
+
+def p5c_integrate_checksum(sp, antiderivative, x, points) -> str:
+    vals = []
+    for p in points:
+        pr = sp.Rational(p.numerator, p.denominator)
+        vals.append(float(antiderivative.subs(x, pr).evalf(30)))
+    base = vals[0]
+    return ";".join(f"v{i}={p5c_fmt(v - base)}" for i, v in enumerate(vals))
+
+
+def p5c_sum_checksum(sp, closed_form, n) -> str:
+    return ";".join(
+        f"v{i}={p5c_fmt(float(closed_form.subs(n, k).evalf(30)))}"
+        for i, k in enumerate((7, 15, 29))
+    )
+
+
 # --- exact real-root isolation (C6) ------------------------------------
 #
 # The catalog fixes the checksum as "each isolating interval refined to
@@ -472,6 +608,8 @@ def run_gmpy2(args) -> None:
                  "gmpy2 is bignum-only: no rational-function rewriting")
     p5_skip_case(lib, args, "rules_refine", P5_REFINE_VARIANTS,
                  "gmpy2 is bignum-only: no assumptions/refine layer")
+    p5c_skip_all(lib, args,
+                 "gmpy2 is bignum-only: no symbolic calculus API")
 
 
 # ----------------------------------------------------------------------
@@ -820,6 +958,9 @@ def run_flint(args) -> None:
                  "FLINT has no rational-function rewriting API")
     p5_skip_case(lib, args, "rules_refine", P5_REFINE_VARIANTS,
                  "FLINT has no assumptions/refine layer")
+    p5c_skip_all(lib, args,
+                 "python-flint has no symbolic series/limit/integrate/"
+                 "summation API")
 
 
 # ----------------------------------------------------------------------
@@ -1372,6 +1513,94 @@ def run_sympy(args) -> None:
                     "symbol_with_assumptions) + refine with the matching Q "
                     "conjunction; construction is timed")
 
+    # ---- Phase 5C.1: calculus -------------------------------------
+    if enabled(args.only, "calc_series"):
+        x = sp.Symbol("x")
+        a, b = sp.symbols("a b")
+        series_cases = (
+            ("exp_sin_12", 12, sp.exp(sp.sin(x)), None),
+            ("tan_16", 16, sp.tan(x), None),
+            ("inv_sin_laurent_12", 12, 1 / sp.sin(x), None),
+            ("log_cos_12", 12, sp.log(sp.cos(x)), None),
+            ("sqrt_1_plus_sin_10", 10, sp.sqrt(1 + sp.sin(x)), None),
+            ("symbolic_param_8", 8, sp.exp(a * x) * sp.sin(b * x),
+             {a: sp.Rational(17, 10), b: sp.Rational(9, 10)}),
+        )
+        for variant, order, expr, subs in series_cases:
+
+            def run_series(expr=expr, order=order, subs=subs):
+                trunc = sp.series(expr, x, 0, order).removeO()
+                return trunc
+
+            measure(lib, "calc_series", {"variant": variant}, 1,
+                    args.reps_scale, run_series,
+                    lambda out, subs=subs, order=order: p5c_series_checksum(
+                        sp, out, x, subs, P5C_SERIES_POINTS, order),
+                    "SymPy series + removeO; exact coefficients and 3-point "
+                    "evaluations", setup=clear_cache)
+
+    if enabled(args.only, "calc_limit"):
+        x = sp.Symbol("x")
+        limit_cases = (
+            ("sin_over_x", sp.sin(x) / x, sp.Integer(0), "+-"),
+            ("tan_minus_sin", (sp.tan(x) - sp.sin(x)) / x ** 3,
+             sp.Integer(0), "+-"),
+            ("euler_e", (1 + 1 / x) ** x, sp.oo, "+-"),
+            ("gruntz_exp_ratio", sp.exp(x + sp.exp(-x)) - sp.exp(x),
+             sp.oo, "+-"),
+            ("x_log_x", x * sp.log(x), sp.Integer(0), "+"),
+        )
+        for variant, expr, point, direction in limit_cases:
+            measure(lib, "calc_limit", {"variant": variant}, 1,
+                    args.reps_scale,
+                    lambda expr=expr, point=point, direction=direction:
+                    sp.limit(expr, x, point, dir=direction),
+                    lambda out: p5c_limit_checksum(sp, out),
+                    "SymPy limit (gruntz); 12-digit value or oo/-oo/inert",
+                    setup=clear_cache)
+
+    if enabled(args.only, "calc_integrate"):
+        x = sp.Symbol("x")
+        integrate_cases = (
+            ("rational_x4", (x ** 4 + 1) / (x ** 4 - 1)),
+            ("rational_hermite",
+             (2 * x ** 2 + 3 * x + 4) / ((x - 1) ** 2 * (x ** 2 + 1))),
+            ("ibp_x2_sin", x ** 2 * sp.sin(x)),
+            ("ibp_exp_cos", sp.exp(2 * x) * sp.cos(3 * x)),
+        )
+        for variant, expr in integrate_cases:
+            points = P5C_INTEGRATE_POINTS[variant]
+            measure(lib, "calc_integrate", {"variant": variant}, 1,
+                    args.reps_scale, lambda expr=expr: sp.integrate(expr, x),
+                    lambda out, points=points: p5c_integrate_checksum(
+                        sp, out, x, points),
+                    "SymPy integrate; F(x_k)-F(x_0) at 4 interior points",
+                    setup=clear_cache)
+
+        def run_definite():
+            return sp.integrate(1 / (1 + x ** 2), (x, 0, sp.oo))
+
+        measure(lib, "calc_integrate", {"variant": "def_improper_atan"}, 1,
+                args.reps_scale, run_definite,
+                lambda out: "v0=" + p5c_fmt(float(out.evalf(30))),
+                "SymPy definite integral 1/(1+x^2) on [0, oo] = pi/2",
+                setup=clear_cache)
+
+    if enabled(args.only, "calc_sum"):
+        k, n = sp.symbols("k n")
+        sum_cases = (
+            ("poly_k3", k ** 3),
+            ("gosper_telescope", 1 / (k * (k + 1))),
+            ("gosper_k_2k", k * 2 ** k),
+        )
+        for variant, expr in sum_cases:
+            measure(lib, "calc_sum", {"variant": variant}, 1,
+                    args.reps_scale,
+                    lambda expr=expr: sp.summation(expr, (k, 1, n)),
+                    lambda out: p5c_sum_checksum(sp, out, n),
+                    "SymPy summation evaluated at n = 7, 15, 29",
+                    setup=clear_cache)
+
     run_p4_sympy(args)
 
 
@@ -1506,6 +1735,42 @@ def run_symengine(args) -> None:
     p5_skip_case(lib, args, "rules_refine", P5_REFINE_VARIANTS,
                  "SymEngine 0.15.0 Python bindings expose no assumptions/"
                  "refine layer")
+
+    # ---- Phase 5C.1: series only (SymEngine has no limit/integrate/
+    # summation front end in the Python bindings).
+    if enabled(args.only, "calc_series"):
+        x = se.Symbol("x")
+        a, b = se.symbols("a b")
+        series_cases = (
+            ("exp_sin_12", 12, se.exp(se.sin(x)), None),
+            ("tan_16", 16, se.tan(x), None),
+            ("inv_sin_laurent_12", 12, 1 / se.sin(x), None),
+            ("log_cos_12", 12, se.log(se.cos(x)), None),
+            ("sqrt_1_plus_sin_10", 10, se.sqrt(1 + se.sin(x)), None),
+            ("symbolic_param_8", 8, se.exp(a * x) * se.sin(b * x),
+             None),
+        )
+        for variant, order, expr, _subs in series_cases:
+
+            def run_series(expr=expr, order=order):
+                # Two guard orders: the last relative-order coefficient is
+                # otherwise computed from an under-resolved remainder (e.g.
+                # csc x^11 at n=13 differs from the exact 1414477/653837184000).
+                return se.series(expr, x, 0, order + 2)
+
+            measure(lib, "calc_series", {"variant": variant}, 1,
+                    args.reps_scale, run_series,
+                    lambda out, order=order, variant=variant:
+                    p5c_se_series_checksum(se, out, x, variant, order),
+                    "SymEngine series at order+2; terms below the requested "
+                    "order; exact coefficients and 3-point evaluations")
+
+    p5c_skip_case(lib, args, "calc_limit", P5C_LIMIT_VARIANTS,
+                 "SymEngine Python bindings expose no limit/gruntz API")
+    p5c_skip_case(lib, args, "calc_integrate", P5C_INTEGRATE_VARIANTS,
+                 "SymEngine Python bindings expose no symbolic integrate API")
+    p5c_skip_case(lib, args, "calc_sum", P5C_SUM_VARIANTS,
+                 "SymEngine Python bindings expose no summation/Gosper API")
 
     run_p4_symengine(args)
 
@@ -2520,6 +2785,8 @@ def run_numpy(args) -> None:
                  "NumPy has no rational-function rewriting API")
     p5_skip_case(lib, args, "rules_refine", P5_REFINE_VARIANTS,
                  "NumPy has no assumptions/refine layer")
+    p5c_skip_all(lib, args,
+                 "NumPy has no symbolic calculus API")
 
 
 # ----------------------------------------------------------------------

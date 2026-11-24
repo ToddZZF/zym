@@ -112,7 +112,7 @@ EXACT_INT_KEYS = {
     "eval5", "n", "n_real", "m", "nb", "nsqrt", "nabs", "nlog", "nexp",
     "fx7",
 }
-EXACT_STR_KEYS = {"sig", "evals"}
+EXACT_STR_KEYS = {"sig", "evals", "lead", "top"}
 INFO_KEYS = {
     "terms", "nodes", "ngroups", "n_terms", "maxres",
     "ops", "instrs", "slots", "primes", "inputs", "outputs", "backend",
@@ -970,6 +970,7 @@ def parse_time_file(path: Path) -> dict[str, Any]:
 AUDIT_MEM_LIMITS_MB = {
     "audit_algebra_leak": 128.0,
     "audit_rules_leak": 64.0,
+    "audit_calculus_leak": 64.0,
 }
 
 
@@ -988,7 +989,8 @@ def scan_memory(root: Path, mem_dir: Path,
     jsonl_files = sorted(mem_dir.rglob("*.jsonl")) if mem_dir.is_dir() else []
     known_cases: set[str] = {r["case"] for r in memory_records}
     known_cases |= {g["case"] for g in GATES}
-    known_cases |= {"fateman_zp", "audit_rules_leak", "audit_algebra_leak"}
+    known_cases |= {"fateman_zp", "audit_rules_leak", "audit_algebra_leak",
+                    "audit_calculus_leak"}
 
     mem_cases: dict[str, dict[str, Any]] = {}
     for rec in memory_records:
@@ -1093,7 +1095,8 @@ def scan_memory(root: Path, mem_dir: Path,
 
 
 def build_leak_rows(records: list[dict[str, Any]], root: Path) -> list[dict[str, Any]]:
-    leak_cases = {"audit_rules_leak", "audit_algebra_leak"}
+    leak_cases = {"audit_rules_leak", "audit_algebra_leak",
+                  "audit_calculus_leak"}
     selected = [r for r in records
                 if r["case"] in leak_cases and skipped_reason(r) is None
                 and "checksum" in r]
@@ -2420,8 +2423,8 @@ def render_markdown(result: dict[str, Any]) -> str:
             [[row[1], row[2], row[3], row[4], row[5], row[6], row[7],
               row[8], row[9]] for row in result["leak_rows"]]))
     else:
-        out.append("No audit_rules_leak/audit_algebra_leak records were "
-                   "available.")
+        out.append("No audit_rules_leak/audit_algebra_leak/"
+                   "audit_calculus_leak records were available.")
     out.append("")
 
     out.append("## Health")

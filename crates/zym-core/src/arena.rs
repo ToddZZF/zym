@@ -1508,13 +1508,26 @@ impl Arena {
         }
     }
 
+    /// Arena owning a coefficient: a big reference tags its own region, so a
+    /// base-region node may legitimately appear as a child of a scratch node
+    /// (bottom-up rewrites). Reading it through the scratch `BigArena` would
+    /// index the wrong table.
+    #[inline]
+    fn coeff_arena<'a>(&'a self, c: Coeff8, fallback: &'a BigArena) -> &'a BigArena {
+        if c.is_big() {
+            self.big_of_coeff(c)
+        } else {
+            fallback
+        }
+    }
+
     /// SymPy's `_coeff_isneg`: whether a term's leading numeric coefficient is
     /// negative. Only bare numbers and a `Mul`'s coefficient child qualify.
     fn leading_coeff_negative(&self, id: ExprId, big: &BigArena) -> bool {
         match self.op(id) {
             Op::Int | Op::Rat => self
                 .coeff_of(id)
-                .map(|c| c.is_negative(big))
+                .map(|c| c.is_negative(self.coeff_arena(c, big)))
                 .unwrap_or(false),
             Op::Mul => {
                 let n = self.node(id);
@@ -1525,7 +1538,7 @@ impl Arena {
                 children
                     .first()
                     .and_then(|&c| self.coeff_of(c))
-                    .map(|c| c.is_negative(big))
+                    .map(|c| c.is_negative(self.coeff_arena(c, big)))
                     .unwrap_or(false)
             }
             _ => false,
@@ -1568,10 +1581,7 @@ impl Arena {
             Op::Zero => {}
             Op::Int => {
                 if let LeafPayload::Coeff(c) = leaf {
-                    if c.as_small_int()
-                        .map(|v| v < 0)
-                        .unwrap_or_else(|| big.with(c.big_id().unwrap(), |v| v.is_negative()))
-                    {
+                    if c.is_negative(self.coeff_arena(c, big)) {
                         n_ops += 1; // SymPy: negative integers cost one NEG
                     }
                 }
@@ -1579,7 +1589,7 @@ impl Arena {
             Op::Rat => {
                 feat |= FeatFlags::HAS_RAT;
                 if let LeafPayload::Coeff(c) = leaf {
-                    let (neg, denom, _) = Self::coeff_op_shape(c, big);
+                    let (neg, denom, _) = Self::coeff_op_shape(c, self.coeff_arena(c, big));
                     if neg {
                         n_ops += 1;
                     }
@@ -1623,7 +1633,8 @@ impl Arena {
                 let k = match coeff_child {
                     Some(c) => {
                         let coeff = self.coeff_of(c).expect("coefficient child");
-                        let (neg, denom, unit_num) = Self::coeff_op_shape(coeff, big);
+                        let (neg, denom, unit_num) =
+                            Self::coeff_op_shape(coeff, self.coeff_arena(coeff, big));
                         let mut local = if unit_num {
                             (arity - 1).saturating_sub(1)
                         } else {

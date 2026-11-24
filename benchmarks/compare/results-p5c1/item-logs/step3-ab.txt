@@ -1,0 +1,121 @@
+# Step 3 A/B — integrate/summation overhead (single-arena boundary, dense-first rational path, u-sub guard)
+# date: 2026-11-24T16:05:01+08:00  commit: 0a813cc
+# A = pre-opt binary sha256 b0c4edf408b2f2381c069e3d51fdcf044043b0dbbe9fba90a8f1a05356da1d51
+# B = p5c1 binary    sha256 674ef63148c285326791db5ad5fc8c78638fdcb7272dac2b327efc91ba55bc91
+
+## Interleaved per-variant timing (A then B, 5 rounds; min_ms per process)
+integrate rational_x4 round1 A=0.056585 B=0.022091 speedup=2.56
+integrate rational_x4 round2 A=0.060663 B=0.037970 speedup=1.60
+integrate rational_x4 round3 A=0.102381 B=0.023153 speedup=4.42
+integrate rational_x4 round4 A=0.102540 B=0.021931 speedup=4.68
+integrate rational_x4 round5 A=0.096460 B=0.021791 speedup=4.43
+integrate rational_hermite round1 A=0.120884 B=0.026470 speedup=4.57
+integrate rational_hermite round2 A=0.119362 B=0.026589 speedup=4.49
+integrate rational_hermite round3 A=0.120554 B=0.025859 speedup=4.66
+integrate rational_hermite round4 A=0.123109 B=0.026229 speedup=4.69
+integrate rational_hermite round5 A=0.117599 B=0.025668 speedup=4.58
+integrate ibp_x2_sin round1 A=0.168564 B=0.029144 speedup=5.78
+integrate ibp_x2_sin round2 A=0.092532 B=0.028162 speedup=3.29
+integrate ibp_x2_sin round3 A=0.093283 B=0.028653 speedup=3.26
+integrate ibp_x2_sin round4 A=0.144870 B=0.027381 speedup=5.29
+integrate ibp_x2_sin round5 A=0.097702 B=0.028593 speedup=3.42
+integrate ibp_exp_cos round1 A=0.095488 B=0.023464 speedup=4.07
+integrate ibp_exp_cos round2 A=0.093765 B=0.022602 speedup=4.15
+integrate ibp_exp_cos round3 A=0.111497 B=0.023033 speedup=4.84
+integrate ibp_exp_cos round4 A=0.171108 B=0.022562 speedup=7.58
+integrate ibp_exp_cos round5 A=0.165188 B=0.023614 speedup=7.00
+integrate def_improper_atan round1 A=0.036418 B=0.017783 speedup=2.05
+integrate def_improper_atan round2 A=0.020438 B=0.017322 speedup=1.18
+integrate def_improper_atan round3 A=0.034003 B=0.017543 speedup=1.94
+integrate def_improper_atan round4 A=0.020688 B=0.017332 speedup=1.19
+integrate def_improper_atan round5 A=0.019366 B=0.018264 speedup=1.06
+sum poly_k3 round1 A=0.012584 B=0.012002
+sum poly_k3 round2 A=0.013805 B=0.012263
+sum poly_k3 round3 A=0.012033 B=0.012042
+sum gosper_telescope round1 A=0.030247 B=0.026019
+sum gosper_telescope round2 A=0.029745 B=0.026380
+sum gosper_telescope round3 A=0.030317 B=0.026479
+sum gosper_k_2k round1 A=0.040004 B=0.033552
+sum gosper_k_2k round2 A=0.037940 B=0.034224
+sum gosper_k_2k round3 A=0.038321 B=0.059461
+
+## perf stat -e instructions (whole families)
+### calc_integrate A
+ Performance counter stats for 'env RAYON_NUM_THREADS=1 /tmp/cross_bench_p5c_baseline --only-case calc_integrate --tag A':
+
+          46784490      instructions                                                          
+
+       0.008492438 seconds time elapsed
+
+       0.004304000 seconds user
+       0.004304000 seconds sys
+
+
+### calc_integrate B
+ Performance counter stats for 'env RAYON_NUM_THREADS=1 /home/todd/Code/zym/target/release/examples/cross_bench --only-case calc_integrate --tag B':
+
+          20873622      instructions                                                          
+
+       0.004833961 seconds time elapsed
+
+       0.000000000 seconds user
+       0.004964000 seconds sys
+
+
+### calc_sum A
+ Performance counter stats for 'env RAYON_NUM_THREADS=1 /tmp/cross_bench_p5c_baseline --only-case calc_sum --tag A':
+
+          17894962      instructions                                                          
+
+       0.004498557 seconds time elapsed
+
+       0.000000000 seconds user
+       0.002599000 seconds sys
+
+
+### calc_sum B
+ Performance counter stats for 'env RAYON_NUM_THREADS=1 /home/todd/Code/zym/target/release/examples/cross_bench --only-case calc_sum --tag B':
+
+          16448543      instructions                                                          
+
+       0.004484601 seconds time elapsed
+
+       0.000000000 seconds user
+       0.004624000 seconds sys
+
+
+
+## ZYM_STAGE_TRACE=1 (B)
+== stage trace: tag=B filter=Some(["calc_integrate"]) ==
+stage                                            total_ms      calls   us/call     share
+calc_integrate                                      0.929         28    33.174      0.0%
+integrate_rational_try                              0.358         35    10.242      0.0%
+integrate_parts_try                                 0.311         21    14.803      0.0%
+calc_integrate_ibp                                  0.310         21    14.744      0.0%
+int_rat_partial_term                                0.198         28     7.059      0.0%
+int_rat_squarefree_term                             0.182         21     8.680      0.0%
+calc_definite_integrate                             0.136          7    19.483      0.0%
+integrate_table                                     0.092         63     1.464      0.0%
+int_rat_cancel                                      0.084         14     5.970      0.0%
+integrate_usub_try                                  0.059         21     2.816      0.0%
+factor_univariate_z                                 0.054          7     7.730      0.0%
+fz.dense_path                                       0.054          7     7.679      0.0%
+int_rat_decompose                                   0.019         14     1.336      0.0%
+int_rat_squarefree                                  0.014         14     1.014      0.0%
+fz.deflate                                          0.013          7     1.802      0.0%
+fz.yun                                              0.008          7     1.184      0.0%
+== stage trace: tag=B filter=Some(["calc_sum"]) ==
+stage                                            total_ms      calls   us/call     share
+calc_sum                                            0.780         21    37.164      0.0%
+calc_sum_gosper                                     0.517         14    36.954      0.0%
+factor_univariate_z                                 0.018         14     1.277      0.0%
+fz.dense_path                                       0.017         14     1.234      0.0%
+fz.yun                                              0.007         14     0.471      0.0%
+
+## cargo test -p zym-calculus --release
+running 3 tests
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+running 15 tests
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

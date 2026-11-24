@@ -37,6 +37,7 @@ const MAX_SUBSTITUTIONS: usize = 32;
 /// `ExtKind::Integral` node when the function is outside the supported
 /// fragment (for example `exp(-x^2)` or `sin(x)/x`).
 pub fn integrate(arena: &Arena, expr: ExprId, var: SymbolId) -> ExprId {
+    let _stage = zym_core::stage::timer("calc_integrate");
     let local = zym_core::private_arena();
     let Some(local_expr) = local.copy_expr_from(arena, expr, RegionKind::Base) else {
         return crate::inert::inert_integral(arena, RegionKind::Base, expr, var, None);
@@ -64,6 +65,7 @@ pub fn definite_integrate(
     lo: ExprId,
     hi: ExprId,
 ) -> ExprId {
+    let _stage = zym_core::stage::timer("calc_definite_integrate");
     let local = zym_core::private_arena();
     let (Some(local_expr), Some(local_lo), Some(local_hi)) = (
         local.copy_expr_from(arena, expr, RegionKind::Base),
@@ -125,23 +127,38 @@ fn integrate_local(arena: &Arena, expr: ExprId, var: SymbolId, depth: usize) -> 
         }
     }
     // Elementary table.
-    if let Some(v) = table(arena, expr, var, var_expr) {
+    if let Some(v) = {
+        let _t = zym_core::stage::timer("integrate_table");
+        table(arena, expr, var, var_expr)
+    } {
         return Some(zym_rules::simplify_fast(arena, v));
     }
     // Rational functions.
-    if let Some(v) = integrate_rational(arena, expr, var, var_expr) {
+    if let Some(v) = {
+        let _t = zym_core::stage::timer("integrate_rational_try");
+        integrate_rational(arena, expr, var, var_expr)
+    } {
         return Some(zym_rules::simplify_fast(arena, v));
     }
     // u-substitution.
-    if let Some(v) = integrate_substitution(arena, expr, var, depth) {
+    if let Some(v) = {
+        let _t = zym_core::stage::timer("integrate_usub_try");
+        integrate_substitution(arena, expr, var, depth)
+    } {
         return Some(zym_rules::simplify_fast(arena, v));
     }
     // Integration by parts.
-    if let Some(v) = integrate_parts(arena, expr, var, depth) {
+    if let Some(v) = {
+        let _t = zym_core::stage::timer("integrate_parts_try");
+        integrate_parts(arena, expr, var, depth)
+    } {
         return Some(zym_rules::simplify_fast(arena, v));
     }
     // Trigonometric power reduction.
-    if let Some(v) = integrate_trig_powers(arena, expr, var, depth) {
+    if let Some(v) = {
+        let _t = zym_core::stage::timer("integrate_trig_try");
+        integrate_trig_powers(arena, expr, var, depth)
+    } {
         return Some(zym_rules::simplify_fast(arena, v));
     }
     None
@@ -535,6 +552,41 @@ fn candidate_nodes(arena: &Arena, expr: ExprId, var: SymbolId) -> Vec<ExprId> {
     out
 }
 
+/// True when the expression contains a variable-dependent `f(g(x))` (or
+/// `g(x)^p`) whose inner `g` is not affine in `x`.
+fn has_composite_argument(arena: &Arena, expr: ExprId, var: SymbolId, var_expr: ExprId) -> bool {
+    let mut seen: hashbrown::HashSet<ExprId> = hashbrown::HashSet::new();
+    let mut stack = vec![expr];
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        if util::free_of(arena, id, var) {
+            continue;
+        }
+        match arena.op(id) {
+            Op::Fun => {
+                let ch = arena.children_of(id);
+                if ch.len() == 1 && affine(arena, ch[0], var, var_expr).is_none() {
+                    return true;
+                }
+            }
+            Op::Pow => {
+                let ch = arena.children_of(id);
+                if ch.len() == 2
+                    && util::free_of(arena, ch[1], var)
+                    && affine(arena, ch[0], var, var_expr).is_none()
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        stack.extend_from_slice(arena.children_of(id));
+    }
+    false
+}
+
 fn integrate_substitution(
     arena: &Arena,
     expr: ExprId,
@@ -545,6 +597,13 @@ fn integrate_substitution(
         return None;
     }
     let var_expr = arena.intern_sym(RegionKind::Base, var);
+    // A u-substitution only has a chance when some variable-dependent
+    // function argument (or power base) is not affine. Integrands like
+    // `exp(2x) cos(3x)` are handled by the table/parts engines and would
+    // otherwise pay for a full candidate scan and a failed recursion.
+    if !has_composite_argument(arena, expr, var, var_expr) {
+        return None;
+    }
     let candidates = candidate_nodes(arena, expr, var);
     for (idx, u) in candidates.into_iter().enumerate() {
         if idx >= MAX_SUBSTITUTIONS {
@@ -619,6 +678,7 @@ fn special_kind(arena: &Arena, f: ExprId) -> Option<SpecialKind> {
 }
 
 fn integrate_parts(arena: &Arena, expr: ExprId, var: SymbolId, depth: usize) -> Option<ExprId> {
+    let _stage = zym_core::stage::timer("calc_integrate_ibp");
     if depth > MAX_IBP_DEPTH {
         return None;
     }
@@ -989,14 +1049,39 @@ fn integrate_rational(
 ) -> Option<ExprId> {
     let k = RegionKind::Base;
     let big = &arena.base_big;
-    let (num, den) = util::split_fraction(arena, expr);
+    let (num, den) = util::split_fraction_structural(arena, expr)
+        .unwrap_or_else(|| util::split_fraction(arena, expr));
     if util::is_numeric_one(arena, den) {
         return None;
     }
-    let num = zym_rules::cancel(arena, num);
-    let den = zym_rules::cancel(arena, den);
-    let pnum = dpoly::expr_to_dense(arena, num, var)?;
-    let pden = dpoly::expr_to_dense(arena, den, var)?;
+    // Dense-first cancellation: the generic `cancel` factors polynomials,
+    // which is much heavier than a dense GCD on the coefficients this engine
+    // is about to use anyway. Symbolic coefficients fall back to `cancel`.
+    let direct = {
+        let _t = zym_core::stage::timer("int_rat_cancel");
+        dpoly::expr_to_dense(arena, num, var).zip(dpoly::expr_to_dense(arena, den, var))
+    };
+    let (pnum, pden) = if let Some((mut pn, mut pd)) = direct {
+        let g = dpoly::gcd(&pn, &pd, big);
+        if dpoly::degree(&g).is_some_and(|d| d > 0) {
+            pn = dpoly::div_exact(&pn, &g, big)?;
+            pd = dpoly::div_exact(&pd, &g, big)?;
+        }
+        (pn, pd)
+    } else {
+        let num = {
+            let _t = zym_core::stage::timer("int_rat_cancel");
+            zym_rules::cancel(arena, num)
+        };
+        let den = {
+            let _t = zym_core::stage::timer("int_rat_cancel");
+            zym_rules::cancel(arena, den)
+        };
+        (
+            dpoly::expr_to_dense(arena, num, var)?,
+            dpoly::expr_to_dense(arena, den, var)?,
+        )
+    };
     if pden.is_empty() || dpoly::degree(&pden) == Some(0) {
         return None;
     }
@@ -1010,10 +1095,14 @@ fn integrate_rational(
     }
     // Square-free factorization, then the CRT partial-fraction decomposition
     // followed by Hermite reduction of every repeated denominator.
-    let (unit, factors) = dpoly::squarefree(&pden, big)?;
+    let (unit, factors) = {
+        let _t = zym_core::stage::timer("int_rat_squarefree");
+        dpoly::squarefree(&pden, big)?
+    };
     let d0 = dpoly::scale_div(&pden, unit, big)?;
     let a = dpoly::scale_div(&rem, unit, big)?;
     let mut terms: Vec<(Dense, Dense, usize)> = Vec::new();
+    let _decomp = zym_core::stage::timer("int_rat_decompose");
     for (q, m) in &factors {
         let g = dpoly::pow(q, *m as u32, big);
         let h = dpoly::div_exact(&d0, &g, big)?;
@@ -1028,7 +1117,9 @@ fn integrate_rational(
             temp = quotient;
         }
     }
+    drop(_decomp);
     for (p, q, j) in terms {
+        let _t = zym_core::stage::timer("int_rat_partial_term");
         pieces.push(integrate_partial_term(arena, &p, &q, j, var_expr)?);
     }
     Some(arena.add(k, &pieces))
@@ -1046,6 +1137,7 @@ fn integrate_partial_term(
     let k = RegionKind::Base;
     let big = &arena.base_big;
     if j == 1 {
+        let _t = zym_core::stage::timer("int_rat_squarefree_term");
         return integrate_squarefree(arena, p, q, var_expr);
     }
     // Hermite step: p/q^j = (s/q^(j-1))' + t/q^(j-1).
@@ -1077,6 +1169,18 @@ fn integrate_partial_term(
 fn integrate_squarefree(arena: &Arena, a: &Dense, d: &Dense, var_expr: ExprId) -> Option<ExprId> {
     let k = RegionKind::Base;
     let big = &arena.base_big;
+    // Degree 1 and 2 denominators have closed forms in `integrate_prime_power`
+    // (the degree-2 log-ratio form is valid whether or not the quadratic
+    // splits), so the factorisation pass is unnecessary.
+    if let Some(deg) = dpoly::degree(d) {
+        if deg <= 2 {
+            let a_mod = dpoly::rem(a, d, big)?;
+            if a_mod.is_empty() {
+                return None;
+            }
+            return integrate_prime_power(arena, &a_mod, d, var_expr);
+        }
+    }
     let mp = dense_to_mpoly(arena, d, 1, 0);
     let fac = zym_factor::factor_univariate_z(&mp, 0, arena);
     let mut pieces: Vec<ExprId> = Vec::new();

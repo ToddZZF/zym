@@ -20,6 +20,7 @@ use zym_core::{
 
 use crate::error::CalculusError;
 use crate::inert::order_term;
+use crate::ratq;
 use crate::util;
 use crate::Direction;
 
@@ -299,8 +300,141 @@ impl<'a> Ctx<'a> {
 
     // -- series arithmetic --------------------------------------------
 
+    /// Coefficient at an integer exponent; zero when absent.
+    fn coef_at(&self, terms: &Terms, e: i64) -> ExprId {
+        let big = self.big();
+        for &(ee, c) in terms {
+            match ee.to_i64(big) {
+                Some(v) if v == e => return c,
+                Some(v) if v > e => break,
+                _ => {}
+            }
+        }
+        ExprId::ZERO
+    }
+
+    /// One canonical addition per coefficient (the inner-cleanup rule).
+    fn e_sum(&self, terms: &[ExprId]) -> ExprId {
+        if terms.is_empty() {
+            ExprId::ZERO
+        } else {
+            self.e_fold(self.arena.add(self.region, terms))
+        }
+    }
+
+    /// Integer truncation order, when the context order is an integer.
+    fn order_n(&self) -> Option<i64> {
+        self.order.to_i64(self.big())
+    }
+
+    /// True when every exponent is an integer (so coefficient arrays are
+    /// dense). Fractional-exponent series keep the binomial slow paths.
+    fn has_integer_exponents(&self, terms: &Terms) -> bool {
+        terms.iter().all(|&(e, _)| e.is_integer(self.big()))
+    }
+
+    fn terms_from_vec(&self, h: &[ExprId]) -> Terms {
+        let mut out = Vec::with_capacity(h.len());
+        for (k, &c) in h.iter().enumerate() {
+            if c != ExprId::ZERO {
+                out.push((self.c_int(k as i128), c));
+            }
+        }
+        out
+    }
+
     /// `a^p` for an exponent expression `p` free of the expansion variable.
+    ///
+    /// The unit part is expanded with Miller's `O(n^2)` recurrence
+    /// `h_k = (1/k) sum_j (p*j - (k-j)) u_j h_{k-j}`; non-integer exponents
+    /// fall back to the binomial product loop.
     fn pow_series(&self, a: &Terms, p: ExprId) -> Result<Terms, CalculusError> {
+        let p_num = self.p_num(p);
+        let Some(v) = self.valuation(a) else {
+            return self.pow_series_binomial(a, p);
+        };
+        if !v.is_integer(self.big()) || !self.has_integer_exponents(a) {
+            return self.pow_series_binomial(a, p);
+        }
+        let Some(order_n) = self.order_n() else {
+            return self.pow_series_binomial(a, p);
+        };
+        let c0 = a[0].1;
+        let new_v = match p_num {
+            Some(c) => self.c_mul(v, c),
+            None => {
+                if !self.c_is_zero(v) {
+                    return Err(CalculusError::Unsupported(
+                        "symbolic exponent on a vanishing leading term",
+                    ));
+                }
+                Coeff8::ZERO
+            }
+        };
+        let inv_c0 = self.e_div(self.e_one(), c0);
+        let mut unit: Terms = Vec::with_capacity(a.len());
+        for &(e, c) in a {
+            unit.push((self.c_add(e, self.c_neg(v)), self.e_mul(c, inv_c0)));
+        }
+        let mut rest = unit;
+        rest.remove(0); // the constant 1
+        let Some(vi) = v.to_i64(self.big()) else {
+            return self.pow_series_binomial(a, p);
+        };
+        // `rest` starts at exponent 1 in the shifted variable.
+        let mut h: Vec<ExprId> = vec![ExprId::ZERO; order_n.max(0) as usize];
+        if h.is_empty() {
+            return Ok(self.zero_series());
+        }
+        h[0] = ExprId::ONE;
+        for k in 1..order_n as usize {
+            let mut acc: Vec<ExprId> = Vec::new();
+            for j in 1..=k {
+                let uj = self.coef_at(&rest, j as i64);
+                if uj == ExprId::ZERO {
+                    continue;
+                }
+                let hk = h[k - j];
+                if hk == ExprId::ZERO {
+                    continue;
+                }
+                let factor = match p_num {
+                    Some(pc) => {
+                        let f = pc
+                            .mul(self.c_int(j as i128), self.big())
+                            .sub(self.c_int((k - j) as i128), self.big());
+                        if self.c_is_zero(f) {
+                            continue;
+                        }
+                        self.e_coeff(f)
+                    }
+                    None => self.e_add(
+                        self.e_mul(p, self.e_rat(j as i128, 1)),
+                        self.e_rat(-((k - j) as i128), 1),
+                    ),
+                };
+                acc.push(self.e_mul(self.e_mul(uj, hk), factor));
+            }
+            let sum = self.e_sum(&acc);
+            h[k] = self.e_div(sum, self.e_rat(k as i128, 1));
+        }
+        let lead = util::build_pow(self.arena, self.region, c0, p);
+        let mut out: Terms = Vec::with_capacity(h.len());
+        for (k, &c) in h.iter().enumerate() {
+            if c == ExprId::ZERO {
+                continue;
+            }
+            let shifted = self.c_add_i(new_v, k as i128);
+            if self.c_lt(shifted, self.order) {
+                out.push((shifted, self.e_mul(c, lead)));
+            }
+        }
+        let _ = vi;
+        Ok(self.norm(out))
+    }
+
+    /// Binomial product fallback (fractional exponents only).
+    fn pow_series_binomial(&self, a: &Terms, p: ExprId) -> Result<Terms, CalculusError> {
         let p_num = self.p_num(p);
         let Some(v) = self.valuation(a) else {
             return match p_num {
@@ -416,7 +550,39 @@ impl<'a> Ctx<'a> {
     }
 
     /// `exp(u)` for a series `u` with strictly positive valuation.
+    ///
+    /// `h_0 = 1`, `h_k = (1/k) sum_{j=1}^k j u_j h_{k-j}` in `O(n^2)`.
     fn exp_of_rest(&self, u: &Terms) -> Terms {
+        let Some(order_n) = self.order_n() else {
+            return self.exp_of_rest_slow(u);
+        };
+        if order_n <= 0 || !self.has_integer_exponents(u) {
+            return self.exp_of_rest_slow(u);
+        }
+        let n = order_n as usize;
+        let mut h: Vec<ExprId> = vec![ExprId::ZERO; n];
+        h[0] = ExprId::ONE;
+        for k in 1..n {
+            let mut acc: Vec<ExprId> = Vec::new();
+            for j in 1..=k {
+                let uj = self.coef_at(u, j as i64);
+                if uj == ExprId::ZERO {
+                    continue;
+                }
+                let hk = h[k - j];
+                if hk == ExprId::ZERO {
+                    continue;
+                }
+                let prod = self.e_mul(uj, hk);
+                acc.push(self.e_mul(prod, self.e_rat(j as i128, 1)));
+            }
+            let sum = self.e_sum(&acc);
+            h[k] = self.e_div(sum, self.e_rat(k as i128, 1));
+        }
+        self.terms_from_vec(&h)
+    }
+
+    fn exp_of_rest_slow(&self, u: &Terms) -> Terms {
         let mut acc = self.one_series();
         let mut power = self.one_series();
         let mut fact = Coeff8::ONE;
@@ -439,8 +605,40 @@ impl<'a> Ctx<'a> {
         acc
     }
 
-    /// `log(1 + u)` for a series `u` with strictly positive valuation.
+    /// `log(1 + u)` for a series `u` with strictly positive valuation:
+    /// `h_k = u_k - (1/k) sum_{j=1}^{k-1} (k-j) u_j h_{k-j}`.
     fn log1p_series(&self, u: &Terms) -> Terms {
+        let Some(order_n) = self.order_n() else {
+            return self.log1p_series_slow(u);
+        };
+        if order_n <= 0 || !self.has_integer_exponents(u) {
+            return self.log1p_series_slow(u);
+        }
+        let n = order_n as usize;
+        let mut h: Vec<ExprId> = vec![ExprId::ZERO; n];
+        for k in 1..n {
+            let mut acc: Vec<ExprId> = Vec::new();
+            for j in 1..k {
+                let uj = self.coef_at(u, j as i64);
+                if uj == ExprId::ZERO {
+                    continue;
+                }
+                let hk = h[k - j];
+                if hk == ExprId::ZERO {
+                    continue;
+                }
+                let prod = self.e_mul(uj, hk);
+                acc.push(self.e_mul(prod, self.e_rat((k - j) as i128, 1)));
+            }
+            let scaled = self.e_div(self.e_sum(&acc), self.e_rat(k as i128, 1));
+            let uk = self.coef_at(u, k as i64);
+            h[k] = self.e_add(uk, self.e_neg(scaled));
+            h[k] = self.e_fold(h[k]);
+        }
+        self.terms_from_vec(&h)
+    }
+
+    fn log1p_series_slow(&self, u: &Terms) -> Terms {
         let mut acc = self.zero_series();
         let mut power = self.one_series();
         for n in 1..=MAX_BINOMIAL_INDEX {
@@ -462,8 +660,43 @@ impl<'a> Ctx<'a> {
         acc
     }
 
-    /// `sin(u)`, `cos(u)` for a series `u` with strictly positive valuation.
+    /// Coupled `sin`/`cos` recurrences, `O(n^2)`:
+    /// `s_k = (1/k) sum j u_j c_{k-j}`, `c_k = -(1/k) sum j u_j s_{k-j}`.
     fn sin_cos_series(&self, u: &Terms) -> (Terms, Terms) {
+        let Some(order_n) = self.order_n() else {
+            return self.sin_cos_series_slow(u);
+        };
+        if order_n <= 0 || !self.has_integer_exponents(u) {
+            return self.sin_cos_series_slow(u);
+        }
+        let n = order_n as usize;
+        let mut s: Vec<ExprId> = vec![ExprId::ZERO; n];
+        let mut c: Vec<ExprId> = vec![ExprId::ZERO; n];
+        c[0] = ExprId::ONE;
+        for k in 1..n {
+            let mut sa: Vec<ExprId> = Vec::new();
+            let mut ca: Vec<ExprId> = Vec::new();
+            for j in 1..=k {
+                let uj = self.coef_at(u, j as i64);
+                if uj == ExprId::ZERO {
+                    continue;
+                }
+                let ck = c[k - j];
+                if ck != ExprId::ZERO {
+                    sa.push(self.e_mul(self.e_mul(uj, ck), self.e_rat(j as i128, 1)));
+                }
+                let sk = s[k - j];
+                if sk != ExprId::ZERO {
+                    ca.push(self.e_mul(self.e_mul(uj, sk), self.e_rat(j as i128, 1)));
+                }
+            }
+            s[k] = self.e_div(self.e_sum(&sa), self.e_rat(k as i128, 1));
+            c[k] = self.e_div(self.e_neg(self.e_sum(&ca)), self.e_rat(k as i128, 1));
+        }
+        (self.terms_from_vec(&s), self.terms_from_vec(&c))
+    }
+
+    fn sin_cos_series_slow(&self, u: &Terms) -> (Terms, Terms) {
         let mut sin_acc = self.zero_series();
         let mut cos_acc = self.one_series();
         let mut power = self.one_series();
@@ -828,6 +1061,22 @@ impl<'a> Ctx<'a> {
 // Public entry points
 // ----------------------------------------------------------------------
 
+/// Attempts the arena-free exact-rational kernel on an expression that is
+/// already written in the expansion variable `t`.
+fn ratq_fast(
+    local: &Arena,
+    expr: ExprId,
+    var: SymbolId,
+    order: u32,
+) -> Option<Vec<(Coeff8, ExprId)>> {
+    let _t = zym_core::stage::timer("calc_series_rat");
+    // One O(nodes) scan rejects unsupported expressions, picks the rational
+    // or symbolic-polynomial coefficient ring and computes the exact guard
+    // band for divisions and negative powers. Only terms below `order` are
+    // returned.
+    ratq::fast_expand(local, expr, var, order)
+}
+
 /// Truncated series of `expr` in `var` around `point`.
 ///
 /// `point` is a finite expression free of `var`, or the `+oo` / `-oo`
@@ -840,7 +1089,25 @@ pub fn series_struct(
     point: ExprId,
     order: u32,
 ) -> Result<Series, CalculusError> {
+    let _stage = zym_core::stage::timer("calc_series");
+    // Origin fast path: no private arena, no input/output copying — the
+    // arena-free kernel emits the canonical coefficients straight into the
+    // caller's base region.
+    if arena.op(point) == Op::Zero && util::free_of(arena, point, var) {
+        if let Some(terms) = ratq_fast(arena, expr, var, order) {
+            let order_c = Coeff8::from_i128(order as i128, &arena.base_big);
+            let kind = kind_of_terms(&terms, &arena.base_big);
+            return Ok(Series {
+                var,
+                point,
+                order: order_c,
+                terms,
+                kind,
+            });
+        }
+    }
     let local = zym_core::private_arena();
+    let _copy = zym_core::stage::timer("calc_series_copy");
     let local_expr = local
         .copy_expr_from(arena, expr, RegionKind::Base)
         .ok_or(CalculusError::Copy)?;
@@ -848,9 +1115,13 @@ pub fn series_struct(
         .copy_expr_from(arena, point, RegionKind::Base)
         .ok_or(CalculusError::Copy)?;
     let local_var = local.symbols.intern(arena.symbols.name(var));
+    drop(_copy);
+    let _local = zym_core::stage::timer("calc_series_local");
     let (terms, order_c, log_sym) =
         series_local(&local, local_expr, local_var, local_point, order, 1)?;
+    drop(_local);
     let local_big = &local.base_big;
+    let _emit = zym_core::stage::timer("calc_series_emit");
     let mut out_terms = Vec::with_capacity(terms.len());
     for (e, c) in terms {
         let (n, d) = util::coeff_rat(local_big, e).ok_or(CalculusError::Unsupported("exponent"))?;
@@ -961,6 +1232,30 @@ fn series_local(
     order: u32,
     direction: i8,
 ) -> Result<RawSeries, CalculusError> {
+    series_local_impl(local, expr, var, point, order, direction, true)
+}
+
+/// Symbolic-only reference used by the differential tests: identical to the
+/// production path with the arena-free kernel disabled.
+#[cfg(test)]
+pub(crate) fn series_symbolic_terms(
+    local: &Arena,
+    expr: ExprId,
+    var: SymbolId,
+    order: u32,
+) -> Result<Terms, CalculusError> {
+    series_local_impl(local, expr, var, ExprId::ZERO, order, 1, false).map(|(terms, _, _)| terms)
+}
+
+fn series_local_impl(
+    local: &Arena,
+    expr: ExprId,
+    var: SymbolId,
+    point: ExprId,
+    order: u32,
+    direction: i8,
+    allow_fast: bool,
+) -> Result<RawSeries, CalculusError> {
     let big = &local.base_big;
     let order_c = Coeff8::from_i128(order as i128, big);
     let internal_order = Coeff8::from_i128(order.saturating_add(ORDER_GUARD) as i128, big);
@@ -981,8 +1276,19 @@ fn series_local(
         };
         let substituted = util::subs_symbol(local, RegionKind::Base, expr, var, repl);
         let log_sym = util::fresh_symbol(local, "__zym_log");
+        if ratq::has_essential_singularity(local, substituted, t_sym) {
+            return Err(CalculusError::Unsupported("essential singularity"));
+        }
+        if allow_fast {
+            if let Some(terms) = ratq_fast(local, substituted, t_sym, order) {
+                return Ok((terms, order_c, log_sym));
+            }
+        }
         let mut ctx = Ctx::new(local, RegionKind::Base, t_sym, internal_order, log_sym);
-        let terms = ctx.expand(substituted)?;
+        let terms = {
+            let _t = zym_core::stage::timer("calc_series_expand");
+            ctx.expand(substituted)?
+        };
         let terms = terms
             .into_iter()
             .filter(|&(e, _)| e.cmp_content(order_c, big) == std::cmp::Ordering::Less)
@@ -992,17 +1298,35 @@ fn series_local(
     if util::is_nan(local, point) {
         return Err(CalculusError::Unsupported("NaN expansion point"));
     }
-    let t_sym = util::fresh_symbol(local, "__zym_t");
-    let t_expr = local.intern_sym(RegionKind::Base, t_sym);
-    let offset = if direction < 0 {
-        local.sub(RegionKind::Base, point, t_expr)
+    // Expanding at the origin from the right needs no rewrite: `t` is the
+    // variable itself. The left approach still maps `x -> -t`.
+    let at_origin = direction > 0 && local.op(point) == Op::Zero;
+    let (t_sym, substituted) = if at_origin {
+        (var, expr)
     } else {
-        local.add(RegionKind::Base, &[point, t_expr])
+        let t_sym = util::fresh_symbol(local, "__zym_t");
+        let t_expr = local.intern_sym(RegionKind::Base, t_sym);
+        let offset = if direction < 0 {
+            local.sub(RegionKind::Base, point, t_expr)
+        } else {
+            local.add(RegionKind::Base, &[point, t_expr])
+        };
+        (
+            t_sym,
+            util::subs_symbol(local, RegionKind::Base, expr, var, offset),
+        )
     };
-    let substituted = util::subs_symbol(local, RegionKind::Base, expr, var, offset);
     let log_sym = util::fresh_symbol(local, "__zym_log");
+    if allow_fast {
+        if let Some(terms) = ratq_fast(local, substituted, t_sym, order) {
+            return Ok((terms, order_c, log_sym));
+        }
+    }
     let mut ctx = Ctx::new(local, RegionKind::Base, t_sym, internal_order, log_sym);
-    let terms = ctx.expand(substituted)?;
+    let terms = {
+        let _t = zym_core::stage::timer("calc_series_expand");
+        ctx.expand(substituted)?
+    };
     let terms = terms
         .into_iter()
         .filter(|&(e, _)| e.cmp_content(order_c, big) == std::cmp::Ordering::Less)

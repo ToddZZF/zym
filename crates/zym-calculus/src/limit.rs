@@ -52,6 +52,7 @@ fn inf(arena: &Arena, sign: i8) -> ExprId {
 /// Returns the exact value (possibly `+oo` / `-oo`) or the canonical inert
 /// `ExtKind::Limit` node when no value can be established.
 pub fn limit(arena: &Arena, expr: ExprId, var: SymbolId, point: ExprId, dir: Direction) -> ExprId {
+    let _stage = zym_core::stage::timer("calc_limit");
     let local = zym_core::private_arena();
     let (Some(local_expr), Some(local_point)) = (
         local.copy_expr_from(arena, expr, RegionKind::Base),
@@ -99,6 +100,41 @@ fn limit_local(
     if util::is_nan(arena, point) || !util::free_of(arena, point, var) {
         return None;
     }
+    // Continuity fast path: a limit of `exp(f)` is `exp(limit(f))`, with the
+    // two extended-real boundaries. This solves `(1 + 1/x)^x` once the power
+    // rewrite exposes `exp(x*log(1 + 1/x))` without ever expanding exp itself.
+    if arena.op(expr) == Op::Fun {
+        let args = arena.children_of(expr);
+        if args.len() == 1 {
+            if let Some(kind) = arena.fun_kind(expr) {
+                let arg = args[0];
+                if let Some(inner) = limit_local(arena, arg, var, point, dir, depth + 1) {
+                    match kind {
+                        FunKind::Exp => {
+                            return match util::infinity_sign(arena, inner) {
+                                Some(s) if s > 0 => Some(inf(arena, 1)),
+                                Some(_) => Some(ExprId::ZERO),
+                                None => Some(arena.fun(RegionKind::Base, FunKind::Exp, &[inner])),
+                            };
+                        }
+                        FunKind::Log => {
+                            if util::infinity_sign(arena, inner) == Some(1) {
+                                return Some(inf(arena, 1));
+                            }
+                            if util::is_numeric_zero(arena, inner) {
+                                if dir == Direction::Right {
+                                    return Some(inf(arena, -1));
+                                }
+                            } else if arena.ask(inner, zym_core::Predicate::Positive).is_true() {
+                                return Some(arena.fun(RegionKind::Base, FunKind::Log, &[inner]));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
     if let Some(sign) = util::infinity_sign(arena, point) {
         let pval = if sign > 0 { Val::PosInf } else { Val::NegInf };
         return limit_at_infinity(arena, expr, var, pval, depth);
@@ -127,6 +163,17 @@ fn limit_local(
     value
 }
 
+/// Errors that no higher truncation order can repair: an essential
+/// singularity or a pole oscillation is order independent, so the limit
+/// engine should stop retrying and move on to the mrv stage.
+fn terminal_series_error(e: &crate::error::CalculusError) -> bool {
+    matches!(
+        e,
+        crate::error::CalculusError::Unsupported("essential singularity")
+            | crate::error::CalculusError::Unsupported("oscillation at a pole")
+    )
+}
+
 // ----------------------------------------------------------------------
 // Finite points
 // ----------------------------------------------------------------------
@@ -148,10 +195,17 @@ fn limit_finite(
     if let Some(v) = direct.into_expr(arena) {
         return Some(v);
     }
-    // 2. Exact series leading term.
-    for order in [12u32, 20, 32, 48, 64] {
-        let Ok((terms, _, log_sym)) = series::series_raw(arena, expr, var, point, order, side)
-        else {
+    // 2. Exact series leading term, starting small and bumping only when
+    // every computed term cancels.
+    for order in [4u32, 8, 12, 20, 32, 48, 64] {
+        let _t = zym_core::stage::timer("calc_limit_series");
+        let res = series::series_raw(arena, expr, var, point, order, side);
+        if let Err(e) = &res {
+            if terminal_series_error(e) {
+                break;
+            }
+        }
+        let Ok((terms, _, log_sym)) = res else {
             continue;
         };
         let Some(&(e, c)) = terms.first() else {
@@ -179,6 +233,19 @@ fn limit_at_infinity(
     if let Some(v) = direct.into_expr(arena) {
         return Some(v);
     }
+    // Distributing products over sums exposes independent extended limits
+    // (`(x + e^-x)/x = 1 + e^-x/x`) and never changes semantics. Keep the
+    // rewrite only when it stays small.
+    let expanded = zym_rules::expand(arena, expr);
+    let expr = if expanded != expr && arena.count_ops(expanded) <= 4096 {
+        let direct = fold_val(arena, expanded, var, pval, 1);
+        if let Some(v) = direct.into_expr(arena) {
+            return Some(v);
+        }
+        expanded
+    } else {
+        expr
+    };
     // Negative infinity maps to positive infinity by `x -> -x`.
     if pval == Val::NegInf {
         let var_expr = arena.intern_sym(RegionKind::Base, var);
@@ -190,10 +257,28 @@ fn limit_at_infinity(
     // Non-integer / symbolic powers become exponentials so the mrv machinery
     // and the series engine see a pure exp-log tower.
     let rewritten = util::rewrite_variable_powers(arena, RegionKind::Base, expr, var);
+    if rewritten != expr {
+        // Re-enter the dispatcher so the continuous `exp`/`log` fast path sees
+        // the rewired tower (e.g. `(1 + 1/x)^x = exp(x log(1 + 1/x))`).
+        return limit_local(
+            arena,
+            rewritten,
+            var,
+            arena.const_in(RegionKind::Base, ConstId::Infinity),
+            Direction::Right,
+            depth + 1,
+        );
+    }
     let point = arena.const_in(RegionKind::Base, ConstId::Infinity);
-    for order in [12u32, 20, 32, 48, 64] {
-        let Ok((terms, _, log_sym)) = series::series_raw(arena, rewritten, var, point, order, 1)
-        else {
+    for order in [4u32, 8, 12, 20, 32, 48, 64] {
+        let _t = zym_core::stage::timer("calc_limit_series_inf");
+        let res = series::series_raw(arena, rewritten, var, point, order, 1);
+        if let Err(e) = &res {
+            if terminal_series_error(e) {
+                break;
+            }
+        }
+        let Ok((terms, _, log_sym)) = res else {
             continue;
         };
         let Some(&(e, c)) = terms.first() else {
@@ -206,6 +291,7 @@ fn limit_at_infinity(
 
 /// Gruntz mrv limit for `x -> +oo`.
 fn mrv_limit(arena: &Arena, expr: ExprId, var: SymbolId, depth: usize) -> Option<ExprId> {
+    let _stage = zym_core::stage::timer("calc_limit_gruntz");
     if depth > MAX_DEPTH {
         return None;
     }
@@ -230,19 +316,58 @@ fn mrv_limit(arena: &Arena, expr: ExprId, var: SymbolId, depth: usize) -> Option
     if candidates.is_empty() {
         return None;
     }
+    // Growth comparisons are memoised for the duration of this mrv pass, so
+    // subexpressions repeated in an exp-log tower are compared only once.
+    let mut growth: hashbrown::HashMap<(ExprId, ExprId), (RatOrder, ExprId)> =
+        hashbrown::HashMap::with_hasher(foldhash::fast::RandomState::default());
     // Pick the fastest-growing exponent.
     let mut best = 0usize;
     for i in 1..candidates.len() {
-        let (order, _) = ratio_limit(arena, candidates[i].1, candidates[best].1, var, depth)?;
+        let (order, _) = growth_compare(
+            arena,
+            candidates[i].1,
+            candidates[best].1,
+            var,
+            depth,
+            &mut growth,
+        )?;
         if order == RatOrder::Faster {
             best = i;
         }
     }
-    let g = candidates[best].1;
+    let _cmp = zym_core::stage::timer("mrv_compare");
+    // Membership in the fastest-growing comparability class.
+    let mut class: Vec<usize> = Vec::new();
+    for i in 0..candidates.len() {
+        let (order, _) = growth_compare(
+            arena,
+            candidates[i].1,
+            candidates[best].1,
+            var,
+            depth,
+            &mut growth,
+        )?;
+        match order {
+            RatOrder::Same => class.push(i),
+            RatOrder::Slower => {}
+            RatOrder::Faster => return None,
+        }
+    }
+    drop(_cmp);
+    // Gruntz's representative must be the *smallest* exponent in the class:
+    // `exp(-g)` then contains every class member (`exp(x + e^-x)` is
+    // `exp(x)*exp(w)` with `g = x`). Prefer the simplest exponent.
+    let rep = class
+        .iter()
+        .copied()
+        .min_by_key(|&i| arena.count_ops(candidates[i].1))
+        .unwrap_or(best);
+    let g = candidates[rep].1;
     // Class membership and rewrite exponents.
     let mut replacements: Vec<(ExprId, ExprId, Coeff8)> = Vec::new();
-    for &(atom, v) in &candidates {
-        let (order, value) = ratio_limit(arena, v, g, var, depth)?;
+    for &i in &class {
+        let (atom, v) = candidates[i];
+        let (order, value) = growth_compare(arena, v, g, var, depth, &mut growth)?;
         match order {
             RatOrder::Same => {}
             RatOrder::Slower => continue,
@@ -255,13 +380,21 @@ fn mrv_limit(arena: &Arena, expr: ExprId, var: SymbolId, depth: usize) -> Option
         }
         let e_expr = arena.intern_int(RegionKind::Base, e);
         let scaled = arena.mul(RegionKind::Base, &[e_expr, g]);
-        let residual = arena.sub(RegionKind::Base, v, scaled);
-        let c = arena.fun(RegionKind::Base, FunKind::Exp, &[residual]);
+        // The residual must be collected before the series substitution: an
+        // uncollected `x - (x + exp(-x))` keeps `x` inside the w-series and
+        // becomes an opaque symbolic coefficient.
+        let residual = zym_rules::expand(arena, arena.sub(RegionKind::Base, v, scaled));
+        let residual = zym_rules::simplify_fast(arena, residual);
+        let c = zym_rules::simplify_fast(
+            arena,
+            arena.fun(RegionKind::Base, FunKind::Exp, &[residual]),
+        );
         replacements.push((atom, c, e));
     }
     if replacements.is_empty() {
         return None;
     }
+    let _subst = zym_core::stage::timer("mrv_subst");
     // Fresh series variable w = exp(-g).
     let w_sym = util::fresh_symbol(arena, "__zym_w");
     let w_expr = arena.intern_sym(RegionKind::Base, w_sym);
@@ -273,11 +406,79 @@ fn mrv_limit(arena: &Arena, expr: ExprId, var: SymbolId, depth: usize) -> Option
         subst.push((atom, repl));
     }
     let rewritten = util::subs_nodes(arena, RegionKind::Base, expr, &subst);
+    // Remaining slower exponentials (e.g. `exp(-x)` when `g = x`) are still
+    // expressible through the same variable: `exp(u) = exp(u - e*g) * w^{-e}`
+    // for the rational class exponent `e = limit(u/g)`. Without this pass a
+    // residual like `exp(-exp(-x))` keeps `x` inside the w-series.
+    let mut rewritten = rewritten;
+    let _inner = zym_core::stage::timer("mrv_inner");
+    for _ in 0..8 {
+        // Rewrite the innermost exponentials first: after `exp(-x) -> w` the
+        // enclosing `exp(exp(-x))` becomes `exp(w)`, whose class exponent is
+        // zero, so the next pass leaves it alone.
+        let mut exp_nodes: Vec<ExprId> = Vec::new();
+        let mut seen: hashbrown::HashSet<ExprId> = hashbrown::HashSet::new();
+        let mut stack = vec![rewritten];
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if arena.fun_kind(id) == Some(FunKind::Exp) {
+                exp_nodes.push(id);
+            }
+            stack.extend_from_slice(arena.children_of(id));
+        }
+        let mut extra: Vec<(ExprId, ExprId)> = Vec::new();
+        for atom in exp_nodes {
+            if atom == w_expr {
+                continue;
+            }
+            let ch = arena.children_of(atom);
+            if ch.len() != 1 {
+                continue;
+            }
+            let u = ch[0];
+            if !util::exp_atoms(arena, u).is_empty() {
+                continue;
+            }
+            let Some((order, value)) = growth_compare(arena, u, g, var, depth, &mut growth) else {
+                continue;
+            };
+            if order != RatOrder::Same {
+                continue;
+            }
+            let Some((n, d)) = util::rational(arena, value) else {
+                continue;
+            };
+            let Some(e) = Coeff8::from_rat_i128(n, d, &arena.base_big) else {
+                continue;
+            };
+            if e.is_zero(&arena.base_big) {
+                continue;
+            }
+            let e_expr = arena.intern_int(RegionKind::Base, e);
+            let scaled = arena.mul(RegionKind::Base, &[e_expr, g]);
+            let residual = zym_rules::expand(arena, arena.sub(RegionKind::Base, u, scaled));
+            let residual = zym_rules::simplify_fast(arena, residual);
+            let c = zym_rules::simplify_fast(
+                arena,
+                arena.fun(RegionKind::Base, FunKind::Exp, &[residual]),
+            );
+            let neg_e = arena.intern_int(RegionKind::Base, e.neg(&arena.base_big));
+            let wpow = util::build_pow(arena, RegionKind::Base, w_expr, neg_e);
+            let repl = arena.mul(RegionKind::Base, &[c, wpow]);
+            extra.push((atom, repl));
+        }
+        if extra.is_empty() {
+            break;
+        }
+        rewritten = util::subs_nodes(arena, RegionKind::Base, rewritten, &extra);
+    }
     // Series in w -> 0+.
-    for order in [12u32, 20, 32, 48, 64] {
-        let Ok((terms, _, log_sym)) =
-            series::series_raw(arena, rewritten, w_sym, ExprId::ZERO, order, 1)
-        else {
+    let _ser = zym_core::stage::timer("mrv_series");
+    for order in [4u32, 8, 12, 20, 32, 48, 64] {
+        let res = series::series_raw(arena, rewritten, w_sym, ExprId::ZERO, order, 1);
+        let Ok((terms, _, log_sym)) = res else {
             continue;
         };
         let Some(&(e, c)) = terms.first() else {
@@ -288,7 +489,7 @@ fn mrv_limit(arena: &Arena, expr: ExprId, var: SymbolId, depth: usize) -> Option
     None
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum RatOrder {
     Faster,
     Slower,
@@ -313,8 +514,12 @@ fn ratio_limit(
         arena.int(RegionKind::Base, -1),
     );
     let ratio = arena.mul(RegionKind::Base, &[numerator, inv]);
+    // `(a + b) * c` hides independent extended limits (`x/x + e^-x/x`).
+    // Distributing is a pure algebraic rewrite and keeps the direct
+    // extended-real evaluator applicable to the decaying terms.
+    let expanded = zym_rules::expand(arena, ratio);
     let p = arena.const_in(RegionKind::Base, ConstId::Infinity);
-    let value = limit_local(arena, ratio, var, p, Direction::Right, depth + 1)?;
+    let value = limit_local(arena, expanded, var, p, Direction::Right, depth + 1)?;
     if value == p {
         return Some((RatOrder::Faster, value));
     }
@@ -326,6 +531,52 @@ fn ratio_limit(
         Some(_) => Some((RatOrder::Same, value)),
         None => None,
     }
+}
+
+/// Growth comparison in either direction, memoised for one mrv pass.
+///
+/// `ratio_limit` distributes products but cannot always evaluate a ratio whose
+/// denominator is a sum with a decaying exponential (`x/(x+e^-x)`); the
+/// reciprocal direction (`(x+e^-x)/x`) is directly evaluable, so a failed
+/// comparison is retried inverted.
+fn growth_compare(
+    arena: &Arena,
+    numerator: ExprId,
+    denominator: ExprId,
+    var: SymbolId,
+    depth: usize,
+    memo: &mut hashbrown::HashMap<(ExprId, ExprId), (RatOrder, ExprId)>,
+) -> Option<(RatOrder, ExprId)> {
+    if let Some(&hit) = memo.get(&(numerator, denominator)) {
+        return Some(hit);
+    }
+    let invert = |order: RatOrder, value: ExprId| {
+        let flipped = match order {
+            RatOrder::Faster => RatOrder::Slower,
+            RatOrder::Slower => RatOrder::Faster,
+            RatOrder::Same => RatOrder::Same,
+        };
+        let inv = util::build_pow(
+            arena,
+            RegionKind::Base,
+            value,
+            arena.int(RegionKind::Base, -1),
+        );
+        (flipped, zym_rules::simplify_fast(arena, inv))
+    };
+    // Prefer the simpler expression as the denominator: `(x + e^-x)/x` is a
+    // direct extended-real evaluation, while `x/(x + e^-x)` needs mrv.
+    let out = if arena.count_ops(denominator) > arena.count_ops(numerator) {
+        let (order, value) = ratio_limit(arena, denominator, numerator, var, depth)?;
+        invert(order, value)
+    } else if let Some(hit) = ratio_limit(arena, numerator, denominator, var, depth) {
+        hit
+    } else {
+        let (order, value) = ratio_limit(arena, denominator, numerator, var, depth)?;
+        invert(order, value)
+    };
+    memo.insert((numerator, denominator), out);
+    Some(out)
 }
 
 // ----------------------------------------------------------------------

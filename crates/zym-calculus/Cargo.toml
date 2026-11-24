@@ -8,6 +8,8 @@ description = "Zym calculus: truncated power series, Gruntz limits, tiered symbo
 
 [dependencies]
 hashbrown.workspace = true
+foldhash.workspace = true
+malachite-nz.workspace = true
 zym-core = { path = "../zym-core" }
 zym-poly = { path = "../zym-poly" }
 zym-factor = { path = "../zym-factor" }

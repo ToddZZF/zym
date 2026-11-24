@@ -1628,7 +1628,9 @@ dependencies = [
 name = "zym-calculus"
 version = "0.1.0"
 dependencies = [
+ "foldhash",
  "hashbrown 0.15.5",
+ "malachite-nz",
  "zym-core",
  "zym-factor",
  "zym-jit",

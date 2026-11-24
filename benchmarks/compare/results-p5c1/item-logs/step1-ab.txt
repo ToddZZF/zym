@@ -1,0 +1,142 @@
+# Step 1 A/B — arena-free QFast/PolyQ + O(n^2) ODE recurrences
+# date: 2026-11-24T15:10:39+08:00  commit: 0a813cc
+# A = pre-opt binary sha256 b0c4edf408b2f2381c069e3d51fdcf044043b0dbbe9fba90a8f1a05356da1d51
+# B = p5c1 binary    sha256 d2db0086abb6efa16dfaa992791e7e917418871f67ac7c4666b8e76d650c8fb8
+
+## Interleaved family timing (A/B/A/B/A per round, min_ms per process)
+exp_sin_12 round1 A=0.397039 B=0.010359 speedup=38.33
+exp_sin_12 round2 A=0.388452 B=0.010380 speedup=37.42
+exp_sin_12 round3 A=0.396277 B=0.010580 speedup=37.46
+exp_sin_12 round4 A=0.387470 B=0.010078 speedup=38.45
+exp_sin_12 round5 A=0.412578 B=0.010429 speedup=39.56
+tan_16 round1 A=0.371892 B=0.013004 speedup=28.60
+tan_16 round2 A=0.377051 B=0.013055 speedup=28.88
+tan_16 round3 A=0.364448 B=0.013405 speedup=27.19
+tan_16 round4 A=0.373675 B=0.013304 speedup=28.09
+tan_16 round5 A=0.376881 B=0.013425 speedup=28.07
+inv_sin_laurent_12 round1 A=0.203288 B=0.009928 speedup=20.48
+inv_sin_laurent_12 round2 A=0.205062 B=0.009908 speedup=20.70
+inv_sin_laurent_12 round3 A=0.200313 B=0.010119 speedup=19.80
+inv_sin_laurent_12 round4 A=0.208267 B=0.010019 speedup=20.79
+inv_sin_laurent_12 round5 A=0.208999 B=0.009968 speedup=20.97
+log_cos_12 round1 A=0.206655 B=0.006943 speedup=29.76
+log_cos_12 round2 A=0.218707 B=0.007184 speedup=30.44
+log_cos_12 round3 A=0.205252 B=0.006812 speedup=30.13
+log_cos_12 round4 A=0.211894 B=0.007213 speedup=29.38
+log_cos_12 round5 A=0.216974 B=0.007354 speedup=29.50
+sqrt_1_plus_sin_10 round1 A=0.315647 B=0.010129 speedup=31.16
+sqrt_1_plus_sin_10 round2 A=0.318733 B=0.010189 speedup=31.28
+sqrt_1_plus_sin_10 round3 A=0.321358 B=0.009878 speedup=32.53
+sqrt_1_plus_sin_10 round4 A=0.314876 B=0.010068 speedup=31.27
+sqrt_1_plus_sin_10 round5 A=0.317721 B=0.009848 speedup=32.26
+symbolic_param_8 round1 A=0.350032 B=0.020468 speedup=17.10
+symbolic_param_8 round2 A=0.336977 B=0.019927 speedup=16.91
+symbolic_param_8 round3 A=0.339131 B=0.018755 speedup=18.08
+symbolic_param_8 round4 A=0.340303 B=0.019536 speedup=17.42
+symbolic_param_8 round5 A=0.344481 B=0.020077 speedup=17.16
+
+## perf stat -e instructions (whole calc_series family, 7 calls/variant)
+### A (pre-opt)
+ Performance counter stats for 'env RAYON_NUM_THREADS=1 /tmp/cross_bench_p5c_baseline --only-case calc_series --tag A':
+
+         222473603      instructions                                                          
+
+       0.020512217 seconds time elapsed
+
+       0.012356000 seconds user
+       0.008237000 seconds sys
+
+
+### B (p5c1)
+ Performance counter stats for 'env RAYON_NUM_THREADS=1 /home/todd/Code/zym/target/release/examples/cross_bench --only-case calc_series --tag B':
+
+          18820991      instructions                                                          
+
+       0.006025428 seconds time elapsed
+
+       0.006145000 seconds user
+       0.000000000 seconds sys
+
+
+
+## perf stat -e instructions per variant (B)
+### exp_sin_12
+ Performance counter stats for 'env RAYON_NUM_THREADS=1 /home/todd/Code/zym/target/release/examples/cross_bench --only-case calc_series --only-param {"variant":"exp_sin_12"} --tag B':
+
+          10454016      instructions                                                          
+
+       0.004274321 seconds time elapsed
+
+       0.004408000 seconds user
+       0.000000000 seconds sys
+
+
+### tan_16
+ Performance counter stats for 'env RAYON_NUM_THREADS=1 /home/todd/Code/zym/target/release/examples/cross_bench --only-case calc_series --only-param {"variant":"tan_16"} --tag B':
+
+          11043785      instructions                                                          
+
+       0.003696546 seconds time elapsed
+
+       0.000000000 seconds user
+       0.003816000 seconds sys
+
+
+### inv_sin_laurent_12
+ Performance counter stats for 'env RAYON_NUM_THREADS=1 /home/todd/Code/zym/target/release/examples/cross_bench --only-case calc_series --only-param {"variant":"inv_sin_laurent_12"} --tag B':
+
+          10487984      instructions                                                          
+
+       0.005680667 seconds time elapsed
+
+       0.005740000 seconds user
+       0.000000000 seconds sys
+
+
+### log_cos_12
+ Performance counter stats for 'env RAYON_NUM_THREADS=1 /home/todd/Code/zym/target/release/examples/cross_bench --only-case calc_series --only-param {"variant":"log_cos_12"} --tag B':
+
+          10066110      instructions                                                          
+
+       0.003800429 seconds time elapsed
+
+       0.003923000 seconds user
+       0.000000000 seconds sys
+
+
+### sqrt_1_plus_sin_10
+ Performance counter stats for 'env RAYON_NUM_THREADS=1 /home/todd/Code/zym/target/release/examples/cross_bench --only-case calc_series --only-param {"variant":"sqrt_1_plus_sin_10"} --tag B':
+
+          10441776      instructions                                                          
+
+       0.003628539 seconds time elapsed
+
+       0.003776000 seconds user
+       0.000000000 seconds sys
+
+
+### symbolic_param_8
+ Performance counter stats for 'env RAYON_NUM_THREADS=1 /home/todd/Code/zym/target/release/examples/cross_bench --only-case calc_series --only-param {"variant":"symbolic_param_8"} --tag B':
+
+          11357950      instructions                                                          
+
+       0.004209070 seconds time elapsed
+
+       0.000000000 seconds user
+       0.001750000 seconds sys
+
+
+
+## ZYM_STAGE_TRACE=1 (B)
+== stage trace: tag=B filter=Some(["calc_series"]) ==
+stage                                            total_ms      calls   us/call     share
+calc_series                                         0.420         48     8.752      0.0%
+calc_series_rat                                     0.413         48     8.607      0.0%
+
+## cargo test -p zym-calculus --release
+running 3 tests
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+running 15 tests
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

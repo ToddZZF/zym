@@ -47,7 +47,7 @@ EXACT_INT_KEYS = {
     "eval5", "n", "n_real", "m", "nb", "nsqrt", "nabs", "nlog", "nexp",
     "fx7",
 }
-EXACT_STRING_KEYS = {"sig", "evals"}
+EXACT_STRING_KEYS = {"sig", "evals", "lead", "top"}
 INFO_KEYS = {
     "terms", "nodes", "ngroups", "n_terms", "maxres",
     "ops", "instrs", "slots", "primes", "inputs", "outputs", "backend",

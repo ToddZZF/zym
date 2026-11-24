@@ -105,14 +105,18 @@ pub(crate) fn free_of(arena: &Arena, expr: ExprId, var: SymbolId) -> bool {
 /// calls inside one arena receive distinct names even when the arena is a
 /// reused thread-local pool.
 pub(crate) fn fresh_symbol(arena: &Arena, stem: &str) -> SymbolId {
-    for i in 0u32.. {
-        let name = format!("{stem}{i}");
-        if arena.symbols.lookup(&name).is_some() {
-            continue;
+    // A process-wide counter makes the probe amortised O(1). The previous
+    // linear scan restarted at zero every call against an append-only symbol
+    // table, so a long-lived thread-local arena paid O(calls) formats and
+    // lookups per expansion.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    loop {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!("{stem}#{n}");
+        if arena.symbols.lookup(&name).is_none() {
+            return arena.symbol(&name);
         }
-        return arena.symbol(&name);
     }
-    unreachable!("fresh symbol search is unbounded")
 }
 
 /// Canonical `base^exp` in `kind`, refusing the undefined `0^non-positive`.
@@ -362,6 +366,28 @@ pub(crate) fn split_fraction(arena: &Arena, expr: ExprId) -> (ExprId, ExprId) {
     (num, den)
 }
 
+/// Structural `(numerator, denominator)` split for an expression that is
+/// already a product of factors. Returns `None` for a top-level sum, where
+/// `together` is genuinely needed.
+pub(crate) fn split_fraction_structural(arena: &Arena, expr: ExprId) -> Option<(ExprId, ExprId)> {
+    if arena.op(expr) == Op::Add {
+        return None;
+    }
+    let mut nums: Vec<ExprId> = Vec::new();
+    let mut dens: Vec<ExprId> = Vec::new();
+    if arena.op(expr) == Op::Mul {
+        for &f in arena.children_of(expr) {
+            split_factor(arena, f, &mut nums, &mut dens);
+        }
+    } else {
+        split_factor(arena, expr, &mut nums, &mut dens);
+    }
+    Some((
+        arena.mul(RegionKind::Base, &nums),
+        arena.mul(RegionKind::Base, &dens),
+    ))
+}
+
 fn split_factor(arena: &Arena, f: ExprId, nums: &mut Vec<ExprId>, dens: &mut Vec<ExprId>) {
     if arena.op(f) == Op::Pow {
         let ch = arena.children_of(f);
@@ -502,6 +528,12 @@ pub(crate) fn poly_coeffs(
     var: SymbolId,
     var_expr: ExprId,
 ) -> Option<Vec<ExprId>> {
+    // Reject non-polynomial shapes before the expensive expansion: a rational
+    // function or a transcendental integrand should fall through to the
+    // rational/parts engines immediately.
+    if !poly_shape(arena, expr, var) {
+        return None;
+    }
     let expanded = zym_rules::expand(arena, expr);
     let terms: Vec<ExprId> = if arena.op(expanded) == Op::Add {
         arena.children_of(expanded).to_vec()
@@ -523,6 +555,30 @@ pub(crate) fn poly_coeffs(
         return Some(Vec::new());
     }
     Some(coeffs)
+}
+
+/// Cheap structural test: can `expr` be a polynomial in `var` after
+/// expansion? Free-of-`var` subtrees are coefficient leaves; negative or
+/// non-integer exponents and variable-dependent functions are rejected.
+fn poly_shape(arena: &Arena, expr: ExprId, var: SymbolId) -> bool {
+    if free_of(arena, expr, var) {
+        return true;
+    }
+    match arena.op(expr) {
+        Op::Sym => true,
+        Op::Add | Op::Mul => arena
+            .children_of(expr)
+            .iter()
+            .all(|&c| poly_shape(arena, c, var)),
+        Op::Pow => {
+            let ch = arena.children_of(expr);
+            ch.len() == 2
+                && free_of(arena, ch[1], var)
+                && int_value(arena, ch[1]).is_some_and(|n| n >= 0)
+                && poly_shape(arena, ch[0], var)
+        }
+        _ => false,
+    }
 }
 
 fn term_degree(

@@ -56,6 +56,10 @@ FAMILIES=(
     solve_univar
     sparse_mul_zp
     ac_replace_sum
+    calc_series
+    calc_limit
+    calc_integrate
+    calc_sum
 )
 
 cd "$ROOT"

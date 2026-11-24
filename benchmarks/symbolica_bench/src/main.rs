@@ -13,6 +13,7 @@ use symbolica::domains::float::FloatField;
 use symbolica::domains::rational::RationalField;
 use symbolica::evaluate::ExpressionEvaluator;
 use symbolica::poly::polynomial::MultivariatePolynomial;
+use symbolica::poly::series::SeriesDepth;
 use symbolica::prelude::*;
 
 type ZPoly = MultivariatePolynomial<IntegerRing, u16>;
@@ -495,6 +496,95 @@ fn rat_decimal(r: &Rational) -> String {
     }
 }
 
+// ----------------------------------------------------------------------
+// Phase 5C.1: series checksum (shared format with zym / SymPy / SymEngine)
+// ----------------------------------------------------------------------
+
+fn atom_rational(a: &Atom) -> Option<Rational> {
+    Rational::try_from(a.as_view()).ok()
+}
+
+/// Integer exponent of a `coefficient_list` key (`1`, `x`, `x^k`).
+fn key_power(key: &Atom, x: &Atom) -> Option<i64> {
+    match key.as_view() {
+        AtomView::Num(_) => {
+            let r = atom_rational(key)?;
+            if r == Rational::new(1i128, 1i128) {
+                Some(0)
+            } else {
+                None
+            }
+        }
+        AtomView::Var(v) => {
+            if &Atom::from(v.get_symbol()) == x {
+                Some(1)
+            } else {
+                None
+            }
+        }
+        AtomView::Pow(p) => {
+            let (base, exp) = p.get_base_exp();
+            if &Atom::from(base) != x {
+                return None;
+            }
+            let r = Rational::try_from(exp).ok()?;
+            if !r.is_integer() {
+                return None;
+            }
+            r.numerator().to_string().parse().ok()
+        }
+        _ => None,
+    }
+}
+
+/// Exact term signature plus 12-digit evaluations at the three fixed points,
+/// for terms strictly below `order`.
+fn calc_series_checksum(out: &Atom, x: &Atom, order: i64, points: &[Rational]) -> String {
+    let ex = out.expand();
+    let mut terms: Vec<(i64, Rational, String)> = Vec::new();
+    for (key, coeff) in ex.coefficient_list::<i16>(std::slice::from_ref(x)) {
+        let Some(e) = key_power(&key, x) else {
+            continue;
+        };
+        if e >= order {
+            continue;
+        }
+        let Some(c) = atom_rational(&coeff) else {
+            continue;
+        };
+        if c.is_zero() {
+            continue;
+        }
+        let text = rat_decimal(&c);
+        terms.push((e, c, text));
+    }
+    terms.sort_by_key(|t| t.0);
+    let sig: Vec<String> = terms
+        .iter()
+        .map(|(e, _, text)| format!("{e}:{text}"))
+        .collect();
+    let mut vals = [0.0f64; 3];
+    for (i, p) in points.iter().enumerate() {
+        for (e, c, _) in &terms {
+            vals[i] += c.to_f64() * p.to_f64().powi(*e as i32);
+        }
+    }
+    format!(
+        "n_terms={};sig={};lead={};top={};v0={};v1={};v2={}",
+        terms.len(),
+        if sig.is_empty() {
+            "na".to_string()
+        } else {
+            sig.join(",")
+        },
+        sig.first().cloned().unwrap_or_else(|| "na".to_string()),
+        sig.last().cloned().unwrap_or_else(|| "na".to_string()),
+        fmt_g12(vals[0]),
+        fmt_g12(vals[1]),
+        fmt_g12(vals[2])
+    )
+}
+
 fn total_degree<F: Ring>(p: &MultivariatePolynomial<F, u16>) -> usize {
     let mut best = 0usize;
     for t in p {
@@ -822,6 +912,86 @@ fn main() {
                 |d| format!("{}", d.nterms()),
                 "Symbolica finite-field GCD",
             );
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Phase 5C.1: power series (limit/integrate/summation are absent)
+    // ------------------------------------------------------------------
+    if enabled("calc_series") {
+        let xs = atom_symbol("x");
+        let xa = Atom::from(xs);
+        let points = [
+            Rational::new(13i128, 100i128),
+            Rational::new(-21i128, 100i128),
+            Rational::new(37i128, 100i128),
+        ];
+        let cases: [(&str, u32, &str); 6] = [
+            ("exp_sin_12", 12, "exp(sin(x))"),
+            ("tan_16", 16, "tan(x)"),
+            ("inv_sin_laurent_12", 12, "1/sin(x)"),
+            ("log_cos_12", 12, "log(cos(x))"),
+            ("sqrt_1_plus_sin_10", 10, "sqrt(1+sin(x))"),
+            ("symbolic_param_8", 8, "exp(a*x)*sin(b*x)"),
+        ];
+        for (variant, order, text) in cases {
+            let mut expr = parse_atom(text);
+            if variant == "symbolic_param_8" {
+                expr = expr.replace_multiple([
+                    Replacement::new(parse_atom("a"), Atom::num((17i64, 10i64))),
+                    Replacement::new(parse_atom("b"), Atom::num((9i64, 10i64))),
+                ]);
+            }
+            let depth = SeriesDepth::absolute((order - 1) as i64);
+            timed(
+                "calc_series",
+                &format!("{{\"variant\":\"{variant}\"}}"),
+                3,
+                || {
+                    expr.series(xs, 0, depth.clone())
+                        .expect("series expansion")
+                        .to_atom()
+                },
+                |out| calc_series_checksum(out, &xa, order as i64, &points),
+                "Symbolica Atom::series absolute depth order-1; exact \
+                 coefficients + 3-point evaluations",
+            );
+        }
+    }
+
+    for (case, variants, reason) in [
+        (
+            "calc_limit",
+            &[
+                "sin_over_x",
+                "tan_minus_sin",
+                "euler_e",
+                "gruntz_exp_ratio",
+                "x_log_x",
+            ][..],
+            "Symbolica 3.0.2 has no limit/gruntz API",
+        ),
+        (
+            "calc_integrate",
+            &[
+                "rational_x4",
+                "rational_hermite",
+                "ibp_x2_sin",
+                "ibp_exp_cos",
+                "def_improper_atan",
+            ][..],
+            "Symbolica 3.0.2 has no symbolic integration API",
+        ),
+        (
+            "calc_sum",
+            &["poly_k3", "gosper_telescope", "gosper_k_2k"][..],
+            "Symbolica 3.0.2 has no Gosper/summation API",
+        ),
+    ] {
+        if enabled(case) {
+            for variant in variants {
+                emit_skip(case, &format!("{{\"variant\":\"{variant}\"}}"), reason);
+            }
         }
     }
 

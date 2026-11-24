@@ -31,6 +31,7 @@ const MAX_DISPERSION_SCAN: usize = 64;
 ///
 /// Returns the exact closed form or the canonical inert `ExtKind::Sum` node.
 pub fn summation(arena: &Arena, expr: ExprId, var: SymbolId, lo: ExprId, hi: ExprId) -> ExprId {
+    let _stage = zym_core::stage::timer("calc_sum");
     let local = zym_core::private_arena();
     let (Some(local_expr), Some(local_lo), Some(local_hi)) = (
         local.copy_expr_from(arena, expr, RegionKind::Base),
@@ -187,6 +188,7 @@ fn sum_polynomial(
 // ----------------------------------------------------------------------
 
 fn gosper_local(arena: &Arena, term: ExprId, var: SymbolId) -> Option<ExprId> {
+    let _stage = zym_core::stage::timer("calc_sum_gosper");
     let k = RegionKind::Base;
     let big = &arena.base_big;
     let var_expr = arena.intern_sym(k, var);
