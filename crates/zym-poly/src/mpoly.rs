@@ -242,6 +242,13 @@ impl MPoly {
         maxes
     }
 
+    /// [`Self::max_per_var`] on the stack for up to eight variables.
+    pub fn max_per_var_small(&self) -> smallvec::SmallVec<[u64; 8]> {
+        let mut maxes = smallvec::smallvec![0u64; self.ctx.nvars];
+        self.max_per_var_into(&mut maxes);
+        maxes
+    }
+
     /// Writes the per-variable maximum exponents into `maxes`, which must have
     /// `ctx.nvars` entries; previous contents are overwritten. Callers that
     /// scan many polynomials can reuse one buffer and avoid the allocation
@@ -615,6 +622,19 @@ impl NmodMPoly {
     pub fn max_per_var(&self) -> Vec<u64> {
         let mut maxes = vec![0u64; self.ctx.nvars];
         let mut vars = vec![0u64; self.ctx.nvars];
+        for i in 0..self.len() {
+            self.ctx.unpack(self.exps_of(i), &mut vars);
+            for (m, &v) in maxes.iter_mut().zip(vars.iter()) {
+                *m = (*m).max(v);
+            }
+        }
+        maxes
+    }
+
+    /// [`Self::max_per_var`] on the stack for up to eight variables.
+    pub fn max_per_var_small(&self) -> smallvec::SmallVec<[u64; 8]> {
+        let mut maxes: smallvec::SmallVec<[u64; 8]> = smallvec::smallvec![0u64; self.ctx.nvars];
+        let mut vars: smallvec::SmallVec<[u64; 8]> = smallvec::smallvec![0u64; self.ctx.nvars];
         for i in 0..self.len() {
             self.ctx.unpack(self.exps_of(i), &mut vars);
             for (m, &v) in maxes.iter_mut().zip(vars.iter()) {

@@ -1,0 +1,18 @@
+# Step 4 A/B: zero-copy `factor_expr` bridge (drop the private-arena copy-in /
+#   copy-out round trip and the redundant DAG `expand`; `MPoly::from_dag`
+#   expands `Add`/`Mul`/`Pow` polynomially itself and the result is emitted
+#   directly into the caller's arena).
+# Metric: whole-process retired instructions, 3 runs, fresh process each.
+# Gate: `cargo test -p zym-poly -p zym-factor -p zym-rules --release` -> 30 ok.
+#
+# pair                          before Step 4     after Step 4
+# rules_factor_expr/xy_sq_diff   8,037,048        6,703,227..6,713,967    -16.6%
+# rules_factor_expr/x12_minus_1  9,506,609        8,631,338..8,657,301     -9.2%
+# factor_mpoly/trivar_lcc        7,420,032        7,441,451..7,479,206    (unchanged)
+# factor_mpoly/bivar_deg6       10,353,642       10,340,902..10,374,489    (unchanged)
+#
+# Removed stages (`ZYM_STAGE_TRACE=1`): fe.copy_in (3.1%) and fe.copy_out
+# (2.6%) disappear entirely; fe.expand (9.5% on xy, 2.9% on x12) disappears
+# because from_dag already performs the polynomial expansion.
+# Leak audit: audit_rules_leak / audit_algebra_leak rows keep
+# `base_big_delta == 0` (see results-zv4/memory and verification.md).

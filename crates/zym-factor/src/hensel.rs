@@ -13,6 +13,7 @@
 use malachite_base::num::arithmetic::traits::{ExtendedGcd, Mod, Pow};
 use malachite_nz::integer::Integer;
 use malachite_nz::natural::Natural;
+use smallvec::SmallVec;
 use zym_core::{Arena, BigArena, BigVal, Coeff8};
 use zym_poly::mpoly::MPoly;
 
@@ -1587,7 +1588,48 @@ fn zmap_to_mpoly(
 /// the factorization over `Q[[z]]` truncated at the total degree of `f`, lifted
 /// back to the original variables; subset recombination (the caller) turns
 /// these pieces into genuine factors.
+/// Runtime escape hatch for the A/B ledger (see [`hensel_lift_multivariate`]).
+fn flat_lift_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("ZYM_FLAT_LIFT")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+    })
+}
+
 pub fn hensel_lift_multivariate(
+    f: &MPoly,
+    main_var: usize,
+    alpha: &[Coeff8],
+    factors: &[MPoly],
+    l_targets: &[MPoly],
+    arena: &Arena,
+) -> Result<Vec<MPoly>, HliftError> {
+    let _stage = zym_core::timer("hensel.multivar");
+    // Single-word packings run on the flat `u64`-keyed representation, which
+    // avoids the per-monomial `Vec<u64>` keys and the `MPoly` round-trips of
+    // the generic shift/product code. Same algorithm, same checks.
+    // Runtime escape hatch for the A/B ledger: `ZYM_FLAT_LIFT=0` forces the
+    // general (sparse-map, `Coeff8`) lifter. Read once per process.
+    if flat_lift_enabled() {
+        match hensel_lift_multivariate_flat(f, main_var, alpha, factors, l_targets, arena) {
+            Some(flat) => {
+                zym_core::timer("hensel.flat.ok").map(drop);
+                return Ok(flat);
+            }
+            None => {
+                zym_core::timer("hensel.flat.fall").map(drop);
+            }
+        }
+    }
+    hensel_lift_multivariate_generic(f, main_var, alpha, factors, l_targets, arena)
+}
+
+/// General (sparse-map) implementation of [`hensel_lift_multivariate`]. It is
+/// both the fallback for inputs outside the flat map's domain and the
+/// differential reference the flat implementation is tested against.
+fn hensel_lift_multivariate_generic(
     f: &MPoly,
     main_var: usize,
     alpha: &[Coeff8],
@@ -1611,8 +1653,14 @@ pub fn hensel_lift_multivariate(
     if target_prod != a_norm {
         return Err(HliftError::NotCongruent);
     }
-    let f_shift = shift_nonmain(f, main_var, alpha, true, arena);
-    let f_map = mpoly_to_zmap(&f_shift, main_var, arena)?;
+    let f_shift = {
+        let _t = zym_core::timer("hensel.shift_in");
+        shift_nonmain(f, main_var, alpha, true, arena)
+    };
+    let f_map = {
+        let _t = zym_core::timer("hensel.zmap_in");
+        mpoly_to_zmap(&f_shift, main_var, arena)?
+    };
     let zero_key = vec![0u64; f_map.nz];
     // Shifted target leading coefficients and their values at alpha.
     let mut l_maps = Vec::with_capacity(l_targets.len());
@@ -1716,6 +1764,7 @@ pub fn hensel_lift_multivariate(
         inv.push(s);
     }
     let max_deg = f_map.max_total_degree();
+    let _lift_loop = zym_core::timer("hensel.lift_loop");
     let mut product = zmap_product(&lifted, max_deg, big);
     for k in 1..=max_deg {
         let e = zmap_sub(&f_map, &product, big);
@@ -1739,6 +1788,8 @@ pub fn hensel_lift_multivariate(
             product = zmap_product(&lifted, max_deg, big);
         }
     }
+    drop(_lift_loop);
+    let _stage_out = zym_core::timer("hensel.zmap_out");
     Ok(lifted
         .iter()
         .map(|m| {
@@ -1848,5 +1899,1051 @@ mod tests {
         assert!(hensel_lift_univariate_dense_u64(&prod, &[f.clone(), g.clone()], 3, 41).is_none());
         let lifted = hensel_lift_univariate_dense(&prod, &[f, g], 3, 41).expect("integer fallback");
         assert_eq!(lifted.len(), 2);
+    }
+}
+
+// ======================================================================
+// Flat single-word lift map with inline 128-bit coefficients
+// ======================================================================
+//
+// The generic `ZMap` keys monomials by `Vec<u64>` inside a `BTreeMap` and
+// stores coefficient vectors as `Vec<Coeff8>`; the flat profile attributed more
+// than 30% of the factorization cycles to the resulting allocator traffic.
+//
+// For single-word inputs the non-main exponent vector fits in a `u64`, so the
+// whole lift runs on a flat sorted `Vec<(u64, SmallVec)>`, and every
+// coefficient is an *inline* 128-bit value: no heap node per monomial, no
+// `Vec<u64>` key, and no `MPoly` round-trip inside the lift round.
+//
+// The Bezout constants of a non-monic lift are rational (e.g. the inverse of a
+// resultant), so a single `i128` cannot represent every coefficient exactly.
+// Coefficients are therefore stored as an exact rational with an inline `i128`
+// numerator and denominator (`Inline128`), which uses two machine words, needs
+// no `malachite::Integer`, and degenerates to plain integer arithmetic
+// (`d == 1`) on the common path. Every operation is `checked`; any overflow or
+// out-of-domain input makes the flat lifter return `None`, and the caller falls
+// back to the general lifter (which is exact for arbitrary integer sizes).
+//
+// The algorithm is identical to [`hensel_lift_multivariate`]: same target
+// check, same initial congruence, same Bezout inverses, same total-degree CRT
+// corrections and the same exact per-degree product.
+
+const FLAT_BITS: u32 = 16;
+const FLAT_MAX: u64 = (1 << FLAT_BITS) - 1;
+
+/// Exact rational with inline `i128` numerator and denominator (`d >= 1`,
+/// reduced). Used only for the one-time Bézout inverses; the lift maps
+/// themselves keep integer numerators with a single common denominator.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Inline128 {
+    n: i128,
+    d: i128,
+}
+
+impl Inline128 {
+    const ZERO: Inline128 = Inline128 { n: 0, d: 1 };
+    const ONE: Inline128 = Inline128 { n: 1, d: 1 };
+
+    #[inline]
+    fn int(n: i128) -> Self {
+        Inline128 { n, d: 1 }
+    }
+
+    #[inline]
+    fn is_zero(self) -> bool {
+        self.n == 0
+    }
+
+    fn reduce(n: i128, d: i128) -> Option<Self> {
+        if d == 0 {
+            return None;
+        }
+        let (mut n, mut d) = if d < 0 { (-n, -d) } else { (n, d) };
+        if d == 1 {
+            return Some(Inline128 { n, d });
+        }
+        let mut a = n.unsigned_abs();
+        let mut b = d.unsigned_abs();
+        while b != 0 {
+            let t = a % b;
+            a = b;
+            b = t;
+        }
+        let g = i128::try_from(a).ok()?;
+        if g > 1 {
+            n /= g;
+            d /= g;
+        }
+        Some(Inline128 { n, d })
+    }
+
+    #[inline]
+    fn add(self, o: Self) -> Option<Self> {
+        if self.d == 1 && o.d == 1 {
+            return Some(Inline128::int(self.n.checked_add(o.n)?));
+        }
+        let n = self
+            .n
+            .checked_mul(o.d)?
+            .checked_add(o.n.checked_mul(self.d)?)?;
+        let d = self.d.checked_mul(o.d)?;
+        Self::bounded(n, d)
+    }
+
+    #[inline]
+    fn sub(self, o: Self) -> Option<Self> {
+        if self.d == 1 && o.d == 1 {
+            return Some(Inline128::int(self.n.checked_sub(o.n)?));
+        }
+        let n = self
+            .n
+            .checked_mul(o.d)?
+            .checked_sub(o.n.checked_mul(self.d)?)?;
+        let d = self.d.checked_mul(o.d)?;
+        Self::bounded(n, d)
+    }
+
+    #[inline]
+    fn mul(self, o: Self) -> Option<Self> {
+        if self.d == 1 && o.d == 1 {
+            return Some(Inline128::int(self.n.checked_mul(o.n)?));
+        }
+        Self::bounded(self.n.checked_mul(o.n)?, self.d.checked_mul(o.d)?)
+    }
+
+    fn div(self, o: Self) -> Option<Self> {
+        if o.n == 0 {
+            return None;
+        }
+        // Exactness does not depend on reduction; keep the representation
+        // bounded.
+        Self::bounded(self.n.checked_mul(o.d)?, self.d.checked_mul(o.n)?)
+    }
+
+    /// Returns the value as-is while both parts stay below `2^60` (so a
+    /// product of two coefficients fits `i128`), and reduces otherwise. This
+    /// keeps the hot multiply/add paths free of the rational GCD while
+    /// bounding growth.
+    #[inline]
+    fn bounded(n: i128, d: i128) -> Option<Self> {
+        const LIMIT: u128 = 1 << 60;
+        if n.unsigned_abs() < LIMIT && d.unsigned_abs() < LIMIT {
+            let (n, d) = if d < 0 { (-n, -d) } else { (n, d) };
+            return Some(Inline128 { n, d });
+        }
+        Inline128::reduce(n, d)
+    }
+
+    /// Canonical reduced form (for comparisons).
+    #[inline]
+    fn canonical(self) -> Option<Self> {
+        if self.d == 1 {
+            Some(self)
+        } else {
+            Inline128::reduce(self.n, self.d)
+        }
+    }
+
+    #[inline]
+    fn neg(self) -> Self {
+        Inline128 {
+            n: -self.n,
+            d: self.d,
+        }
+    }
+}
+
+type FlatCoeffs = SmallVec<[Inline128; 8]>;
+
+/// Multivariate polynomial map for the flat lifter: key = the non-main
+/// exponents packed in 16-bit fields (variable order of `alpha`), value = the
+/// dense coefficients in the main variable as inline 128-bit rationals.
+#[derive(Clone, Debug)]
+struct FlatMap {
+    nz: usize,
+    terms: Vec<(u64, FlatCoeffs)>,
+}
+
+impl FlatMap {
+    fn new(nz: usize) -> Self {
+        Self {
+            nz,
+            terms: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn field(key: u64, i: usize) -> u64 {
+        (key >> (i as u32 * FLAT_BITS)) & FLAT_MAX
+    }
+
+    fn total(key: u64, nz: usize) -> u64 {
+        let mut t = 0u64;
+        for i in 0..nz {
+            t += Self::field(key, i);
+        }
+        t
+    }
+
+    fn max_total_deg(&self) -> u64 {
+        self.terms
+            .iter()
+            .map(|(k, _)| Self::total(*k, self.nz))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Sorts by key, merges equal keys coefficient-wise and drops zero rows.
+    fn normalize(&mut self) -> Option<()> {
+        if self.terms.is_empty() {
+            return Some(());
+        }
+        // Equal keys are merged below, so stability is irrelevant; the
+        // unstable sort avoids the stable sort's scratch allocation, which
+        // matters because every row carries a `SmallVec` of up to eight
+        // 128-bit coefficients.
+        self.terms.sort_unstable_by_key(|(k, _)| *k);
+        let mut out: Vec<(u64, FlatCoeffs)> = Vec::with_capacity(self.terms.len());
+        for (key, coeffs) in self.terms.drain(..) {
+            match out.last_mut() {
+                Some((prev_key, prev)) if *prev_key == key => {
+                    if prev.len() < coeffs.len() {
+                        prev.resize(coeffs.len(), Inline128::ZERO);
+                    }
+                    for (i, &c) in coeffs.iter().enumerate() {
+                        prev[i] = prev[i].add(c)?;
+                    }
+                }
+                _ => out.push((key, coeffs)),
+            }
+        }
+        for (_, coeffs) in out.iter_mut() {
+            while coeffs.last().map(|c| c.is_zero()).unwrap_or(false) {
+                coeffs.pop();
+            }
+        }
+        out.retain(|(_, coeffs)| !coeffs.is_empty());
+        self.terms = out;
+        Some(())
+    }
+
+    fn add_term(&mut self, key: u64, val: &[Inline128]) {
+        self.terms.push((key, FlatCoeffs::from_slice(val)));
+    }
+
+    fn get(&self, key: u64) -> Option<&FlatCoeffs> {
+        self.terms
+            .binary_search_by_key(&key, |(k, _)| *k)
+            .ok()
+            .map(|i| &self.terms[i].1)
+    }
+
+    /// Builds the map from an `MPoly`; `None` outside the flat domain.
+    fn from_mpoly(p: &MPoly, main: usize, big: &BigArena) -> Option<FlatMap> {
+        let nz = p.ctx.nvars - 1;
+        if nz == 0 || nz > 4 || p.is_empty() {
+            return None;
+        }
+        let mut out = FlatMap::new(nz);
+        let mut vars = vec![0u64; p.ctx.nvars];
+        for i in 0..p.len() {
+            p.ctx.unpack(p.exps_of(i), &mut vars);
+            let mut key = 0u64;
+            let mut field = 0u32;
+            for (j, &e) in vars.iter().enumerate() {
+                if j == main {
+                    continue;
+                }
+                if e > FLAT_MAX {
+                    return None;
+                }
+                key |= e << field;
+                field += FLAT_BITS;
+            }
+            let m = usize::try_from(vars[main]).ok()?;
+            if m >= 4096 {
+                return None;
+            }
+            let mut coeffs = FlatCoeffs::new();
+            coeffs.resize(m + 1, Inline128::ZERO);
+            coeffs[m] = inline_from_coeff(p.coeffs[i], big)?;
+            out.terms.push((key, coeffs));
+        }
+        out.normalize()?;
+        Some(out)
+    }
+
+    /// `x_i -> x_i + alpha` (`plus`) or `x_i - alpha`, on the keys.
+    fn shift_var(&self, i: usize, alpha: Inline128, plus: bool) -> Option<FlatMap> {
+        if alpha.is_zero() {
+            return Some(self.clone());
+        }
+        let a = if plus { alpha } else { alpha.neg() };
+        let shift = i as u32 * FLAT_BITS;
+        let mask = FLAT_MAX << shift;
+        let mut out = FlatMap::new(self.nz);
+        for (key, coeffs) in &self.terms {
+            let e = ((key >> shift) & FLAT_MAX) as usize;
+            let base = key & !mask;
+            let mut binom: i128 = 1;
+            for k in 0..=e {
+                let mut scale = Inline128::int(binom);
+                for _ in 0..(e - k) {
+                    scale = scale.mul(a)?;
+                }
+                if !scale.is_zero() {
+                    let nkey = base | ((k as u64) << shift);
+                    let mut scaled = FlatCoeffs::with_capacity(coeffs.len());
+                    for &c in coeffs.iter() {
+                        scaled.push(c.mul(scale)?);
+                    }
+                    out.terms.push((nkey, scaled));
+                }
+                binom = binom * (e - k) as i128 / (k as i128 + 1);
+            }
+        }
+        out.normalize()?;
+        Some(out)
+    }
+
+    /// Product truncated at total non-main degree `max_total`.
+    fn mul_trunc(&self, other: &FlatMap, max_total: u64) -> Option<FlatMap> {
+        let mut out = FlatMap::new(self.nz);
+        for (k1, v1) in &self.terms {
+            let t1 = Self::total(*k1, self.nz);
+            for (k2, v2) in &other.terms {
+                if t1 + Self::total(*k2, other.nz) > max_total {
+                    continue;
+                }
+                let mut key = 0u64;
+                for i in 0..self.nz {
+                    let s = Self::field(*k1, i).checked_add(Self::field(*k2, i))?;
+                    if s > FLAT_MAX {
+                        return None;
+                    }
+                    key |= s << (i as u32 * FLAT_BITS);
+                }
+                let mut coeffs = FlatCoeffs::new();
+                coeffs.resize(v1.len() + v2.len() - 1, Inline128::ZERO);
+                for (i, &x) in v1.iter().enumerate() {
+                    if x.is_zero() {
+                        continue;
+                    }
+                    for (j, &y) in v2.iter().enumerate() {
+                        coeffs[i + j] = coeffs[i + j].add(x.mul(y)?)?;
+                    }
+                }
+                while coeffs.last().map(|c| c.is_zero()).unwrap_or(false) {
+                    coeffs.pop();
+                }
+                if !coeffs.is_empty() {
+                    out.terms.push((key, coeffs));
+                }
+            }
+        }
+        out.normalize()?;
+        Some(out)
+    }
+
+    /// The slice of total non-main degree exactly `d`.
+    fn sub(&self, other: &FlatMap) -> Option<FlatMap> {
+        let mut out = self.clone();
+        for (key, coeffs) in &other.terms {
+            let mut neg = FlatCoeffs::with_capacity(coeffs.len());
+            for &c in coeffs.iter() {
+                neg.push(c.neg());
+            }
+            out.terms.push((*key, neg));
+        }
+        out.normalize()?;
+        Some(out)
+    }
+
+    fn is_zero(&self) -> bool {
+        self.terms.is_empty()
+    }
+
+    fn to_mpoly(&self, main: usize, ctx: &zym_poly::ctx::MPolyCtx, arena: &Arena) -> Option<MPoly> {
+        let big = &arena.base_big;
+        let mut out = MPoly::with_capacity(ctx.clone(), self.terms.len());
+        let mut vars = vec![0u64; ctx.nvars];
+        for (key, coeffs) in &self.terms {
+            let mut field = 0u32;
+            for j in 0..ctx.nvars {
+                if j == main {
+                    vars[j] = 0;
+                    continue;
+                }
+                vars[j] = (key >> field) & FLAT_MAX;
+                field += FLAT_BITS;
+            }
+            for (m, &c) in coeffs.iter().enumerate() {
+                if c.is_zero() {
+                    continue;
+                }
+                vars[main] = m as u64;
+                let c = c.canonical()?;
+                let coeff = Coeff8::from_rat_i128(c.n, c.d, big)?;
+                out.push_term(&ctx.pack(&vars), coeff);
+            }
+        }
+        out.normalize(arena);
+        Some(out)
+    }
+}
+
+/// Canonical (reduced) form of a coefficient vector, for comparisons.
+fn canonical_vec(v: &[Inline128]) -> Option<Vec<Inline128>> {
+    let mut out = Vec::with_capacity(v.len());
+    for &c in v {
+        out.push(c.canonical()?);
+    }
+    Some(rtrim(out))
+}
+
+/// Exact `Inline128` image of a coefficient (integer or rational).
+fn inline_from_coeff(c: Coeff8, big: &BigArena) -> Option<Inline128> {
+    if let Some(v) = c.as_small_int() {
+        return Some(Inline128::int(v as i128));
+    }
+    let v = c.to_bigval(big);
+    let n = i128::try_from(&v.num).ok()?;
+    let d = i128::try_from(&v.den).ok()?;
+    Inline128::reduce(n, d)
+}
+
+fn rtrim(mut a: Vec<Inline128>) -> Vec<Inline128> {
+    while a.last().map(|v| v.is_zero()).unwrap_or(false) {
+        a.pop();
+    }
+    a
+}
+
+fn rsub(a: &[Inline128], b: &[Inline128]) -> Option<Vec<Inline128>> {
+    let n = a.len().max(b.len());
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let x = a.get(i).copied().unwrap_or(Inline128::ZERO);
+        let y = b.get(i).copied().unwrap_or(Inline128::ZERO);
+        out.push(x.sub(y)?);
+    }
+    Some(rtrim(out))
+}
+
+fn rmul(a: &[Inline128], b: &[Inline128]) -> Option<Vec<Inline128>> {
+    if a.is_empty() || b.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut out = vec![Inline128::ZERO; a.len() + b.len() - 1];
+    for (i, &x) in a.iter().enumerate() {
+        if x.is_zero() {
+            continue;
+        }
+        for (j, &y) in b.iter().enumerate() {
+            out[i + j] = out[i + j].add(x.mul(y)?)?;
+        }
+    }
+    Some(rtrim(out))
+}
+
+/// Division with remainder over Q.
+fn rdivrem(a: &[Inline128], b: &[Inline128]) -> Option<(Vec<Inline128>, Vec<Inline128>)> {
+    let b = rtrim(b.to_vec());
+    let mut rem = rtrim(a.to_vec());
+    if b.is_empty() {
+        return None;
+    }
+    let db = b.len() - 1;
+    if rem.len() <= db {
+        return Some((Vec::new(), rem));
+    }
+    let lead = b[db];
+    let mut quot = vec![Inline128::ZERO; rem.len() - db];
+    while rem.len() > db {
+        let shift = rem.len() - 1 - db;
+        let f = rem[rem.len() - 1].div(lead)?;
+        quot[shift] = f;
+        for (i, &c) in b.iter().enumerate() {
+            rem[i + shift] = rem[i + shift].sub(f.mul(c)?)?;
+        }
+        rem = rtrim(rem);
+    }
+    Some((rtrim(quot), rem))
+}
+
+fn rmod(a: &[Inline128], b: &[Inline128]) -> Option<Vec<Inline128>> {
+    rdivrem(a, b).map(|(_, r)| r)
+}
+
+/// Extended Euclid over Q, normalised so the gcd is monic.
+fn regcd(
+    a: &[Inline128],
+    b: &[Inline128],
+) -> Option<(Vec<Inline128>, Vec<Inline128>, Vec<Inline128>)> {
+    let mut r0 = rtrim(a.to_vec());
+    let mut r1 = rtrim(b.to_vec());
+    let mut s0 = vec![Inline128::ONE];
+    let mut s1: Vec<Inline128> = Vec::new();
+    let mut t0: Vec<Inline128> = Vec::new();
+    let mut t1 = vec![Inline128::ONE];
+    let mut guard = 0usize;
+    while !r1.is_empty() {
+        let (q, r) = rdivrem(&r0, &r1)?;
+        r0 = r1;
+        r1 = r;
+        let qs1 = rmul(&q, &s1)?;
+        let s2 = rsub(&s0, &qs1)?;
+        s0 = s1;
+        s1 = s2;
+        let qt1 = rmul(&q, &t1)?;
+        let t2 = rsub(&t0, &qt1)?;
+        t0 = t1;
+        t1 = t2;
+        guard += 1;
+        if guard > 4096 {
+            return None;
+        }
+    }
+    let lead = r0.last().copied().unwrap_or(Inline128::ONE);
+    if lead.is_zero() {
+        return Some((r0, s0, t0));
+    }
+    let scale = Inline128::ONE.div(lead)?;
+    let scale_poly = |v: &[Inline128]| -> Option<Vec<Inline128>> {
+        let mut out = Vec::with_capacity(v.len());
+        for &c in v {
+            out.push(c.mul(scale)?);
+        }
+        Some(rtrim(out))
+    };
+    Some((scale_poly(&r0)?, scale_poly(&s0)?, scale_poly(&t0)?))
+}
+
+/// Flat-map implementation of [`hensel_lift_multivariate`]; `None` when the
+/// input is outside the flat domain or an arithmetic operation overflows, in
+/// which case the caller runs the general implementation.
+pub(crate) fn hensel_lift_multivariate_flat(
+    f: &MPoly,
+    main_var: usize,
+    alpha: &[Coeff8],
+    factors: &[MPoly],
+    l_targets: &[MPoly],
+    arena: &Arena,
+) -> Option<Vec<MPoly>> {
+    let big: &BigArena = &arena.base_big;
+    if factors.is_empty() || factors.len() != l_targets.len() {
+        return None;
+    }
+    if f.ctx.nvars < 2 || f.ctx.nvars > 5 {
+        return None;
+    }
+    for d in f.max_per_var() {
+        if d > FLAT_MAX {
+            return None;
+        }
+    }
+    for t in l_targets {
+        for d in t.max_per_var() {
+            if d > FLAT_MAX {
+                return None;
+            }
+        }
+    }
+    let a = crate::zpoly::lc_in_var(f, main_var, arena);
+    let mut target_prod = MPoly::one(&f.ctx);
+    for l in l_targets {
+        target_prod = zym_poly::mul_johnson(&target_prod, l, arena);
+        target_prod = target_prod.repack_to_fit(&f.ctx).unwrap_or(target_prod);
+    }
+    target_prod.normalize(arena);
+    let mut a_norm = a.clone();
+    a_norm.normalize(arena);
+    if target_prod != a_norm {
+        return None;
+    }
+    let mut f_map = FlatMap::from_mpoly(f, main_var, big)?;
+    let alpha128: Vec<Inline128> = alpha
+        .iter()
+        .map(|&c| inline_from_coeff(c, big).unwrap_or(Inline128::ZERO))
+        .collect();
+    let mut nz = 0usize;
+    for j in 0..f.ctx.nvars {
+        if j == main_var {
+            continue;
+        }
+        let al = alpha128.get(nz).copied().unwrap_or(Inline128::ZERO);
+        if !al.is_zero() {
+            f_map = f_map.shift_var(nz, al, true)?;
+        }
+        nz += 1;
+    }
+    let zero_key = 0u64;
+    // Shifted targets: each must be independent of the main variable.
+    let mut l_maps: Vec<FlatMap> = Vec::with_capacity(l_targets.len());
+    let mut l_values: Vec<Inline128> = Vec::with_capacity(l_targets.len());
+    for t in l_targets {
+        let mut m = FlatMap::from_mpoly(t, main_var, big)?;
+        let mut k = 0usize;
+        for j in 0..f.ctx.nvars {
+            if j == main_var {
+                continue;
+            }
+            let al = alpha128.get(k).copied().unwrap_or(Inline128::ZERO);
+            if !al.is_zero() {
+                m = m.shift_var(k, al, true)?;
+            }
+            k += 1;
+        }
+        if m.terms.iter().any(|(_, v)| v.len() != 1) {
+            return None;
+        }
+        let v = m
+            .get(zero_key)
+            .and_then(|d| d.first().copied())
+            .filter(|c| !c.is_zero())?;
+        l_values.push(v);
+        l_maps.push(m);
+    }
+    // Univariate factors, monic-normalised over Q.
+    let mut gs: Vec<Vec<Inline128>> = Vec::with_capacity(factors.len());
+    for g in factors {
+        let mut dense = vec![Inline128::ZERO; crate::zpoly::deg_in_var(g, main_var) as usize + 1];
+        let mut vars = vec![0u64; g.ctx.nvars];
+        for i in 0..g.len() {
+            g.ctx.unpack(g.exps_of(i), &mut vars);
+            for (j, &e) in vars.iter().enumerate() {
+                if j != main_var && e != 0 {
+                    return None;
+                }
+            }
+            dense[vars[main_var] as usize] = inline_from_coeff(g.coeffs[i], big)?;
+        }
+        let dense = rtrim(dense);
+        let lead = *dense.last()?;
+        if lead.is_zero() {
+            return None;
+        }
+        let mut monic = Vec::with_capacity(dense.len());
+        for c in dense {
+            monic.push(c.div(lead)?);
+        }
+        gs.push(rtrim(monic));
+    }
+    let total: usize = gs.iter().map(|g| g.len() - 1).sum();
+    let f_deg = f_map
+        .terms
+        .iter()
+        .map(|(_, v)| v.len() - 1)
+        .max()
+        .unwrap_or(0);
+    if total != f_deg {
+        return None;
+    }
+    // Initial factors G_i = L_i * g_i (in shifted coordinates).
+    let mut lifted: Vec<FlatMap> = Vec::with_capacity(gs.len());
+    for (i, g) in gs.iter().enumerate() {
+        let mut m = FlatMap::new(nz);
+        for (key, dense_l) in &l_maps[i].terms {
+            let s = dense_l[0];
+            if s.is_zero() {
+                continue;
+            }
+            let mut scaled = FlatCoeffs::with_capacity(g.len());
+            for &c in g.iter() {
+                scaled.push(c.mul(s)?);
+            }
+            m.add_term(*key, &scaled);
+        }
+        m.normalize()?;
+        lifted.push(m);
+    }
+    // Initial congruence at the specialization point.
+    let mut p0 = vec![Inline128::ONE];
+    for (i, g) in gs.iter().enumerate() {
+        let mut scaled = Vec::with_capacity(g.len());
+        for &c in g.iter() {
+            scaled.push(c.mul(l_values[i])?);
+        }
+        p0 = rmul(&p0, &scaled)?;
+    }
+    let right = f_map.get(zero_key).cloned().unwrap_or_default();
+    if canonical_vec(&p0)? != canonical_vec(&right)? {
+        return None;
+    }
+    // Univariate Bezout inverses over Q.
+    let r = gs.len();
+    let mut inv: Vec<Vec<Inline128>> = Vec::with_capacity(r);
+    for i in 0..r {
+        let mut u = vec![Inline128::ONE];
+        for (j, gj) in gs.iter().enumerate() {
+            if j != i {
+                u = rmul(&u, gj)?;
+            }
+        }
+        let mut scalar = Inline128::ONE;
+        for j in 0..r {
+            if j != i {
+                scalar = scalar.mul(l_values[j])?;
+            }
+        }
+        if scalar.is_zero() {
+            return None;
+        }
+        let mut au = Vec::with_capacity(u.len());
+        for &c in &u {
+            au.push(c.mul(scalar)?);
+        }
+        let au_mod = rmod(&au, &gs[i])?;
+        let (g0, s, _t) = regcd(&au_mod, &gs[i])?;
+        if g0.len() != 1 || g0[0].is_zero() {
+            return None;
+        }
+        let inv_g = Inline128::ONE.div(g0[0])?;
+        let mut scaled = Vec::with_capacity(s.len());
+        for &c in &s {
+            scaled.push(c.mul(inv_g)?);
+        }
+        inv.push(rmod(&scaled, &gs[i])?);
+    }
+    let max_deg = f_map.max_total_deg();
+    let mut product = {
+        let mut acc = lifted[0].clone();
+        for g in &lifted[1..] {
+            acc = acc.mul_trunc(g, max_deg)?;
+        }
+        acc
+    };
+    for k in 1..=max_deg {
+        let e = f_map.sub(&product)?;
+        let mut keys: Vec<u64> = Vec::new();
+        for (key, _) in &e.terms {
+            if FlatMap::total(*key, nz) == k && !keys.contains(key) {
+                keys.push(*key);
+            }
+        }
+        if keys.is_empty() {
+            continue;
+        }
+        let mut pending: Vec<Vec<(u64, FlatCoeffs)>> = vec![Vec::new(); r];
+        for key in keys {
+            let Some(evec) = e.get(key) else {
+                continue;
+            };
+            if evec.is_empty() {
+                continue;
+            }
+            for (i, inv_i) in inv.iter().enumerate() {
+                let prod = rmul(evec, inv_i)?;
+                let delta = rmod(&prod, &gs[i])?;
+                if delta.is_empty() {
+                    continue;
+                }
+                let mut row = FlatCoeffs::new();
+                row.extend(delta);
+                pending[i].push((key, row));
+            }
+        }
+        let mut any = false;
+        for (i, adds) in pending.into_iter().enumerate() {
+            if adds.is_empty() {
+                continue;
+            }
+            any = true;
+            for (key, delta) in adds {
+                lifted[i].add_term(key, &delta);
+            }
+            lifted[i].normalize()?;
+        }
+        if any {
+            let mut acc = lifted[0].clone();
+            for g in &lifted[1..] {
+                acc = acc.mul_trunc(g, max_deg)?;
+            }
+            product = acc;
+        }
+    }
+    // Final verification: the full product must reproduce the shifted input.
+    let product = {
+        let mut acc = lifted[0].clone();
+        for g in &lifted[1..] {
+            acc = acc.mul_trunc(g, max_deg)?;
+        }
+        acc
+    };
+    // Release-mode safeguard: the final product must reproduce the shifted
+    // input exactly, otherwise the caller runs the general lifter.
+    let residual = f_map.sub(&product)?;
+    if !residual.is_zero() {
+        return None;
+    }
+    // Back-substitution on the flat representation, then one MPoly per factor.
+    let mut out = Vec::with_capacity(lifted.len());
+    for m in &lifted {
+        let mut cur = m.clone();
+        let mut k = 0usize;
+        for j in 0..f.ctx.nvars {
+            if j == main_var {
+                continue;
+            }
+            let al = alpha128.get(k).copied().unwrap_or(Inline128::ZERO);
+            if !al.is_zero() {
+                cur = cur.shift_var(k, al, false)?;
+            }
+            k += 1;
+        }
+        out.push(cur.to_mpoly(main_var, &f.ctx, arena)?);
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod flat_lift_tests {
+    use super::*;
+    use zym_poly::ctx::MPolyCtx;
+    use zym_poly::Ordering;
+
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+
+        fn range(&mut self, lo: i64, hi: i64) -> i64 {
+            lo + (self.next() % (hi - lo + 1) as u64) as i64
+        }
+    }
+
+    fn terms_of(p: &MPoly) -> Vec<(Vec<u64>, i64)> {
+        let mut vars = vec![0u64; p.ctx.nvars];
+        let mut out = Vec::new();
+        for i in 0..p.len() {
+            p.ctx.unpack(p.exps_of(i), &mut vars);
+            out.push((vars.clone(), p.coeffs[i].as_small_int().unwrap_or(0)));
+        }
+        out.retain(|(_, c)| *c != 0);
+        out
+    }
+
+    /// Canonical form: only non-zero terms. The lifters may leave
+    /// zero-coefficient terms behind (their maps trim, but
+    /// `MPoly::normalize` only drops zero *pairs*), so comparisons must ignore
+    /// them.
+    fn canon(p: &MPoly, arena: &Arena) -> MPoly {
+        let big = &arena.base_big;
+        let mut out = MPoly::with_capacity(p.ctx.clone(), p.len());
+        for i in 0..p.len() {
+            if p.coeffs[i].is_zero(big) {
+                continue;
+            }
+            out.push_term(p.exps_of(i), p.coeffs[i]);
+        }
+        out.normalize(arena);
+        out
+    }
+
+    /// Random monic-in-`x` polynomial with `nvars` variables, degree `d` in `x`
+    /// and bounded exponents elsewhere.
+    fn random_monic(
+        ctx: &MPolyCtx,
+        arena: &Arena,
+        rng: &mut Lcg,
+        d: usize,
+        other_max: u64,
+        terms: usize,
+    ) -> MPoly {
+        let mut p = MPoly::zero(ctx);
+        let mut vars = vec![0u64; ctx.nvars];
+        for _ in 0..terms {
+            vars[0] = (rng.next() % d as u64) as u64;
+            for v in vars.iter_mut().skip(1) {
+                *v = rng.next() % (other_max + 1);
+            }
+            let c = rng.range(-4, 4);
+            if c != 0 {
+                p.push_term(
+                    &ctx.pack(&vars),
+                    Coeff8::from_i128(c as i128, &arena.base_big),
+                );
+            }
+        }
+        vars.iter_mut().for_each(|v| *v = 0);
+        vars[0] = d as u64;
+        p.push_term(&ctx.pack(&vars), Coeff8::ONE);
+        p.normalize(arena);
+        p
+    }
+
+    /// Specializes every non-main variable at `alpha` and returns the
+    /// univariate-in-`main` image.
+    fn specialize(p: &MPoly, main: usize, alpha: &[Coeff8], arena: &Arena) -> MPoly {
+        let big = &arena.base_big;
+        let d = crate::zpoly::deg_in_var(p, main) as usize;
+        let mut dense = vec![Coeff8::ZERO; d + 1];
+        let mut vars = vec![0u64; p.ctx.nvars];
+        for i in 0..p.len() {
+            p.ctx.unpack(p.exps_of(i), &mut vars);
+            let mut c = p.coeffs[i];
+            let mut k = 0usize;
+            for (j, &e) in vars.iter().enumerate() {
+                if j == main {
+                    continue;
+                }
+                let a = alpha[k];
+                k += 1;
+                for _ in 0..e {
+                    c = c.mul(a, big);
+                }
+            }
+            let m = vars[main] as usize;
+            dense[m] = dense[m].add(c, big);
+        }
+        let mut out = MPoly::with_capacity(p.ctx.clone(), dense.len());
+        let mut v = vec![0u64; p.ctx.nvars];
+        for (e, &c) in dense.iter().enumerate() {
+            if c.is_zero(big) {
+                continue;
+            }
+            v[main] = e as u64;
+            out.push_term(&p.ctx.pack(&v), c);
+            v[main] = 0;
+        }
+        out.normalize(arena);
+        out
+    }
+
+    fn squarefree_dense(coeffs: &[Coeff8], big: &BigArena) -> bool {
+        let Some(deg) = deg_coeff(coeffs) else {
+            return false;
+        };
+        if deg == 0 {
+            return false;
+        }
+        let mut deriv = Vec::with_capacity(deg);
+        for (k, &c) in coeffs.iter().enumerate().skip(1) {
+            deriv.push(c.mul(Coeff8::from_i128(k as i128, big), big));
+        }
+        let deriv = dtrim(deriv, big);
+        if deriv.is_empty() {
+            return false;
+        }
+        let (g, _s, _t) = egcd_coeff(coeffs, &deriv, big);
+        deg_coeff(&g) == Some(0)
+    }
+
+    /// Differential test on the production contract: every squarefree primitive
+    /// component of a random product is specialized, factored univariately, and
+    /// lifted with both implementations; the two must agree coefficient for
+    /// coefficient and reproduce the component.
+    fn differential(nvars: usize, cases: usize, other_max: u64, seed: u64) {
+        let arena = Arena::new(8);
+        let big = &arena.base_big;
+        let ctx = MPolyCtx::new(nvars, Ordering::Lex);
+        let mut rng = Lcg(seed);
+        let mut checked = 0usize;
+        let mut attempts = 0usize;
+        while checked < cases && attempts < cases * 40 {
+            attempts += 1;
+            let nfac = 2 + (rng.next() % 2) as usize;
+            let mut f = MPoly::one(&ctx);
+            for _ in 0..nfac {
+                let d = 1 + (rng.next() % 3) as usize;
+                let g = random_monic(&ctx, &arena, &mut rng, d, other_max, 3);
+                f = zym_poly::mul_johnson(&f, &g, &arena);
+            }
+            f.normalize(&arena);
+            // Production input: squarefree primitive components.
+            let sf = crate::factor::factor_squarefree(&f, &arena);
+            for (comp, _mult) in sf.factors {
+                let active = (0..nvars)
+                    .filter(|&j| crate::zpoly::deg_in_var(&comp, j) > 0)
+                    .count();
+                let d0 = crate::zpoly::deg_in_var(&comp, 0);
+                if active < 2 || d0 < 2 {
+                    continue;
+                }
+                let mut chosen = None;
+                'points: for attempt in 0..24usize {
+                    let alpha: Vec<Coeff8> = (0..nvars - 1)
+                        .map(|k| Coeff8::from_small_int_const(1 + ((attempt + k) % 5) as i64))
+                        .collect();
+                    let slice = specialize(&comp, 0, &alpha, &arena);
+                    let mut dense = vec![Coeff8::ZERO; d0 as usize + 1];
+                    let mut vars = vec![0u64; slice.ctx.nvars];
+                    for i in 0..slice.len() {
+                        slice.ctx.unpack(slice.exps_of(i), &mut vars);
+                        dense[vars[0] as usize] = slice.coeffs[i];
+                    }
+                    let dense = dtrim(dense, big);
+                    if dense.len() != d0 as usize + 1 || !squarefree_dense(&dense, big) {
+                        continue;
+                    }
+                    let fac = crate::factor_z::factor_univariate_z(&slice, 0, &arena);
+                    if !fac.unit.is_one(big) {
+                        continue;
+                    }
+                    let mut gs = Vec::new();
+                    for (g, m) in &fac.factors {
+                        if *m != 1 {
+                            continue 'points;
+                        }
+                        gs.push(g.clone());
+                    }
+                    if gs.len() < 2 {
+                        continue;
+                    }
+                    chosen = Some((alpha, gs));
+                    break;
+                }
+                let Some((alpha, gs)) = chosen else {
+                    continue;
+                };
+                let ones: Vec<MPoly> = vec![MPoly::one(&ctx); gs.len()];
+                let generic =
+                    hensel_lift_multivariate_generic(&comp, 0, &alpha, &gs, &ones, &arena)
+                        .expect("generic lift");
+                // A decline is a legitimate outcome: the caller then runs the
+                // general lifter. Only successes are compared.
+                let Some(flat) =
+                    hensel_lift_multivariate_flat(&comp, 0, &alpha, &gs, &ones, &arena)
+                else {
+                    continue;
+                };
+                assert_eq!(generic.len(), flat.len(), "factor count");
+                let mut a: Vec<Vec<(Vec<u64>, i64)>> = generic
+                    .iter()
+                    .map(|p| terms_of(&canon(p, &arena)))
+                    .collect();
+                let mut b: Vec<Vec<(Vec<u64>, i64)>> =
+                    flat.iter().map(|p| terms_of(&canon(p, &arena))).collect();
+                a.sort();
+                b.sort();
+                assert_eq!(a, b, "flat and generic lift disagree (case {checked})");
+                // Note: the lifter's contract is a set of *truncated* pieces
+                // for the caller's subset recombination (see the doc comment
+                // on `hensel_lift_multivariate`), not a reconstruction of the
+                // input; exact factorization is covered by the factor tests.
+                checked += 1;
+            }
+        }
+        assert!(
+            checked >= cases * 9 / 10,
+            "only {checked}/{cases} usable cases"
+        );
+    }
+
+    #[test]
+    fn flat_lift_matches_generic_two_variable() {
+        differential(2, 100, 3, 0xF1A7_0002);
+    }
+
+    #[test]
+    fn flat_lift_matches_generic_three_and_four_variable() {
+        differential(3, 30, 2, 0xF1A7_0003);
+        differential(4, 30, 2, 0xF1A7_0004);
     }
 }

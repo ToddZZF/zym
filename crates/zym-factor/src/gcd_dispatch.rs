@@ -28,6 +28,7 @@ pub enum GcdAlgorithm {
     Univariate,
     MissingVariable,
     Heuristic,
+    DenseBivariate,
     Brown,
     Zippel,
 }
@@ -217,7 +218,20 @@ fn gcd_impl(a: &MPoly, b: &MPoly, arena: &Arena, forced: Option<GcdAlgorithm>) -
         }
     }
 
-    // Stage 6: integer heuristic (Char–Geddes–Gonnet) fast path, then the
+    // Stage 6: certified dense bivariate gcd. Exactly two active variables is
+    // the regime of coefficient GCDs inside `content_var` and of the squarefree
+    // step; the dense path is certified by exact division of both operands, so
+    // a success is the full gcd.
+    if forced.is_none() {
+        if let Some(g) = crate::bgcd::try_bivariate_gcd(&ap, &bp, arena) {
+            return GcdOutcome {
+                gcd: g,
+                algorithm: GcdAlgorithm::DenseBivariate,
+                info: None,
+            };
+        }
+    }
+    // Stage 7: integer heuristic (Char–Geddes–Gonnet) fast path, then the
     // modular algorithms. A forced Brown/Zippel call skips the heuristic.
     if forced.is_none() {
         if let Some(g) = crate::heuristic::gcd_heuristic_z(&ap, &bp, arena) {

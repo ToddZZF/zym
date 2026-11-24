@@ -1,0 +1,18 @@
+# Step 3 A/B: stack-backed small-polynomial `divides` + evaluation-point filter
+#   (with incrementally carried candidate values) in `RecSearch`.
+# Metric: whole-process retired instructions, 3 runs, fresh process each.
+# Gate: `cargo test -p zym-poly -p zym-factor -p zym-rules --release` -> 30 ok,
+#   plus `small_divides_matches_general_path` (500 random divisible and
+#   non-divisible pairs, fast path vs `divides_packed`, quotients compared).
+#
+# pair                          before Step 3     after Step 3
+# factor_mpoly/trivar_lcc        7,425,270        7,420,032..7,450,596
+# factor_mpoly/bivar_deg6       10,695,851       10,353,642..10,373,071   -3.2%
+# rules_factor_expr/xy_sq_diff   8,038,448        8,037,048..8,093,670
+# rules_factor_expr/x12_minus_1  9,488,092        9,506,609..9,513,172
+# four-pair sum                 35,660,000        35,327,000          -0.9%
+#
+# The small-polynomial path covers `n_terms(b) <= 32`, `n_terms(a) <= 64`,
+# single-word exponents and inline-i64 coefficients; it returns
+# `NotDivisible` on a monomial/coefficient mismatch (no fallback work) and
+# `OutOfDomain` on overflow/non-inline coefficients (general path decides).

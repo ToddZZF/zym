@@ -928,13 +928,17 @@ fn next_pow2(mut n: usize) -> usize {
         return 1;
     }
     n -= 1;
-    n |= n >> 1;
-    n |= n >> 2;
-    n |= n >> 4;
-    n |= n >> 8;
-    n |= n >> 16;
-    n |= n >> 32;
-    n + 1
+    // Spread the highest set bit through all lower bits in a `u64` so the
+    // sequence compiles on 32-bit targets (where `usize >> 32` is an
+    // arithmetic-overflow error) as well.
+    let mut v = n as u64;
+    v |= v >> 1;
+    v |= v >> 2;
+    v |= v >> 4;
+    v |= v >> 8;
+    v |= v >> 16;
+    v |= v >> 32;
+    (v as usize) + 1
 }
 
 /// Univariate convolution over a 30-bit NTT prime.

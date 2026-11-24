@@ -1,0 +1,8 @@
+# Final-build A/B (shipped tree: mandated main-variable score + flat inline-i128 lift + deflated-quadratic recursion).
+# Metric: whole-process retired instructions, 3 fresh processes.
+factor_mpoly {"variant":"trivar_lcc","p":0}    11642288 11588442 11620813 min_ms=0.1283 unit=1;n_factors=3;sig=1:1,2:1,2:1;evals=-16,10,45
+factor_mpoly {"variant":"bivar_deg6","p":0}    10132875 10131864 10134692 min_ms=0.0955 unit=1;n_factors=3;sig=1:1,1:2,2:1;evals=2,16,33
+rules_factor_expr {"variant":"xy_squared_diff","p":0} 6727415 6770710 6725013 min_ms=0.0240 n_factors=2;sig=1:1,1:2;val=-25;terms=1
+rules_factor_expr {"variant":"x12_minus_1","p":0} 8642820 8632680 8647794 min_ms=0.0389 n_factors=6;sig=1:1,1:1,2:1,2:1,2:1,4:1;val=4095;terms=1
+# Degree-first control: item-logs/control-degree-first.summary.tsv
+# Flat-lift off (ZYM_FLAT_LIFT=0): 17,004,358 / 11,440,346

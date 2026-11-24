@@ -19,6 +19,7 @@
 //! * [`hensel`] — two-factor and multi-factor Hensel lifting.
 //! * [`roots`] — factorization-backed exact/numerical roots.
 
+mod bgcd;
 pub mod brown;
 mod dense_mod;
 pub mod factor;
@@ -29,6 +30,8 @@ pub mod gcd_dispatch;
 pub mod gcd_info;
 pub mod hensel;
 pub mod heuristic;
+mod modular_factor;
+mod nmod_lift;
 pub mod nmod_ops;
 pub mod roots;
 pub mod zippel;

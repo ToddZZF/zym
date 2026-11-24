@@ -1,0 +1,17 @@
+# Post-zv3 baseline profile (Phase 5B.4, step 1 deliverable)
+# Host: WSL2 Linux 6.18.58.1, AMD Ryzen 7 8845H; load average 1.8-2.8 during capture.
+# Metric: whole-process retired instructions (`perf stat -e instructions`), 3 runs.
+#   factor_mpoly    trivar_lcc       12,963,597 / 12,968,204 / 13,170,000  (zv3 min_ms 0.1588..0.1619)
+#   factor_mpoly    bivar_deg6       12,311,360 / 12,351,654 / 12,382,849  (zv3 min_ms 0.1333..0.1388)
+#   rules_factor_expr xy_squared_diff 7,792,534 / 7,813,986 / 7,802,410   (zv3 min_ms 0.0342..0.0361)
+#   rules_factor_expr x12_minus_1     9,357,840 / 9,350,789 / 9,361,683   (zv3 min_ms 0.0442..0.0474)
+# Stage shares (ZYM_STAGE_TRACE=1; inclusive wall time, so parents contain children):
+#   trivar_lcc:  fsf 38.5% | component 58.6% | lcc 43.9% | hensel 26.8% (shift_in 9.3 + zmap_out 6.7
+#                + lift_loop 4.7 + zmap_in 0.5) | divides 18.5% | univar 6.4% | assign 2.3% | recomb 2.7%
+#   bivar_deg6:  monic 58.2% | fsf 32.7% (gcd 20.3%) | hensel 30.8% (zmap_out 7.9) | divides 19.3%
+#   xy_squared_diff (via factor_expr): factor_expr 60%: impl 52% (expand 9.5%, from_dag 6.3%,
+#                factor 36%), copy_in 3.1%, copy_out 2.6%, emit 1.9%; squarefree gcd 12.6-22.7%
+#   x12_minus_1 (via factor_expr): factor_univariate_z 31-42% (dense univariate path),
+#                emit 4.6%, copy_out 4.1%, expand 2.9-6.0%, from_dag 1.4%
+# perf flat profile (100 kHz, 500x reps): allocator/memmove 30%+ on both factor_mpoly fixtures,
+#   MPoly::divides 6-7%, max_per_var_into 3%, SmallVec clone 2-3%, Coeff8::from_rat_i128 3%.

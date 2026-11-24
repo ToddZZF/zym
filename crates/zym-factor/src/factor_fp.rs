@@ -129,7 +129,72 @@ fn divrem(a: &[u64], b: &[u64], m: Nmod) -> Option<(Vec<u64>, Vec<u64>)> {
 }
 
 fn rem(a: &[u64], b: &[u64], m: Nmod) -> Vec<u64> {
-    divrem(a, b, m).map(|(_, r)| r).unwrap_or_default()
+    // Remainder-only variant of `divrem`: the quotient vector and its writes
+    // are dead weight on the `powmod`/EDF hot path, which is where this is
+    // called millions of times.
+    let b = trim(b.to_vec());
+    if b.is_empty() {
+        return Vec::new();
+    }
+    let mut r = trim(a.to_vec());
+    let db = b.len() - 1;
+    if r.len() <= db {
+        return r;
+    }
+    let Some(inv) = m.inv(b[db]) else {
+        return Vec::new();
+    };
+    let shoup: Vec<u64> = b.iter().map(|&c| m.precompute_shoup(c)).collect();
+    while r.len() > db {
+        let shift = r.len() - 1 - db;
+        let f = m.mul(r[r.len() - 1], inv);
+        if f != 0 {
+            for (i, &c) in b.iter().enumerate() {
+                let p = m.mul_shoup(f, c, shoup[i]);
+                r[i + shift] = m.sub(r[i + shift], p);
+            }
+        }
+        r = trim(r);
+    }
+    r
+}
+
+/// Remainder modulo a fixed divisor whose Shoup table was precomputed once.
+/// `powmod`/DDF/EDF divide by the same modulus dozens of times, so rebuilding
+/// the table on every call was pure overhead.
+struct RemPre {
+    inv: u64,
+    shoup: Vec<u64>,
+}
+
+fn rem_pre(a: &[u64], b: &[u64], pre: &RemPre, m: Nmod) -> Vec<u64> {
+    let db = b.len() - 1;
+    let mut r = trim(a.to_vec());
+    if r.len() <= db {
+        return r;
+    }
+    while r.len() > db {
+        let shift = r.len() - 1 - db;
+        let f = m.mul(r[r.len() - 1], pre.inv);
+        if f != 0 {
+            for (i, &c) in b.iter().enumerate() {
+                let p = m.mul_shoup(f, c, pre.shoup[i]);
+                r[i + shift] = m.sub(r[i + shift], p);
+            }
+        }
+        r = trim(r);
+    }
+    r
+}
+
+fn rem_pre_new(b: &[u64], m: Nmod) -> Option<RemPre> {
+    let b = trim(b.to_vec());
+    if b.is_empty() {
+        return None;
+    }
+    let inv = m.inv(*b.last()?)?;
+    let shoup: Vec<u64> = b.iter().map(|&c| m.precompute_shoup(c)).collect();
+    Some(RemPre { inv, shoup })
 }
 
 fn monic(a: Vec<u64>, m: Nmod) -> Vec<u64> {
@@ -176,16 +241,20 @@ pub(crate) fn mulmod(a: &[u64], b: &[u64], modulus: &[u64], m: Nmod) -> Vec<u64>
 
 /// `base^exp mod modulus` for a word exponent.
 pub(crate) fn powmod(base: &[u64], exp: u64, modulus: &[u64], m: Nmod) -> Vec<u64> {
+    let modulus = trim(modulus.to_vec());
+    let Some(pre) = rem_pre_new(&modulus, m) else {
+        return Vec::new();
+    };
     let mut result = vec![1u64];
-    let mut b = rem(base, modulus, m);
+    let mut b = rem_pre(base, &modulus, &pre, m);
     let mut e = exp;
     while e > 0 {
         if e & 1 == 1 {
-            result = mulmod(&result, &b, modulus, m);
+            result = rem_pre(&mul(&result, &b, m), &modulus, &pre, m);
         }
         e >>= 1;
         if e > 0 {
-            b = mulmod(&b, &b, modulus, m);
+            b = rem_pre(&mul(&b, &b, m), &modulus, &pre, m);
         }
     }
     result

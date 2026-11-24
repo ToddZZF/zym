@@ -21,6 +21,7 @@ pub mod intern;
 pub mod node;
 pub mod parallel;
 pub mod primes;
+pub mod stage;
 pub mod symbol;
 pub mod visitor;
 
@@ -42,6 +43,7 @@ pub use node::{
     RelOp, SetOp, SpecialId, MAX_FLAT_ARITY, WIDE_ARITY,
 };
 pub use parallel::{for_each, map};
+pub use stage::{dump_stage_trace, timer, StageTimer};
 pub use symbol::{FunctionId, SymbolAttributes, SymbolData, SymbolId, SymbolTable};
 pub use visitor::{VisitError, MAX_EXPR_DEPTH};
 

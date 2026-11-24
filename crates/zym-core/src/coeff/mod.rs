@@ -236,6 +236,11 @@ impl Coeff8 {
         if num == 0 {
             return Some(Self::ZERO);
         }
+        if den == 1 {
+            // The lift converts integral coefficients through this path; skip
+            // the gcd when the denominator is already one.
+            return Some(Self::from_i128(num, big));
+        }
         let g = gcd_u128(num.unsigned_abs(), den as u128);
         if g > 1 {
             num /= g as i128;

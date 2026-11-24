@@ -1,0 +1,18 @@
+# Step 5 A/B (final tree, post allocation pass): certified dense bivariate gcd + product/power
+#   distribution in factor_expr + shared Arc ctx tables + stack-backed multi-word divides +
+#   allocation-free degree queries / stack max_per_var / rational den==1 fast path.
+# Metric: whole-process retired instructions (perf stat -e instructions), 3 fresh processes.
+# Gate: cargo test -p zym-poly -p zym-factor -p zym-rules --release + debug -> all ok.
+
+factor_mpoly           trivar_lcc      9501079 9496645 9511224 "min_ms":0.086782
+factor_mpoly           bivar_deg6      7161042 7137967 7143722 "min_ms":0.051245
+rules_factor_expr      xy_squared_diff 4526543 4508833 4523261 "min_ms":0.008375
+rules_factor_expr      x12_minus_1     8035124 8093819 8084940 "min_ms":0.035206
+
+# Controls on the same tree.
+ZYM_BGCD=0 factor_mpoly           trivar_lcc      9486105 9514764 9509907 
+ZYM_FLAT_LIFT=0 factor_mpoly           trivar_lcc      12048037 12013901 12023072 
+ZYM_BGCD=0 factor_mpoly           bivar_deg6      7377901 7393944 7357473 
+ZYM_FLAT_LIFT=0 factor_mpoly           bivar_deg6      7610841 7613530 7640884 
+
+# Step-4 shipped build: 11,588,442 / 10,131,864 / 6,727,415 / 8,642,820

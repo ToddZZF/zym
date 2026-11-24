@@ -1,0 +1,4 @@
+# control-degree-first (final tree): fresh-process min-of-5, interleaved default/control
+case	params	control_ms	default_ms	symbolica_ms	r_control	r_default
+factor_mpoly	{"variant":"bivar_deg6","p":0}	0.051726	0.050964	0.035466	1.4585	1.4370
+factor_mpoly	{"variant":"trivar_lcc","p":0}	0.033322	0.086000	0.017262	1.9304	4.9820

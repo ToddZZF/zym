@@ -1,0 +1,33 @@
+# Step 2 A/B: flat `u64`-keyed lift map with inline 128-bit coefficients
+#   (`Inline128`: exact rational with an i128 numerator and denominator, the
+#   d == 1 integer path inline and lazy bounded reduction) and direct binomial
+#   shifts on the keys.
+#
+# Metric: whole-process retired instructions, 3 fresh processes, same binary
+#   with `ZYM_FLAT_LIFT=1` (default) vs `ZYM_FLAT_LIFT=0` (the general
+#   `BTreeMap<Vec<u64>, Vec<Coeff8>>` lifter this step replaces).
+# Gate: `cargo test -p zym-poly -p zym-factor -p zym-rules --release` -> 30 ok,
+#   including the 100-case two-variable and 60-case three/four-variable
+#   flat-vs-generic differential tests.
+#
+# pair                          generic lifter    flat inline-i128    delta
+# factor_mpoly/trivar_lcc       17,004,358        12,008,490          -29.4%
+# factor_mpoly/bivar_deg6       11,440,346        10,223,855          -10.6%
+# rules_factor_expr/xy_sq_diff   6,731,000         6,731,000            0.0%
+# rules_factor_expr/x12_minus_1  8,622,000         8,622,000            0.0%
+#
+# `xy_squared_diff` and `x12_minus_1` do not invoke the multivariate lifter at
+# all (`ZYM_STAGE_TRACE=1` shows zero `hensel.multivar` calls: both fixtures
+# factor into linear components / univariate factors), so the lift
+# representation cannot change them; their rows are the unchanged reference.
+# `hensel.flat.ok` / `hensel.flat.fall` counters show 3/3 uses and zero
+# fallbacks on both factor_mpoly fixtures.
+#
+# Representation notes: a single i128 cannot carry the lift's coefficients
+# exactly because the Bezout constants of a non-monic lift are rational (the
+# inverse of a resultant), so the denominator is carried inline next to the
+# numerator. Lazy bounded reduction (reduce only past 2^60) was measured and
+# does *not* change these numbers: the rational GCD was not the cost, the
+# coefficient footprint is. The step's win is the flat map and the direct
+# shifts (no per-monomial Vec<u64> keys, no MPoly round-trips), and it is
+# measured against the implementation it replaces.

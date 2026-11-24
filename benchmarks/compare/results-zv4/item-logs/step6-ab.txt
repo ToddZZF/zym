@@ -1,0 +1,13 @@
+# Step 6 A/B (final tree): single-prime modular factorization route (whole-polynomial entry,
+#   in-place flat-map normalize, precomputed shift inverses) + adaptive working width +
+#   integral clear/content fast paths + bgcd gcd stage + F_p rem/powmod Shoup reuse.
+# Metric: whole-process retired instructions (perf stat -e instructions), 3 fresh processes.
+# Gate: cargo test -p zym-poly -p zym-factor -p zym-rules --release + debug -> all ok.
+
+factor_mpoly           trivar_lcc      5706575 5717848 5696452 
+factor_mpoly           bivar_deg6      6793483 6822670 6819631 
+rules_factor_expr      xy_squared_diff 4589064 4587747 4612873 
+rules_factor_expr      x12_minus_1     7970766 7989217 7986842 
+# Modular route off:
+9088128 9106544 9147614 
+# Step-5 build: 9,501,000 / 7,141,000 / 4,525,000 / 8,044,000

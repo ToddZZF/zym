@@ -1644,6 +1644,7 @@ dependencies = [
  "malachite-base",
  "malachite-nz",
  "rayon",
+ "smallvec",
  "zym-core",
  "zym-poly",
 ]

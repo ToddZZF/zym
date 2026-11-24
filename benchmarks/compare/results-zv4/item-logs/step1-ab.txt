@@ -1,0 +1,31 @@
+# Step 1 A/B: modular squarefree certificate + the objective-specified
+#   main-variable score (lc_term_count, lc_total_deg, deg_in_var) ascending +
+#   homogeneous dehomogenization + quadratic-split scan.
+#
+# Metric: whole-process retired instructions (`perf stat -e instructions`),
+#   fresh process per run, `--only-case <fam> --only-param <json> --tag zym-1t`.
+# Gate: `cargo test -p zym-poly -p zym-factor -p zym-rules --release` -> 30 ok.
+#
+# States (same tree; the lift representation is selected by `ZYM_FLAT_LIFT`):
+#   zv3 baseline (pre-sprint binary)          12,963,597 / 12,311,360 / 7,792,534 / 9,357,840
+#   Step 1 + generic BTreeMap lift            17,004,358 / 11,440,346 / 6,731,000 / 8,622,000
+#   Step 1 + Step 2 (flat inline-i128)        12,008,490 / 10,223,855 / 6,731,000 / 8,622,000
+#   degree-first control + flat i128           7,453,980 / 10,190,000 / 6,731,000 / 8,622,000
+#
+# The objective's order picks z (lc = -y: 1 term, lc degree 1, deg_z 4) over
+# x (lc = 2y(y+z-2): 3 terms, lc degree 2, deg_x 3), which raises the lift
+# degree from 3 to 4 and turns the univariate specialization from a cubic into
+# a quartic. That enlargement is why the order is only affordable together with
+# Step 2's flat lifter: with the generic lifter the same order costs 17.0M,
+# with the flat inline-i128 lifter 12.0M.
+#
+# Enabling fixes required by the order (all general, all in this step):
+#  * `assign_lcc_targets` now places a unit of -1: with lc(f) = -y the targets'
+#    product must carry the sign, and the old code only enumerated placements
+#    for |unit| > 1, so every assignment failed (2044 retries).
+#  * the specialization's content is checked before the squarefree test and the
+#    univariate factorization (a content != 1 image cannot satisfy the
+#    assignment); moving it ahead of the F_p gcd cut 6.6% from trivar_lcc.
+#  * the LCC path re-checks irreducibility by recursing, with a sound shortcut
+#    (primitive in a variable where it is linear => irreducible) and a guard
+#    against re-entering the input itself.

@@ -1,0 +1,39 @@
+########## trivar_lcc
+stage                                            total_ms      calls   us/call     share
+fmp.entry                                           0.708         10    70.826     97.1%
+fmp.component                                       0.630          5   126.099     86.4%
+fmp.lcc                                             0.516          5   103.236     70.8%
+fmp.lcc.hensel                                      0.283          5    56.673     38.8%
+hensel.multivar                                     0.279          5    55.770     38.2%
+fmp.lcc.univar                                      0.050          5    10.016      6.9%
+factor_univariate_z                                 0.046          5     9.135      6.3%
+fz.dense_path                                       0.045          5     9.065      6.2%
+fmp.lcc.assign                                      0.039          5     7.862      5.4%
+fmp.squarefree                                      0.038          5     7.612      5.2%
+divides                                             0.038         80     0.469      5.1%
+########## bivar_deg6
+stage                                            total_ms      calls   us/call     share
+fmp.entry                                           0.397          5    79.484     94.3%
+fmp.component                                       0.228         10    22.764     54.0%
+fmp.monic                                           0.180         10    18.024     42.8%
+fmp.squarefree                                      0.148          5    29.595     35.1%
+fsf                                                 0.144          5    28.787     34.1%
+hensel.multivar                                     0.086          5    17.232     20.4%
+fsf.gcd                                             0.062          5    12.377     14.7%
+divides                                             0.038         60     0.637      9.1%
+factor_univariate_z                                 0.035         10     3.499      8.3%
+fz.dense_path                                       0.034         10     3.449      8.2%
+fsf.cert                                            0.012          5     2.359      2.8%
+########## xy_squared_diff
+stage                                            total_ms      calls   us/call     share
+fe.impl                                             0.373         33    11.289     89.6%
+fe.factor                                           0.172         17    10.106     41.3%
+factor_univariate_z                                 0.105          1   105.115     25.3%
+fz.dense_path                                       0.105          1   105.055     25.3%
+fz.lift                                             0.038          1    37.951      9.1%
+fmp.entry                                           0.036         16     2.272      8.7%
+fe.from_dag                                         0.030         17     1.736      7.1%
+fe.emit                                             0.023         17     1.326      5.4%
+fmp.component                                       0.015         16     0.948      3.6%
+fmp.squarefree                                      0.014         16     0.897      3.5%
+fz.scout                                            0.014          1    14.217      3.4%

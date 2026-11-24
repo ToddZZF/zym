@@ -520,3 +520,191 @@ fn random_quadratics_round_trip() {
         }
     }
 }
+
+// ----------------------------------------------------------------------
+// Homogeneous inputs (dehomogenization path) and the squarefree certificate
+// ----------------------------------------------------------------------
+
+fn poly_terms(arena: &Arena, nvars: usize, terms: &[(&[u64], i128)]) -> MPoly {
+    let ctx = zym_poly::ctx::MPolyCtx::new(nvars, Ordering::Lex);
+    let mut p = MPoly::zero(&ctx);
+    for (exps, c) in terms {
+        p.push_term(&ctx.pack(exps), Coeff8::from_i128(*c, &arena.base_big));
+    }
+    p.normalize(arena);
+    p
+}
+
+fn mul_many(arena: &Arena, parts: &[MPoly]) -> MPoly {
+    let mut acc = MPoly::one(&parts[0].ctx);
+    for p in parts {
+        acc = zym_poly::mul_johnson(&acc, p, arena);
+    }
+    acc
+}
+
+/// Every returned factor must be irreducible: re-factoring it yields exactly
+/// one factor with multiplicity one.
+fn assert_irreducible_factors(arena: &Arena, fac: &Factorization) {
+    for (f, _) in &fac.factors {
+        let again = zym_factor::factor_multivariate_z(f, arena);
+        let total: u32 = again.factors.iter().map(|(_, e)| *e).sum();
+        assert_eq!(
+            (again.factors.len(), total),
+            (1, 1),
+            "factor {f:?} is reducible: {again:?}"
+        );
+    }
+}
+
+#[test]
+fn homogeneous_two_variable_products() {
+    let arena = Arena::new(8);
+    // (x + y)(x - y) = x^2 - y^2
+    let a = poly_terms(&arena, 2, &[(&[1, 0], 1), (&[0, 1], 1)]);
+    let b = poly_terms(&arena, 2, &[(&[1, 0], 1), (&[0, 1], -1)]);
+    let f = mul_many(&arena, &[a, b]);
+    let fac = zym_factor::factor_multivariate_z(&f, &arena);
+    assert!(reconstruct(&arena, &fac, &f));
+    assert_eq!(fac.factors.len(), 2, "{fac:?}");
+    assert_irreducible_factors(&arena, &fac);
+
+    // Non-monic and repeated: (2x + y)^2 (x + 3y).
+    let a = poly_terms(&arena, 2, &[(&[1, 0], 2), (&[0, 1], 1)]);
+    let b = poly_terms(&arena, 2, &[(&[1, 0], 1), (&[0, 1], 3)]);
+    let a2 = zym_poly::mul_johnson(&a, &a, &arena);
+    let f = mul_many(&arena, &[a2, b]);
+    let fac = zym_factor::factor_multivariate_z(&f, &arena);
+    assert!(reconstruct(&arena, &fac, &f));
+    assert_eq!(fac.factors.len(), 2, "{fac:?}");
+    assert_eq!(fac.factors.iter().map(|(_, m)| *m).sum::<u32>(), 3);
+    assert_irreducible_factors(&arena, &fac);
+
+    // Homogeneous quartic: (x^2 + y^2)(x^2 - 2 y^2).
+    let a = poly_terms(&arena, 2, &[(&[2, 0], 1), (&[0, 2], 1)]);
+    let b = poly_terms(&arena, 2, &[(&[2, 0], 1), (&[0, 2], -2)]);
+    let f = mul_many(&arena, &[a, b]);
+    let fac = zym_factor::factor_multivariate_z(&f, &arena);
+    assert!(reconstruct(&arena, &fac, &f));
+    assert_eq!(fac.factors.len(), 2, "{fac:?}");
+    assert_irreducible_factors(&arena, &fac);
+}
+
+#[test]
+fn homogeneous_three_variable_products() {
+    let arena = Arena::new(8);
+    // (x + y + z)(x + 2y - z)(2x - y + z).
+    let a = poly_terms(
+        &arena,
+        3,
+        &[(&[1, 0, 0], 1), (&[0, 1, 0], 1), (&[0, 0, 1], 1)],
+    );
+    let b = poly_terms(
+        &arena,
+        3,
+        &[(&[1, 0, 0], 1), (&[0, 1, 0], 2), (&[0, 0, 1], -1)],
+    );
+    let c = poly_terms(
+        &arena,
+        3,
+        &[(&[1, 0, 0], 2), (&[0, 1, 0], -1), (&[0, 0, 1], 1)],
+    );
+    let f = mul_many(&arena, &[a, b, c]);
+    let fac = zym_factor::factor_multivariate_z(&f, &arena);
+    assert!(reconstruct(&arena, &fac, &f));
+    assert_eq!(fac.factors.len(), 3, "{fac:?}");
+    assert_irreducible_factors(&arena, &fac);
+
+    // Repeated factor with a non-monic cofactor: (x + y - z)^2 (3x + y + 2z).
+    let a = poly_terms(
+        &arena,
+        3,
+        &[(&[1, 0, 0], 1), (&[0, 1, 0], 1), (&[0, 0, 1], -1)],
+    );
+    let b = poly_terms(
+        &arena,
+        3,
+        &[(&[1, 0, 0], 3), (&[0, 1, 0], 1), (&[0, 0, 1], 2)],
+    );
+    let a2 = zym_poly::mul_johnson(&a, &a, &arena);
+    let f = mul_many(&arena, &[a2, b]);
+    let fac = zym_factor::factor_multivariate_z(&f, &arena);
+    assert!(reconstruct(&arena, &fac, &f));
+    assert_eq!(fac.factors.len(), 2, "{fac:?}");
+    assert_eq!(fac.factors.iter().map(|(_, m)| *m).sum::<u32>(), 3);
+    assert_irreducible_factors(&arena, &fac);
+}
+
+#[test]
+fn homogeneous_four_variable_products() {
+    let arena = Arena::new(8);
+    // (x + y + z + w)(x - y + z - w)(x + 2z + 3w)(x + y + z - w).
+    let a = poly_terms(
+        &arena,
+        4,
+        &[
+            (&[1, 0, 0, 0], 1),
+            (&[0, 1, 0, 0], 1),
+            (&[0, 0, 1, 0], 1),
+            (&[0, 0, 0, 1], 1),
+        ],
+    );
+    let b = poly_terms(
+        &arena,
+        4,
+        &[
+            (&[1, 0, 0, 0], 1),
+            (&[0, 1, 0, 0], -1),
+            (&[0, 0, 1, 0], 1),
+            (&[0, 0, 0, 1], -1),
+        ],
+    );
+    let c = poly_terms(
+        &arena,
+        4,
+        &[(&[1, 0, 0, 0], 1), (&[0, 0, 1, 0], 2), (&[0, 0, 0, 1], 3)],
+    );
+    let d = poly_terms(
+        &arena,
+        4,
+        &[
+            (&[1, 0, 0, 0], 1),
+            (&[0, 1, 0, 0], 1),
+            (&[0, 0, 1, 0], 1),
+            (&[0, 0, 0, 1], -1),
+        ],
+    );
+    let f = mul_many(&arena, &[a, b, c, d]);
+    let fac = zym_factor::factor_multivariate_z(&f, &arena);
+    assert!(reconstruct(&arena, &fac, &f));
+    assert_eq!(fac.factors.len(), 4, "{fac:?}");
+    assert_irreducible_factors(&arena, &fac);
+}
+
+#[test]
+fn squarefree_products_keep_unit_multiplicities() {
+    let arena = Arena::new(8);
+    // Three distinct irreducible factors: the certificate must prove
+    // squarefreeness and the multiplicities must stay one.
+    let a = poly_terms(
+        &arena,
+        3,
+        &[(&[1, 1, 0], 2), (&[0, 0, 2], -1), (&[0, 0, 0], 3)],
+    );
+    let b = poly_terms(
+        &arena,
+        3,
+        &[(&[2, 0, 0], 1), (&[0, 1, 1], 1), (&[0, 0, 0], 1)],
+    );
+    let c = poly_terms(
+        &arena,
+        3,
+        &[(&[0, 1, 0], 1), (&[0, 0, 1], 1), (&[0, 0, 0], -2)],
+    );
+    let f = mul_many(&arena, &[a, b, c]);
+    let fac = zym_factor::factor_multivariate_z(&f, &arena);
+    assert!(reconstruct(&arena, &fac, &f));
+    assert_eq!(fac.factors.len(), 3, "{fac:?}");
+    assert!(fac.factors.iter().all(|(_, m)| *m == 1));
+    assert_irreducible_factors(&arena, &fac);
+}

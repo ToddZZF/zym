@@ -173,7 +173,7 @@ pub fn mul_johnson(a: &MPoly, b: &MPoly, arena: &Arena) -> MPoly {
     }
     let ctx = a.ctx.clone();
     assert_eq!(a.ctx, b.ctx, "polynomial contexts must match");
-    let req = ctx.required_bits_for_sums(&a.max_per_var(), &b.max_per_var());
+    let req = ctx.required_bits_for_sums(&a.max_per_var_small(), &b.max_per_var_small());
     if req > ctx.bits {
         return mul_johnson(&a.repack(req), &b.repack(req), arena);
     }
@@ -256,7 +256,7 @@ pub fn mul_johnson_threaded(a: &MPoly, b: &MPoly, arena: &Arena) -> MPoly {
         return MPoly::zero(&a.ctx);
     }
     let ctx = a.ctx.clone();
-    let req = ctx.required_bits_for_sums(&a.max_per_var(), &b.max_per_var());
+    let req = ctx.required_bits_for_sums(&a.max_per_var_small(), &b.max_per_var_small());
     if req > ctx.bits {
         return mul_johnson_threaded(&a.repack(req), &b.repack(req), arena);
     }
@@ -452,7 +452,7 @@ pub fn mul_johnson_nmod(a: &NmodMPoly, b: &NmodMPoly) -> NmodMPoly {
     }
     let ctx = a.ctx.clone();
     let m = a.mod_ctx;
-    let req = ctx.required_bits_for_sums(&a.max_per_var(), &b.max_per_var());
+    let req = ctx.required_bits_for_sums(&a.max_per_var_small(), &b.max_per_var_small());
     if req > ctx.bits {
         return mul_johnson_nmod(&a.repack(req), &b.repack(req));
     }
@@ -531,7 +531,7 @@ pub fn mul_johnson_threaded_nmod(a: &NmodMPoly, b: &NmodMPoly) -> NmodMPoly {
     }
     let ctx = a.ctx.clone();
     let m = a.mod_ctx;
-    let req = ctx.required_bits_for_sums(&a.max_per_var(), &b.max_per_var());
+    let req = ctx.required_bits_for_sums(&a.max_per_var_small(), &b.max_per_var_small());
     if req > ctx.bits {
         return mul_johnson_threaded_nmod(&a.repack(req), &b.repack(req));
     }

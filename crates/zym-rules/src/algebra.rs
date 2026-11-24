@@ -709,37 +709,70 @@ fn substitute_nodes(arena: &Arena, root: ExprId, map: &[(ExprId, ExprId)]) -> Ex
 /// Maximal non-polynomial subexpressions (`sin(x)`, `pi`, `RootOf(...)`, ...)
 /// are treated as auxiliary generators, so `sin(x)^2 - 1` factors as
 /// `(sin(x) - 1)(sin(x) + 1)`. Non-polynomial inputs are returned expanded.
-/// Factorizes an expression over the integers.
 ///
-/// The whole computation runs in a private arena so every intermediate
-/// coefficient lives outside the caller's `base_big`; only the returned
-/// expression is copied back, promoting a big coefficient only when a factor
-/// genuinely needs one.
+/// The expression is read **directly from the caller's arena**:
+/// [`MPoly::from_dag`] performs the polynomial expansion of `Add`/`Mul`/`Pow`
+/// itself, so neither a private-arena copy round-trip nor a separate DAG-level
+/// `expand` pass is needed. The factorization still runs inside
+/// `factor_multivariate_z`'s private arena, so intermediate coefficients never
+/// reach the caller's `base_big`; the factored result is emitted straight into
+/// the caller's arena.
 pub fn factor_expr(arena: &Arena, expr: ExprId) -> ExprId {
-    let local = zym_core::private_arena();
-    let Some(local_expr) = local.copy_expr_from(arena, expr, base_region()) else {
-        return factor_expr_impl(arena, expr);
-    };
-    let out = factor_expr_impl(&local, local_expr);
-    arena
-        .copy_expr_from(&local, out, base_region())
-        .unwrap_or_else(|| factor_expr_impl(arena, expr))
+    let _stage = zym_core::timer("factor_expr");
+    factor_expr_impl(arena, expr)
 }
 
 fn factor_expr_impl(arena: &Arena, expr: ExprId) -> ExprId {
-    let expanded = expand(arena, expr);
-    let mut syms = collect_symbols(arena, &[expanded]);
+    let _stage = zym_core::timer("fe.impl");
+    // Factoring distributes over products and positive integer powers: the
+    // irreducible factors of `u * v` are those of `u` and `v`, and of `u^n`
+    // those of `u` with multiplicities scaled by `n`. The canonical `Mul`
+    // node built below flattens the child products and re-merges equal bases
+    // into powers, so this produces the same canonical form as factoring the
+    // expanded product, without the expansion.
+    let region = base_region();
+    match arena.op(expr) {
+        Op::Mul => {
+            let children = arena.children_of(expr);
+            if children.len() >= 2 {
+                let mut parts: Vec<ExprId> = Vec::with_capacity(children.len());
+                for &c in children {
+                    parts.push(factor_expr_impl(arena, c));
+                }
+                return arena.mul(region, &parts);
+            }
+        }
+        Op::Pow => {
+            let children = arena.children_of(expr);
+            if children.len() == 2 {
+                if let Some(c) = arena.coeff_of(children[1]) {
+                    if let Some(n) = arena.coeff_to_i64(region, c) {
+                        if n >= 1 {
+                            let base = factor_expr_impl(arena, children[0]);
+                            return if n == 1 {
+                                base
+                            } else {
+                                arena.pow(region, base, arena.int(region, n))
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    let mut syms = collect_symbols(arena, &[expr]);
     if syms.is_empty() {
-        let opaque = collect_opaque(arena, expanded);
+        let opaque = collect_opaque(arena, expr);
         if opaque.is_empty() {
-            return expanded;
+            return expr;
         }
         // No real symbols: opaque nodes still participate as generators.
         syms = Vec::new();
     }
-    let opaque = collect_opaque(arena, expanded);
+    let opaque = collect_opaque(arena, expr);
     let mut real_gens = real_symbol_generators(arena, &syms);
-    let mut target = expanded;
+    let mut target = expr;
     let mut gens_expr: Vec<ExprId> = real_gens.clone();
     if !opaque.is_empty() {
         // Replace every maximal opaque node by a fresh auxiliary symbol.
@@ -757,15 +790,21 @@ fn factor_expr_impl(arena: &Arena, expr: ExprId) -> ExprId {
         real_gens.append(&mut aux_gens);
     }
     if real_gens.is_empty() {
-        return expanded;
+        return expr;
     }
-    let Ok(poly) = MPoly::from_dag(arena, target, &real_gens, Ordering::DegRevLex) else {
-        return expanded;
+    let Ok(poly) = ({
+        let _t = zym_core::timer("fe.from_dag");
+        MPoly::from_dag(arena, target, &real_gens, Ordering::DegRevLex)
+    }) else {
+        // Not a polynomial in the generators: the documented behaviour is to
+        // return the expanded expression.
+        return expand(arena, expr);
     };
-    let fac = poly.factor(arena);
-    if fac.factors.is_empty() {
-        return factorization_to_expr(arena, fac.unit, &fac.factors, &gens_expr);
-    }
+    let fac = {
+        let _t = zym_core::timer("fe.factor");
+        poly.factor(arena)
+    };
+    let _emit = zym_core::timer("fe.emit");
     factorization_to_expr(arena, fac.unit, &fac.factors, &gens_expr)
 }
 

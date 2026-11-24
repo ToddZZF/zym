@@ -224,21 +224,47 @@ fn is_squarefree_coeff(d: &[Coeff8], big: &BigArena) -> bool {
     deg_coeff(&g) == Some(0)
 }
 
-/// Deterministic evaluation points, ordered by increasing height.
 fn alpha_point(attempt: usize, nz: usize) -> Vec<Coeff8> {
-    let mut values: Vec<i64> = vec![0];
-    for k in 1..=16i64 {
-        values.push(k);
-        values.push(-k);
-    }
-    let values = values;
+    // Small non-zero values per variable (ordered by height). Zero is never
+    // used, so a monomial leading coefficient cannot vanish, and a coordinate
+    // offset of `2 * i` keeps the coordinates different so Wang's
+    // prime-divisor condition has distinct values to work with. Small values
+    // keep the specialization's coefficients (and therefore the univariate
+    // factorization and the lift) cheap.
+    const VALUES: [i64; 12] = [1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6];
+    let len = VALUES.len();
     let mut out = Vec::with_capacity(nz);
     let mut k = attempt;
-    for _ in 0..nz {
-        out.push(Coeff8::from_small_int_const(values[k % values.len()]));
-        k /= values.len();
+    for i in 0..nz {
+        // Offset the digit by `2 * i` so coordinates are different primes.
+        out.push(Coeff8::from_small_int_const(
+            VALUES[(k % len + 2 * i) % len],
+        ));
+        k /= len;
     }
     out
+}
+
+/// Value of `p` at the integer point `(base, base+1, base+2, ...)`, or `None`
+/// when a coefficient is not a small integer or the evaluation overflows.
+/// Used as a sound necessary condition before an exact division: if
+/// `cand | rem` in `Z[x]`, then `cand(pt) | rem(pt)` in `Z`.
+fn eval_at_point(p: &MPoly, base: i128) -> Option<i128> {
+    let mut acc = 0i128;
+    let mut vars = vec![0u64; p.ctx.nvars];
+    for i in 0..p.len() {
+        p.ctx.unpack(p.exps_of(i), &mut vars);
+        let c = p.coeffs[i].as_small_int()? as i128;
+        let mut t = c;
+        for (j, &e) in vars.iter().enumerate() {
+            let b = base + j as i128;
+            for _ in 0..e {
+                t = t.checked_mul(b)?;
+            }
+        }
+        acc = acc.checked_add(t)?;
+    }
+    Some(acc)
 }
 
 struct RecSearch<'a> {
@@ -248,15 +274,34 @@ struct RecSearch<'a> {
     main_var: usize,
     max_deg: u64,
     arena: &'a Arena,
+    /// `rem` evaluated at the fixed lattice point.
+    rem_point: Option<i128>,
+    /// Each lifted factor evaluated at the same point; the candidate product's
+    /// value is the product of its factors' values, so the filter costs one
+    /// multiplication per DFS node.
+    lifted_point: &'a [Option<i128>],
 }
 
 impl<'a> RecSearch<'a> {
-    fn dfs(&self, idx: usize, product: Option<MPoly>) -> Option<(Vec<usize>, MPoly)> {
+    fn dfs(
+        &self,
+        idx: usize,
+        product: Option<MPoly>,
+        product_point: Option<i128>,
+    ) -> Option<(Vec<usize>, MPoly)> {
         if let Some(ref p) = product {
             if zpoly::deg_in_var(p, self.main_var) <= self.max_deg {
-                let big = &self.arena.base_big;
-                if self.rem.divides(p, big).is_some() {
-                    return Some((Vec::new(), p.clone()));
+                // Sound one-point filter: a genuine divisor must divide the
+                // remainder's value at every point.
+                let passes = match (self.rem_point, product_point) {
+                    (Some(r), Some(c)) => c == 0 || r % c == 0,
+                    _ => true,
+                };
+                if passes {
+                    let big = &self.arena.base_big;
+                    if self.rem.divides(p, big).is_some() {
+                        return Some((Vec::new(), p.clone()));
+                    }
                 }
             }
         }
@@ -264,26 +309,30 @@ impl<'a> RecSearch<'a> {
             return None;
         }
         if !self.avail[idx] {
-            return self.dfs(idx + 1, product);
+            return self.dfs(idx + 1, product, product_point);
         }
-        let include = match &product {
-            Some(p) => {
+        let include = match (&product, product_point) {
+            (Some(p), ev) => {
                 let q = zym_poly::mul_johnson(p, &self.lifted[idx], self.arena);
                 if zpoly::deg_in_var(&q, self.main_var) > self.max_deg {
                     None
                 } else {
-                    Some(q)
+                    let q_ev = match (ev, self.lifted_point[idx]) {
+                        (Some(a), Some(b)) => a.checked_mul(b),
+                        _ => None,
+                    };
+                    Some((q, q_ev))
                 }
             }
-            None => Some(self.lifted[idx].clone()),
+            (None, _) => Some((self.lifted[idx].clone(), self.lifted_point[idx])),
         };
-        if let Some(q) = include {
-            if let Some((mut idxs, prod)) = self.dfs(idx + 1, Some(q)) {
+        if let Some((q, q_ev)) = include {
+            if let Some((mut idxs, prod)) = self.dfs(idx + 1, Some(q), q_ev) {
                 idxs.push(idx);
                 return Some((idxs, prod));
             }
         }
-        self.dfs(idx + 1, product)
+        self.dfs(idx + 1, product, product_point)
     }
 }
 
@@ -303,6 +352,11 @@ fn recombine_monic(f: &MPoly, main_var: usize, lifted: &[MPoly], arena: &Arena) 
             break;
         }
         let max_deg = d / 2;
+        const SEARCH_POINT: i128 = 3;
+        let lifted_point: Vec<Option<i128>> = lifted
+            .iter()
+            .map(|l| eval_at_point(l, SEARCH_POINT))
+            .collect();
         let search = RecSearch {
             rem: &rem,
             lifted,
@@ -310,8 +364,10 @@ fn recombine_monic(f: &MPoly, main_var: usize, lifted: &[MPoly], arena: &Arena) 
             main_var,
             max_deg,
             arena,
+            rem_point: eval_at_point(&rem, SEARCH_POINT),
+            lifted_point: &lifted_point,
         };
-        let Some((idxs, cand)) = search.dfs(0, None) else {
+        let Some((idxs, cand)) = search.dfs(0, None, Some(1)) else {
             break;
         };
         let Some(q) = rem.divides(&cand, big) else {
@@ -426,6 +482,7 @@ fn factor_monic_multivariate(
     lc_factors: &[MPoly],
     arena: &Arena,
 ) -> Vec<MPoly> {
+    let _stage = zym_core::timer("fmp.monic");
     let big = &arena.base_big;
     let d = zpoly::deg_in_var(f, main_var);
     if d <= 1 {
@@ -624,11 +681,15 @@ fn assign_lcc_targets(
     let mut a_norm = a.clone();
     a_norm.normalize(arena);
     let unit_expr = MPoly::constant(&ctx, a_unit);
-    let placements: Vec<Option<usize>> = if unit_abs == 1 {
+    // The unit of `lc(f)`'s factorization may be -1, and it must still be
+    // placed on one target (the targets' product has to equal `lc(f)` exactly,
+    // sign included). Every target is a candidate when the unit is a sign, and
+    // only divisors of `unit_abs` otherwise.
+    let placements: Vec<Option<usize>> = if a_unit.is_one(big) {
         vec![None]
     } else {
         (0..univar.len())
-            .filter(|&i| lc[i] % unit_abs == 0)
+            .filter(|&i| unit_abs == 1 || lc[i] % unit_abs == 0)
             .map(Some)
             .collect()
     };
@@ -717,7 +778,8 @@ fn assign_lcc_targets(
 /// monic: subsets are enumerated by increasing size, so the first exact divisor
 /// is a single irreducible factor.
 fn recombine_subsets(f: &MPoly, main_var: usize, lifted: &[MPoly], arena: &Arena) -> Vec<MPoly> {
-    let big = &arena.base_big;
+    let _stage = zym_core::timer("fmp.lcc.recombine");
+    let big: &BigArena = &arena.base_big;
     let n = lifted.len();
     let mut avail = vec![true; n];
     let mut rem = f.clone();
@@ -862,7 +924,8 @@ fn exact_poly_sqrt(p: &MPoly, arena: &Arena) -> Option<MPoly> {
 /// against `f` before the split is accepted, so a non-integral reconstruction
 /// falls back to the lifting paths.
 fn try_quadratic_split(f: &MPoly, main_var: usize, arena: &Arena) -> Option<(MPoly, MPoly)> {
-    let big = &arena.base_big;
+    let _stage = zym_core::timer("fmp.quad_split");
+    let big: &BigArena = &arena.base_big;
     if zpoly::deg_in_var(f, main_var) != 2 {
         return None;
     }
@@ -976,6 +1039,7 @@ fn try_lcc_factorization(
     a_unit: Coeff8,
     arena: &Arena,
 ) -> Option<Vec<MPoly>> {
+    let _stage = zym_core::timer("fmp.lcc");
     let big = &arena.base_big;
     let d = zpoly::deg_in_var(primitive, main_var);
     let nz = primitive.ctx.nvars - 1;
@@ -991,15 +1055,63 @@ fn try_lcc_factorization(
         if a_val <= 0 {
             continue;
         }
-        let dense = eval_nonmain(primitive, main_var, &alpha, arena);
+        let dense = {
+            let _t = zym_core::timer("fmp.lcc.eval");
+            eval_nonmain(primitive, main_var, &alpha, arena)
+        };
+        let dbg = std::env::var_os("ZYM_FMP_TRACE").is_some() && attempt < 64;
+        if dbg {
+            let mut g: i128 = 0;
+            let mut all_int = true;
+            for c in &dense {
+                match coeff_i128(*c, big) {
+                    Some(v) => {
+                        let a = v.abs();
+                        g = gcd_i128_local(g, a);
+                    }
+                    None => all_int = false,
+                }
+            }
+            let al: Vec<i64> = alpha
+                .iter()
+                .map(|c| c.as_small_int().unwrap_or(0))
+                .collect();
+            eprintln!(
+                "lcc attempt {attempt} alpha={al:?} deg_ok={} content={} int={all_int} sf=?",
+                dense.len() as u64 == d + 1,
+                g
+            );
+        }
         if dense.len() as u64 != d + 1 || dense[d as usize].is_zero(big) {
             continue;
+        }
+        // The assignment requires a primitive specialization, and the content
+        // is a cheap integer GCD over the coefficients while the squarefree
+        // test needs an F_p polynomial GCD: check the content first.
+        {
+            let mut content: i128 = 0;
+            let mut integral = true;
+            for &c in &dense {
+                match coeff_i128(c, big) {
+                    Some(v) => content = gcd_i128_local(content, v.abs()),
+                    None => {
+                        integral = false;
+                        break;
+                    }
+                }
+            }
+            if !integral || content != 1 {
+                continue;
+            }
         }
         if !is_squarefree_coeff(&dense, big) {
             continue;
         }
         let univar = univar_from_dense(&dense, main_var, &primitive.ctx, arena);
-        let fac = factor_univariate_z(&univar, main_var, arena);
+        let fac = {
+            let _t = zym_core::timer("fmp.lcc.univar");
+            factor_univariate_z(&univar, main_var, arena)
+        };
         let unit = fac.unit;
         if !unit.is_one(big) {
             continue;
@@ -1013,7 +1125,7 @@ fn try_lcc_factorization(
             }
             factors.push(u.clone());
         }
-        if !ok {
+        if !ok || factors.is_empty() {
             continue;
         }
         if factors.len() == 1 {
@@ -1022,9 +1134,10 @@ fn try_lcc_factorization(
             // primitive input is irreducible.
             return Some(vec![zpoly::primitive_positive(primitive, arena)]);
         }
-        let Some(assignments) =
+        let Some(assignments) = ({
+            let _t = zym_core::timer("fmp.lcc.assign");
             assign_lcc_targets(a, a_unit, a_factors, &factors, main_var, &alpha, arena)
-        else {
+        }) else {
             continue;
         };
         // Pre-screen the candidates before paying for lifting and
@@ -1041,9 +1154,10 @@ fn try_lcc_factorization(
                 }
                 seen.push(targets.clone());
             }
-            let Ok(lifted) =
+            let Ok(lifted) = ({
+                let _t = zym_core::timer("fmp.lcc.hensel");
                 hensel_lift_multivariate(primitive, main_var, &alpha, &factors, &targets, arena)
-            else {
+            }) else {
                 continue;
             };
             if screen && !lcc_specialization_screen(primitive, main_var, &lifted, arena) {
@@ -1066,7 +1180,135 @@ fn try_lcc_factorization(
     None
 }
 
-fn factor_component(comp: &MPoly, mult: u32, out: &mut Vec<(MPoly, u32)>, arena: &Arena) {
+/// Main-variable score `(lc term count, lc total degree, degree in the
+/// variable, index)` ascending.
+///
+/// A constant or single-monomial leading coefficient is preferred over a
+/// multi-term one, which avoids Wang's leading-coefficient correction (and the
+/// monic-transform fallback) whenever a simpler variable order exists; among
+/// equally simple leading coefficients the lower degree wins because the lift
+/// cost grows with it. Ties keep the lowest index for determinism.
+pub(crate) fn choose_main_var(p: &MPoly, active: &[usize], arena: &Arena) -> usize {
+    // A/B switch for the ledger: `ZYM_MAIN_DEGREE_FIRST=1` restores the
+    // degree-first order that zv4 used before the objective's score was put in.
+    let degree_first = std::env::var_os("ZYM_MAIN_DEGREE_FIRST").is_some();
+    *active
+        .iter()
+        .min_by_key(|&&j| {
+            let lc = zpoly::lc_in_var(p, j, arena);
+            let lc_terms = lc.len();
+            let lc_deg: u64 = lc.max_per_var_small().iter().sum();
+            if degree_first {
+                let lc_nonconst = !zpoly::is_constant(&lc);
+                (zpoly::deg_in_var(p, j), u64::from(lc_nonconst), 0, j)
+            } else {
+                (lc_terms as u64, lc_deg, zpoly::deg_in_var(p, j), j)
+            }
+        })
+        .expect("non-empty")
+}
+
+/// `Some(D)` when every term has total degree `D > 0`.
+fn homogeneous_degree(p: &MPoly) -> Option<u64> {
+    if p.is_empty() {
+        return None;
+    }
+    let mut degree: Option<u64> = None;
+    let mut vars = vec![0u64; p.ctx.nvars];
+    for i in 0..p.len() {
+        p.ctx.unpack(p.exps_of(i), &mut vars);
+        let d: u64 = vars.iter().sum();
+        match degree {
+            None => degree = Some(d),
+            Some(e) if e == d => {}
+            _ => return None,
+        }
+    }
+    match degree {
+        Some(d) if d > 0 => Some(d),
+        _ => None,
+    }
+}
+
+/// `f(x_1, ..., x_h = 1, ...)` in the same context (the `x_h` exponent is
+/// dropped from every term).
+fn dehomogenize(p: &MPoly, h: usize, arena: &Arena) -> MPoly {
+    let mut out = MPoly::with_capacity(p.ctx.clone(), p.len());
+    let mut vars = vec![0u64; p.ctx.nvars];
+    for i in 0..p.len() {
+        p.ctx.unpack(p.exps_of(i), &mut vars);
+        vars[h] = 0;
+        out.push_term(&p.ctx.pack(&vars), p.coeffs[i]);
+    }
+    out.normalize(arena);
+    out
+}
+
+/// Re-homogenizes `g` to total degree `deg(g)` in the variables of `ctx` by
+/// multiplying every term by `x_h^(deg(g) - deg(term))`.
+fn rehomogenize(
+    g: &MPoly,
+    h: usize,
+    ctx: &zym_poly::ctx::MPolyCtx,
+    arena: &Arena,
+) -> Option<MPoly> {
+    let mut total = 0u64;
+    let mut vars = vec![0u64; ctx.nvars];
+    for i in 0..g.len() {
+        g.ctx.unpack(g.exps_of(i), &mut vars);
+        total = total.max(vars.iter().sum::<u64>());
+    }
+    let mut out = MPoly::with_capacity(ctx.clone(), g.len());
+    for i in 0..g.len() {
+        g.ctx.unpack(g.exps_of(i), &mut vars);
+        let term_deg: u64 = vars.iter().sum();
+        vars[h] += total - term_deg;
+        if !ctx.fits(&vars) {
+            return None;
+        }
+        out.push_term(&ctx.pack(&vars), g.coeffs[i]);
+    }
+    out.normalize(arena);
+    Some(zpoly::primitive_positive(&out, arena))
+}
+
+fn gcd_i128_local(mut a: i128, mut b: i128) -> i128 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a
+}
+
+fn dbg_last_reason() -> bool {
+    std::env::var_os("ZYM_FMP_TRACE").is_some()
+}
+
+/// `true` when `p` is primitive with respect to some variable in which it is
+/// linear. Such a polynomial is irreducible: a factorisation `p = g h` would
+/// split the degree one between the factors, so one of them would be
+/// independent of that variable and divide `p`'s content in it, which is a
+/// constant.
+pub(crate) fn linear_and_primitive(p: &MPoly, arena: &Arena) -> bool {
+    for j in 0..p.ctx.nvars {
+        if zpoly::deg_in_var(p, j) != 1 {
+            continue;
+        }
+        if zpoly::is_constant(&zpoly::content_var(p, j, arena)) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn factor_component(
+    comp: &MPoly,
+    mult: u32,
+    out: &mut Vec<(MPoly, u32)>,
+    arena: &Arena,
+) {
+    let _stage = zym_core::timer("fmp.component");
     let big: &BigArena = &arena.base_big;
     if comp.is_empty() || zpoly::is_constant(comp) {
         return;
@@ -1084,12 +1326,40 @@ fn factor_component(comp: &MPoly, mult: u32, out: &mut Vec<(MPoly, u32)>, arena:
         }
         return;
     }
-    // Main variable: lowest positive degree, lowest index on ties.
-    let main_var = *active
-        .iter()
-        .min_by_key(|&&j| (zpoly::deg_in_var(comp, j), j))
-        .expect("non-empty");
-    let content = zpoly::content_var(comp, main_var, arena);
+    // Main variable: leading-coefficient complexity first, then degree.
+    let main_var = {
+        let _t = zym_core::timer("fmp.choose");
+        choose_main_var(comp, &active, arena)
+    };
+    // Modular route on the whole component: its certificate covers the
+    // content too, so a success skips the main-variable content gcd entirely.
+    if crate::modular_factor::modular_factor_enabled() {
+        let lc_full = zpoly::lc_in_var(comp, main_var, arena);
+        if !zpoly::is_constant(&lc_full) {
+            if let Some(factors) = crate::modular_factor::try_modular_factor(comp, main_var, arena)
+            {
+                let mut comp_norm = comp.clone();
+                comp_norm.normalize(arena);
+                for g in factors {
+                    if zpoly::is_constant(&g) || g.is_empty() {
+                        continue;
+                    }
+                    let mut g_norm = g.clone();
+                    g_norm.normalize(arena);
+                    if g_norm == comp_norm || linear_and_primitive(&g, arena) {
+                        out.push((g, mult));
+                    } else {
+                        factor_component(&g, mult, out, arena);
+                    }
+                }
+                return;
+            }
+        }
+    }
+    let content = {
+        let _t = zym_core::timer("fmp.cvars");
+        zpoly::content_var(comp, main_var, arena)
+    };
     let primitive = if zpoly::is_constant(&content) {
         comp.clone()
     } else {
@@ -1110,30 +1380,121 @@ fn factor_component(comp: &MPoly, mult: u32, out: &mut Vec<(MPoly, u32)>, arena:
         out.push((zpoly::primitive_positive(&primitive, arena), mult));
         return;
     }
-    // Exact quadratic discriminant split: `main_var` is the lowest-degree
-    // active variable, so `d == 2` means some active variable occurs
-    // quadratically. A primitive quadratic whose discriminant is a perfect
-    // square factors into two polynomials linear in `main_var` without Wang
-    // LCC or Hensel lifting.
-    if d == 2 {
-        if let Some((g1, g2)) = try_quadratic_split(&primitive, main_var, arena) {
-            factor_component(&g1, mult, out, arena);
-            factor_component(&g2, mult, out, arena);
-            return;
+    let active_p: Vec<usize> = (0..primitive.ctx.nvars)
+        .filter(|&j| zpoly::deg_in_var(&primitive, j) > 0)
+        .collect();
+    // Homogeneous dehomogenization: setting one variable to 1 drops a
+    // dimension; for two variables the image is univariate and goes straight
+    // to the univariate kernel. Every irreducible factor of a homogeneous
+    // polynomial is homogeneous, so re-homogenizing each returned factor to
+    // its own total degree reconstructs the factorization exactly.
+    if active_p.len() >= 2 {
+        let _t = zym_core::timer("fmp.homog");
+        if let Some(_deg) = homogeneous_degree(&primitive) {
+            let h = *active_p
+                .iter()
+                .max_by_key(|&&j| (zpoly::deg_in_var(&primitive, j), std::cmp::Reverse(j)))
+                .expect("non-empty");
+            let dehom = dehomogenize(&primitive, h, arena);
+            let fac = factor_multivariate_z_inner(&dehom, arena);
+            if fac.unit.is_one(big) {
+                let mut parts: Vec<(MPoly, u32)> = Vec::with_capacity(fac.factors.len());
+                let mut ok = true;
+                for (g, m) in fac.factors {
+                    match rehomogenize(&g, h, &primitive.ctx, arena) {
+                        Some(r) if !zpoly::is_constant(&r) => parts.push((r, m * mult)),
+                        Some(_) => {}
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    out.extend(parts);
+                    return;
+                }
+            }
+        }
+    }
+    // Exact quadratic discriminant split: try every active variable that
+    // occurs quadratically, not only the main variable. A primitive quadratic
+    // whose discriminant is a perfect square splits into two factors linear in
+    // that variable without Wang LCC or Hensel lifting.
+    {
+        let _t = zym_core::timer("fmp.quad");
+        for &v in &active_p {
+            if zpoly::deg_in_var(&primitive, v) != 2 {
+                continue;
+            }
+            if let Some((g1, g2)) = try_quadratic_split(&primitive, v, arena) {
+                factor_component(&g1, mult, out, arena);
+                factor_component(&g2, mult, out, arena);
+                return;
+            }
         }
     }
     let a = zpoly::lc_in_var(&primitive, main_var, arena);
+    // Modular route: factor the specialization over F_p, lift modulo p,
+    // reconstruct the integer factors with balanced residues and certify each
+    // by exact division. Every returned factor divides the input and the
+    // product is checked against it, so a success is a proven factorization;
+    // any failure falls through to the exact integer routes below.
+    // The route competes with the exact Wang-LCC path (non-constant leading
+    // coefficient); a constant leading coefficient already takes the cheap
+    // monic transform below.
+    if !zpoly::is_constant(&a) && crate::modular_factor::modular_factor_enabled() {
+        if let Some(factors) =
+            crate::modular_factor::try_modular_factor(&primitive, main_var, arena)
+        {
+            let mut prim_norm = primitive.clone();
+            prim_norm.normalize(arena);
+            for g in factors {
+                if zpoly::is_constant(&g) || g.is_empty() {
+                    continue;
+                }
+                let mut g_norm = g.clone();
+                g_norm.normalize(arena);
+                if g_norm == prim_norm || linear_and_primitive(&g, arena) {
+                    out.push((g, mult));
+                } else {
+                    factor_component(&g, mult, out, arena);
+                }
+            }
+            return;
+        }
+    }
     // Wang's Leading Coefficient Correction: factor the true leading
     // coefficient, assign the irreducible factors to the univariate factors
     // via the prime-divisor condition, and lift with those exact targets.
     if !zpoly::is_constant(&a) {
         let a_fac = factor_multivariate_z_inner(&a, arena);
+        if dbg_last_reason() {
+            eprintln!("lcc: LCC succeeded for main_var={main_var}");
+        }
         if let Some(factors) =
             try_lcc_factorization(&primitive, main_var, &a, &a_fac.factors, a_fac.unit, arena)
         {
+            // Recombination can only recover the groups of lifted factors that
+            // the chosen specialization resolves; when the specialization is
+            // coarser than the true factorization a returned factor may still be
+            // reducible. Recursing (exactly like the monic path) guarantees
+            // irreducible output.
+            // `try_lcc_factorization` returns the input itself when an
+            // irreducible specialization proves it irreducible; that result
+            // must not be re-entered.
+            let mut prim_norm = primitive.clone();
+            prim_norm.normalize(arena);
             for g in factors {
-                if !zpoly::is_constant(&g) && !g.is_empty() {
+                if zpoly::is_constant(&g) || g.is_empty() {
+                    continue;
+                }
+                let mut g_norm = g.clone();
+                g_norm.normalize(arena);
+                if g_norm == prim_norm || linear_and_primitive(&g, arena) {
                     out.push((g, mult));
+                } else {
+                    factor_component(&g, mult, out, arena);
                 }
             }
             return;
@@ -1200,6 +1561,7 @@ fn univariate_var(f: &MPoly) -> Option<usize> {
 /// coefficient is promoted to the caller's arena only when it cannot be
 /// demoted inline.
 pub fn factor_multivariate_z(f: &MPoly, arena: &Arena) -> Factorization {
+    let _stage = zym_core::timer("factor_multivariate_z");
     if let Some(var) = univariate_var(f) {
         return factor_univariate_z(f, var, arena);
     }
@@ -1251,9 +1613,32 @@ fn factor_multivariate_z_inner(f: &MPoly, arena: &Arena) -> Factorization {
     if f.bits >= 64 {
         return factor_multivariate_z_impl(f, arena);
     }
-    let wide = f.repack(64);
+    // Working width: every intermediate degree in the pipeline is bounded by
+    // `(deg + 1)^2` — the monic transform raises the leading coefficient,
+    // whose degree is at most `deg - deg_main`, to the power `deg_main - 1`,
+    // and its inverse map raises it to at most `deg_main`; every other step
+    // only multiplies or divides polynomials of degree at most `deg`. Pick the
+    // narrowest standard guarded width that covers that bound: narrower fields
+    // keep exponent vectors in one 64-bit word, which makes every `MPoly`
+    // operation in the pipeline cheaper. The fixed 64-bit width was the
+    // conservative default.
+    let total_deg: u64 = f.max_per_var_small().iter().sum();
+    let side = total_deg.saturating_add(1);
+    let need = side.saturating_mul(side);
+    let wide_bits = if need < (1 << 15) {
+        16
+    } else if need < (1 << 20) {
+        21
+    } else {
+        64
+    };
+    let wide = {
+        let _t = zym_core::timer("fmp.repack");
+        f.repack(wide_bits)
+    };
     let mut fac = factor_multivariate_z_impl(&wide, arena);
     let target = &f.ctx;
+    let _t = zym_core::timer("fmp.unrepack");
     for (p, _) in fac.factors.iter_mut() {
         if let Some(q) = p.clone().repack_to_fit(target) {
             *p = q;
@@ -1264,15 +1649,22 @@ fn factor_multivariate_z_inner(f: &MPoly, arena: &Arena) -> Factorization {
 }
 
 fn factor_multivariate_z_impl(f: &MPoly, arena: &Arena) -> Factorization {
+    let _stage = zym_core::timer("fmp.entry");
     let big: &BigArena = &arena.base_big;
-    let cleared = zpoly::clear_denominators(f, big).unwrap_or_else(|| f.clone());
+    let cleared = {
+        let _t = zym_core::timer("fmp.clear");
+        zpoly::clear_denominators(f, big).unwrap_or_else(|| f.clone())
+    };
     if cleared.is_empty() {
         return Factorization {
             unit: Coeff8::ZERO,
             factors: Vec::new(),
         };
     }
-    let (mut content, mut pp) = zpoly::content_and_pp(&cleared, big);
+    let (mut content, mut pp) = {
+        let _t = zym_core::timer("fmp.content");
+        zpoly::content_and_pp(&cleared, big)
+    };
     if pp.is_empty() {
         return Factorization {
             unit: Coeff8::ZERO,
@@ -1315,30 +1707,70 @@ fn factor_multivariate_z_impl(f: &MPoly, arena: &Arena) -> Factorization {
             out.push((MPoly::term_from_vars(&pp.ctx, &v1, Coeff8::ONE), e as u32));
         }
     }
+    let mut modular_handled = false;
     if !zpoly::is_constant(&monomial) && !monomial.is_empty() {
-        let sf = factor_squarefree(&monomial, arena);
-        unit = unit.mul(sf.content, big);
-        for (comp, mult) in sf.factors {
-            factor_component(&comp, mult, &mut out, arena);
+        // The modular route certifies the whole polynomial, multiplicities
+        // included, so a success skips the squarefree decomposition and its
+        // certificate.
+        let _t = zym_core::timer("fmp.modular_entry");
+        modular_handled =
+            crate::modular_factor::try_modular_factorization(&monomial, arena, &mut out);
+    }
+    if !modular_handled {
+        if !zpoly::is_constant(&monomial) && !monomial.is_empty() {
+            let sf = {
+                let _t = zym_core::timer("fmp.squarefree");
+                factor_squarefree(&monomial, arena)
+            };
+            unit = unit.mul(sf.content, big);
+            for (comp, mult) in sf.factors {
+                factor_component(&comp, mult, &mut out, arena);
+            }
+        } else if zpoly::is_constant(&monomial) {
+            unit = unit.mul(monomial.coeffs[0], big);
         }
-    } else if zpoly::is_constant(&monomial) {
-        unit = unit.mul(monomial.coeffs[0], big);
     }
     out.retain(|(p, _)| !zpoly::is_constant(p) && !p.is_empty());
     // The total degree is part of the ordering; cache it once per factor in a
     // reused buffer instead of recomputing two fresh vectors per comparison.
     let mut degrees = vec![0u64; pp.ctx.nvars];
-    out.sort_by_cached_key(|(p, m)| {
-        if degrees.len() != p.ctx.nvars {
-            degrees.resize(p.ctx.nvars, 0);
-        }
-        p.max_per_var_into(&mut degrees);
-        (degrees.iter().sum::<u64>(), p.exps.clone(), *m)
-    });
-    debug_assert!(
-        verify(&unit, &out, f, arena),
-        "multivariate factorization reconstruction failed"
-    );
+    {
+        let _sort = zym_core::timer("fmp.sort");
+        let ord = pp.ctx.ord;
+        let nvars = pp.ctx.nvars;
+        // The historical order is the one the fixed 64-bit working context
+        // produced: `Lex` compares the packed words from the last variable to
+        // the first, degree orderings compare the variables forward with the
+        // total degree last. Reproduce that order from the unpacked
+        // exponents, so it no longer depends on the working field width.
+        out.sort_by_cached_key(|(p, m)| {
+            if degrees.len() != p.ctx.nvars {
+                degrees.resize(p.ctx.nvars, 0);
+            }
+            p.max_per_var_into(&mut degrees);
+            let total: u64 = degrees.iter().sum();
+            let mut vars = vec![0u64; nvars];
+            let mut key: Vec<u64> = Vec::with_capacity(p.len() * (nvars + 1));
+            for i in 0..p.len() {
+                p.ctx.unpack(p.exps_of(i), &mut vars);
+                match ord {
+                    zym_poly::Ordering::Lex => key.extend(vars.iter().rev()),
+                    _ => {
+                        key.extend(vars.iter());
+                        key.push(vars.iter().sum::<u64>());
+                    }
+                }
+            }
+            (total, key, *m)
+        });
+    }
+    {
+        let _t = zym_core::timer("fmp.verify");
+        debug_assert!(
+            verify(&unit, &out, f, arena),
+            "multivariate factorization reconstruction failed"
+        );
+    }
     Factorization { unit, factors: out }
 }
 

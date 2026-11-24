@@ -1,0 +1,7 @@
+# control-degree-first: interleaved fresh-process min-of-5
+case	params	zym1t_ms	zym16t_ms	symbolica_ms	r1t	r16t
+factor_mpoly	{"p":0,"variant":"bivar_deg6"}	0.096991	0.096168	0.036418	2.6633	2.6407
+factor_mpoly	{"p":0,"variant":"trivar_lcc"}	0.058398	0.056666	0.017843	3.2729	3.1758
+rules_factor_expr	{"p":0,"variant":"x12_minus_1"}	0.034875	0.035486	0.030357	1.1488	1.1690
+rules_factor_expr	{"p":0,"variant":"xy_squared_diff"}	0.023032	0.023484	0.009638	2.3897	2.4366
+# geomean 1t 2.2118 (0/4 wins); 16t 2.2107 (0/4 wins)

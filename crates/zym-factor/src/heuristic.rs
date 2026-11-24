@@ -65,6 +65,7 @@ fn heuristic_rec(a: &MPoly, b: &MPoly, arena: &Arena, verify: bool) -> Option<MP
     if b.is_empty() {
         return Some(a.clone());
     }
+    let _tc = zym_core::timer("heu.content");
     let ca = zpoly::content(a, big);
     let cb = zpoly::content(b, big);
     let cg = ca.gcd(cb, big)?;
@@ -78,6 +79,7 @@ fn heuristic_rec(a: &MPoly, b: &MPoly, arena: &Arena, verify: bool) -> Option<MP
             zpoly::scalar_div(b, cg, big)?,
         )
     };
+    drop(_tc);
     let inner = heuristic_core(&aw, &bw, arena, verify)?;
     Some(zpoly::scalar_mul(&inner, cg, big))
 }
@@ -137,13 +139,18 @@ fn heuristic_core(a: &MPoly, b: &MPoly, arena: &Arena, verify: bool) -> Option<M
         {
             return None;
         }
+        let _te = zym_core::timer("heu.evalrec");
         let aa = eval_var_big(a, var, &xi, arena)?;
         let bb = eval_var_big(b, var, &xi, arena)?;
         let gamma = heuristic_rec(&aa, &bb, arena, false)?;
+        drop(_te);
+        let _ti = zym_core::timer("heu.interp");
         let candidate = interpolate_var(&gamma, var, &xi, &a.ctx, arena)?;
+        drop(_ti);
         let g = zpoly::primitive_positive(&candidate, arena);
         if !g.is_empty() {
             if verify {
+                let _tv = zym_core::timer("heu.verify");
                 if a.divides(&g, big).is_some() && b.divides(&g, big).is_some() {
                     return Some(g);
                 }

@@ -2,8 +2,6 @@
 //! derivatives, evaluation modulo a prime, coefficient extraction, and the
 //! exact-multiple tests used by the gcd fast paths.
 
-use std::collections::BTreeMap;
-
 use malachite_base::num::arithmetic::traits::{Gcd, UnsignedAbs};
 use malachite_nz::integer::Integer;
 use zym_core::{Arena, BigArena, BigVal, Coeff8, Nmod};
@@ -54,32 +52,54 @@ pub fn is_constant(p: &MPoly) -> bool {
 }
 
 /// Degree in one variable.
+///
+/// Scans only the one field instead of materialising the full per-variable
+/// maximum vector: this is queried for every candidate main variable and
+/// every active-variable scan, so the allocation would be on a hot path.
 pub fn deg_in_var(p: &MPoly, var: usize) -> u64 {
     if p.is_empty() {
-        0
-    } else {
-        p.max_per_var()[var]
+        return 0;
     }
+    let ctx = &p.ctx;
+    let mask = ctx.field_mask();
+    let w = ctx.var_word[var] as usize;
+    let sh = ctx.var_shift[var];
+    let mut m = 0u64;
+    for i in 0..p.len() {
+        m = m.max((p.exps_of(i)[w] >> sh) & mask);
+    }
+    m
 }
 
 /// Splits `p` into `(exponent, coefficient polynomial)` pairs ordered by
 /// descending exponent in `var`.
 pub fn coeff_terms(p: &MPoly, var: usize, _arena: &Arena) -> Vec<(u64, MPoly)> {
-    let mut groups: BTreeMap<u64, MPoly> = BTreeMap::new();
+    // Group by exponent with one index sort instead of a `BTreeMap` of
+    // `MPoly` values: this is called on every `content_var`/`monic_transform`
+    // and the tree nodes dominated its allocation profile.
     let mut vars = vec![0u64; p.ctx.nvars];
+    let mut idx: Vec<(u64, usize)> = Vec::with_capacity(p.len());
     for i in 0..p.len() {
         p.ctx.unpack(p.exps_of(i), &mut vars);
-        let e = vars[var];
-        vars[var] = 0;
-        let packed = p.ctx.pack(&vars);
-        vars[var] = e;
-        groups
-            .entry(e)
-            .or_insert_with(|| MPoly::new(p.ctx.clone()))
-            .push_term(&packed, p.coeffs[i]);
+        idx.push((vars[var], i));
     }
-    let mut out: Vec<(u64, MPoly)> = groups.into_iter().collect();
-    out.sort_by(|a, b| b.0.cmp(&a.0));
+    idx.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut out: Vec<(u64, MPoly)> = Vec::new();
+    let mut buf = vec![0u64; p.ctx.words_per_exp];
+    let mut i = 0usize;
+    while i < idx.len() {
+        let e = idx[i].0;
+        let mut poly = MPoly::with_capacity(p.ctx.clone(), 4);
+        while i < idx.len() && idx[i].0 == e {
+            let t = idx[i].1;
+            p.ctx.unpack(p.exps_of(t), &mut vars);
+            vars[var] = 0;
+            p.ctx.pack_into(&vars, &mut buf);
+            poly.push_term(&buf, p.coeffs[t]);
+            i += 1;
+        }
+        out.push((e, poly));
+    }
     out
 }
 
@@ -135,6 +155,11 @@ pub fn derivative(p: &MPoly, var: usize, arena: &Arena) -> MPoly {
 /// denominators, producing an integer polynomial (or `None` when a value is
 /// not a finite rational).
 pub fn clear_denominators(p: &MPoly, big: &BigArena) -> Option<MPoly> {
+    // Integral inputs (the common case in the factor pipeline) need no
+    // scaling; the general path below builds a `BigVal` per coefficient.
+    if p.coeffs.iter().all(|c| c.as_small_int().is_some()) {
+        return Some(p.clone());
+    }
     let mut lcm = Integer::from(1u32);
     let mut any_den = false;
     let mut vals: Vec<BigVal> = Vec::with_capacity(p.len());
@@ -170,6 +195,29 @@ pub fn clear_denominators(p: &MPoly, big: &BigArena) -> Option<MPoly> {
 
 /// GCD of all integer coefficients (non-negative).
 pub fn content(p: &MPoly, big: &BigArena) -> Coeff8 {
+    // Small-integer fast path: a plain gcd over the magnitudes.
+    if p.coeffs.iter().all(|c| c.as_small_int().is_some()) {
+        let mut g: u64 = 0;
+        for &c in &p.coeffs {
+            let v = c.as_small_int().unwrap_or(0).unsigned_abs();
+            let mut a = g;
+            let mut b = v;
+            while b != 0 {
+                let t = a % b;
+                a = b;
+                b = t;
+            }
+            g = a;
+            if g == 1 {
+                break;
+            }
+        }
+        return if g == 0 {
+            Coeff8::ZERO
+        } else {
+            Coeff8::from_i128(g as i128, big)
+        };
+    }
     let mut g = Coeff8::ZERO;
     for &c in &p.coeffs {
         let c = if c.is_negative(big) { c.neg(big) } else { c };

@@ -9,6 +9,8 @@
 //! * `DegRevLex`: `x_0 x_1 ... x_{n-1} deg` (degree in the top slot, variables
 //!   reversed so a `cmpmask` XOR turns the comparison into reverse-lex)
 
+use std::sync::Arc;
+
 pub const MPOLY_MIN_BITS: u8 = 8;
 pub const BIT_WIDTHS: [u8; 5] = [8, 16, 21, 32, 64];
 
@@ -40,19 +42,24 @@ pub struct MPolyCtx {
     /// `nvars + (ordering has a total-degree field)`.
     pub nfields: usize,
     /// Physical field slot of each variable.
-    pub var_field: Vec<usize>,
+    ///
+    /// The tables are immutable after construction and shared behind `Arc`,
+    /// so cloning a context (which every `MPoly` construction does, since the
+    /// context is stored by value) is a handful of refcount bumps and no heap
+    /// allocation.
+    pub var_field: Arc<[usize]>,
     /// Word holding each variable's field (precomputed `slot_word`).
-    pub var_word: Vec<u32>,
+    pub var_word: Arc<[u32]>,
     /// Bit shift of each variable's field within its word (precomputed
     /// `slot_shift`); dense kernels read it instead of a runtime division.
-    pub var_shift: Vec<u32>,
+    pub var_shift: Arc<[u32]>,
     /// Word and bit shift of the total-degree field; unused for `Lex`.
     pub deg_word: u32,
     pub deg_shift: u32,
     /// XOR mask per word for monomial comparison (all zero for Lex/DegLex).
-    pub cmpmask: Vec<u64>,
+    pub cmpmask: Arc<[u64]>,
     /// Bit `bits-1` of each field, set.
-    pub overflow_mask: Vec<u64>,
+    pub overflow_mask: Arc<[u64]>,
 }
 
 impl MPolyCtx {
@@ -145,13 +152,13 @@ impl MPolyCtx {
             fields_per_word,
             words_per_exp,
             nfields,
-            var_field,
-            var_word,
-            var_shift,
+            var_field: Arc::from(var_field),
+            var_word: Arc::from(var_word),
+            var_shift: Arc::from(var_shift),
             deg_word,
             deg_shift,
-            cmpmask,
-            overflow_mask,
+            cmpmask: Arc::from(cmpmask),
+            overflow_mask: Arc::from(overflow_mask),
         }
     }
 

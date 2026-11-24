@@ -1,0 +1,52 @@
+########## trivar_lcc
+== stage trace: tag=zym-1t filter=Some(["factor_mpoly"]) ==
+stage                                            total_ms      calls   us/call     share
+factor_multivariate_z                               0.665          3   221.729    100.0%
+fmp.entry                                           0.638          6   106.359     95.9%
+fmp.component                                       0.574          3   191.316     86.3%
+fmp.lcc                                             0.458          3   152.507     68.8%
+fmp.lcc.hensel                                      0.206          3    68.594     30.9%
+hensel.multivar                                     0.205          3    68.441     30.9%
+fmp.lcc.univar                                      0.085          3    28.202     12.7%
+factor_univariate_z                                 0.080          3    26.552     12.0%
+fz.dense_path                                       0.079          3    26.369     11.9%
+divides                                             0.062         48     1.285      9.3%
+########## bivar_deg6
+== stage trace: tag=zym-1t filter=Some(["factor_mpoly"]) ==
+stage                                            total_ms      calls   us/call     share
+factor_multivariate_z                               0.495          3   165.030    100.0%
+fmp.entry                                           0.466          3   155.402     94.2%
+fmp.component                                       0.238          6    39.644     48.0%
+fmp.squarefree                                      0.211          3    70.377     42.6%
+fsf                                                 0.211          3    70.277     42.6%
+fmp.monic                                           0.181          6    30.131     36.5%
+fsf.gcd                                             0.125          3    41.825     25.3%
+divides                                             0.098         36     2.727     19.8%
+hensel.multivar                                     0.072          3    23.888     14.5%
+factor_univariate_z                                 0.047          6     7.916      9.6%
+########## xy_squared_diff
+== stage trace: tag=zym-1t filter=Some(["rules_factor_expr"]) ==
+stage                                            total_ms      calls   us/call     share
+factor_expr                                         0.361          6    60.099     58.4%
+fe.impl                                             0.360          6    60.037     58.4%
+fe.factor                                           0.260          6    43.252     42.0%
+factor_multivariate_z                               0.257          6    42.783     41.6%
+fmp.entry                                           0.127          5    25.390     20.6%
+fmp.squarefree                                      0.110          5    21.911     17.7%
+fsf                                                 0.109          5    21.841     17.7%
+factor_univariate_z                                 0.091          1    91.430     14.8%
+fz.dense_path                                       0.091          1    91.330     14.8%
+fe.from_dag                                         0.063          6    10.461     10.2%
+########## x12_minus_1
+== stage trace: tag=zym-1t filter=Some(["rules_factor_expr"]) ==
+stage                                            total_ms      calls   us/call     share
+factor_expr                                         0.347          6    57.888     54.6%
+fe.impl                                             0.347          6    57.828     54.6%
+fe.factor                                           0.291          6    48.457     45.7%
+factor_multivariate_z                               0.288          6    48.077     45.4%
+factor_univariate_z                                 0.233          5    46.633     36.7%
+fz.dense_path                                       0.230          5    45.994     36.2%
+fz.lift                                             0.101          5    20.274     15.9%
+fmp.entry                                           0.040          1    40.014      6.3%
+fmp.squarefree                                      0.031          1    31.058      4.9%
+fsf                                                 0.031          1    30.938      4.9%

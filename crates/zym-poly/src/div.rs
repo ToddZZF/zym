@@ -61,6 +61,7 @@ impl MPoly {
     ///
     /// Panics when `divisor` is the zero polynomial.
     pub fn divides(&self, divisor: &Self, big: &BigArena) -> Option<MPoly> {
+        let _stage = zym_core::timer("divides");
         assert!(!divisor.is_empty(), "cannot divide by the zero polynomial");
         assert_eq!(
             self.ctx.nvars, divisor.ctx.nvars,
@@ -82,8 +83,8 @@ impl MPoly {
         if self.is_empty() {
             return Some(MPoly::zero(&self.ctx));
         }
-        let dmax = divisor.max_per_var();
-        let nmax = self.max_per_var();
+        let dmax = divisor.max_per_var_small();
+        let nmax = self.max_per_var_small();
         for (d, n) in dmax.iter().zip(nmax.iter()) {
             if d > n {
                 return None;
@@ -98,11 +99,43 @@ impl MPoly {
         let integer_ring = self.coeffs.iter().all(|c| c.is_integer(big))
             && divisor.coeffs.iter().all(|c| c.is_integer(big));
         if ctx.words_per_exp == 1 {
+            // Small integer inputs use the stack-backed linear-merge loop: no
+            // hash map and no heap are allocated. Out-of-domain inputs (big or
+            // rational coefficients, too many terms) fall through to the
+            // packed heap path.
+            if integer_ring {
+                match self.divides_small(divisor, big) {
+                    SmallOutcome::Quotient(q) => return Some(q),
+                    SmallOutcome::NotDivisible => return None,
+                    SmallOutcome::OutOfDomain => {}
+                }
+            }
             // Single-word monomials key the remainder map and the heap by a
             // packed `u64`, so the hot loop never hashes or clones a
             // `SmallVec`.
             return self.divides_packed(divisor, integer_ring, big);
         }
+        if integer_ring {
+            match self.divides_small_wide(divisor, big) {
+                SmallOutcome::Quotient(q) => return Some(q),
+                SmallOutcome::NotDivisible => return None,
+                SmallOutcome::OutOfDomain => {}
+            }
+        }
+        self.divides_general_multiword(divisor, integer_ring, big)
+    }
+
+    /// General multi-word division over the coefficient ring (hash map plus a
+    /// lazy heap of monomial keys). Kept separate from [`MPoly::divides`] so
+    /// the stack-backed wide fast path can be differentially tested against
+    /// exactly the code it replaces.
+    fn divides_general_multiword(
+        &self,
+        divisor: &Self,
+        integer_ring: bool,
+        big: &BigArena,
+    ) -> Option<MPoly> {
+        let ctx = &self.ctx;
         let (dlead_exp, dlead_coeff) = leading_term(&divisor.exps, &divisor.coeffs, ctx);
         let w = ctx.words_per_exp;
         let mut cur: HashMap<ExpVec, Coeff8> = new_map(self.len() * 2);
@@ -207,6 +240,241 @@ impl MPoly {
     }
 }
 
+/// Outcome of the small-polynomial division fast path.
+enum SmallOutcome {
+    Quotient(MPoly),
+    /// The division is provably inexact (monomial or coefficient mismatch).
+    NotDivisible,
+    /// Outside the fast path's domain; the general path must run.
+    OutOfDomain,
+}
+
+/// Largest term counts handled without heap allocation.
+const SMALL_DIVIDEND_TERMS: usize = 64;
+const SMALL_DIVISOR_TERMS: usize = 32;
+
+impl MPoly {
+    /// Stack-backed exact division for small single-word integer polynomials.
+    ///
+    /// The remainder lives in a sorted `Vec<(exp, coeff)>` (at most 64 + 32
+    /// entries for the domain), so the whole long division allocates nothing
+    /// except the final quotient; the classical cancellation loop is the same
+    /// as [`MPoly::divides_packed`]. Every arithmetic step is `checked`; any
+    /// overflow reports `OutOfDomain` so the general path decides.
+    fn divides_small(&self, divisor: &Self, big: &BigArena) -> SmallOutcome {
+        let ctx = &self.ctx;
+        if self.len() > SMALL_DIVIDEND_TERMS || divisor.len() > SMALL_DIVISOR_TERMS {
+            return SmallOutcome::OutOfDomain;
+        }
+        let mask = ctx.cmpmask[0];
+        let overflow = ctx.overflow_mask[0];
+        let mut rem: SmallVec<[(u64, i64); 96]> = SmallVec::new();
+        for i in 0..self.len() {
+            let Some(c) = self.coeffs[i].as_small_int() else {
+                return SmallOutcome::OutOfDomain;
+            };
+            rem.push((self.exps[i], c));
+        }
+        let mut div: SmallVec<[(u64, i64); 48]> = SmallVec::new();
+        for i in 0..divisor.len() {
+            let Some(c) = divisor.coeffs[i].as_small_int() else {
+                return SmallOutcome::OutOfDomain;
+            };
+            div.push((divisor.exps[i], c));
+        }
+        // Leading term of the divisor: largest masked key.
+        let mut dlead: Option<(u64, i64)> = None;
+        for &(e, c) in div.iter() {
+            match dlead {
+                Some((be, _)) if (e ^ mask) <= (be ^ mask) => {}
+                _ => dlead = Some((e, c)),
+            }
+        }
+        let Some((dlead_exp, dlead_c)) = dlead else {
+            return SmallOutcome::OutOfDomain;
+        };
+        if dlead_c == 0 {
+            return SmallOutcome::OutOfDomain;
+        }
+        rem.sort_by_key(|&(e, _)| e ^ mask);
+        let mut quot: SmallVec<[(u64, i64); 96]> = SmallVec::new();
+        let mut guard = 0usize;
+        while let Some(&(lexp, lc)) = rem.last() {
+            if lexp.wrapping_sub(dlead_exp) & overflow != 0 {
+                return SmallOutcome::NotDivisible;
+            }
+            if lc % dlead_c != 0 {
+                return SmallOutcome::NotDivisible;
+            }
+            let qc = lc / dlead_c;
+            let qexp = lexp.wrapping_sub(dlead_exp);
+            quot.push((qexp, qc));
+            for &(de, dc) in div.iter() {
+                let pe = qexp.wrapping_add(de);
+                let pk = pe ^ mask;
+                let Some(delta) = qc.checked_mul(dc) else {
+                    return SmallOutcome::OutOfDomain;
+                };
+                match rem.binary_search_by_key(&pk, |&(e, _)| e ^ mask) {
+                    Ok(idx) => {
+                        let Some(nv) = rem[idx].1.checked_sub(delta) else {
+                            return SmallOutcome::OutOfDomain;
+                        };
+                        if nv == 0 {
+                            rem.remove(idx);
+                        } else {
+                            rem[idx].1 = nv;
+                        }
+                    }
+                    Err(idx) if delta == 0 => {
+                        let _ = idx;
+                    }
+                    Err(idx) => {
+                        let Some(nv) = delta.checked_neg() else {
+                            return SmallOutcome::OutOfDomain;
+                        };
+                        rem.insert(idx, (pe, nv));
+                    }
+                }
+            }
+            guard += 1;
+            if guard > self.len() + divisor.len() + 64 {
+                return SmallOutcome::OutOfDomain;
+            }
+        }
+        let mut out = MPoly::with_capacity(ctx.clone(), quot.len());
+        for &(e, c) in quot.iter() {
+            out.push_term(&[e], Coeff8::from_i128(c as i128, big));
+        }
+        SmallOutcome::Quotient(out)
+    }
+
+    /// Stack-backed exact division for multi-word exponent vectors
+    /// (`words_per_exp` 2..=4).
+    ///
+    /// The single-word path cannot key a hash map or a packed `u64`, but the
+    /// same cancellation loop works on `[u64; 4]` keys compared word by word
+    /// from the most significant word with the per-word `cmpmask`, so the
+    /// factor pipeline (which works in a 64-bit guard-width context) keeps the
+    /// zero-allocation path instead of building a `HashMap` per division.
+    fn divides_small_wide(&self, divisor: &Self, big: &BigArena) -> SmallOutcome {
+        let ctx = &self.ctx;
+        let w = ctx.words_per_exp;
+        if w < 2 || w > 4 {
+            return SmallOutcome::OutOfDomain;
+        }
+        if self.len() > SMALL_DIVIDEND_TERMS || divisor.len() > SMALL_DIVISOR_TERMS {
+            return SmallOutcome::OutOfDomain;
+        }
+        let mask = &ctx.cmpmask;
+        let overflow = &ctx.overflow_mask;
+        let key_cmp = |a: &[u64; 4], b: &[u64; 4]| -> std::cmp::Ordering {
+            for i in (0..w).rev() {
+                let x = a[i] ^ mask[i];
+                let y = b[i] ^ mask[i];
+                if x != y {
+                    return x.cmp(&y);
+                }
+            }
+            std::cmp::Ordering::Equal
+        };
+        let mut rem: SmallVec<[([u64; 4], i64); 96]> = SmallVec::new();
+        for i in 0..self.len() {
+            let Some(c) = self.coeffs[i].as_small_int() else {
+                return SmallOutcome::OutOfDomain;
+            };
+            let mut e = [0u64; 4];
+            e[..w].copy_from_slice(self.exps_of(i));
+            rem.push((e, c));
+        }
+        let mut div: SmallVec<[([u64; 4], i64); 48]> = SmallVec::new();
+        for i in 0..divisor.len() {
+            let Some(c) = divisor.coeffs[i].as_small_int() else {
+                return SmallOutcome::OutOfDomain;
+            };
+            let mut e = [0u64; 4];
+            e[..w].copy_from_slice(divisor.exps_of(i));
+            div.push((e, c));
+        }
+        // Leading term of the divisor: largest masked key.
+        let mut dlead: Option<([u64; 4], i64)> = None;
+        for &(e, c) in div.iter() {
+            match dlead {
+                Some((be, _)) if key_cmp(&e, &be) != std::cmp::Ordering::Greater => {}
+                _ => dlead = Some((e, c)),
+            }
+        }
+        let Some((dlead_exp, dlead_c)) = dlead else {
+            return SmallOutcome::OutOfDomain;
+        };
+        if dlead_c == 0 {
+            return SmallOutcome::OutOfDomain;
+        }
+        rem.sort_by(|x, y| key_cmp(&x.0, &y.0));
+        let mut quot: SmallVec<[([u64; 4], i64); 96]> = SmallVec::new();
+        let mut guard = 0usize;
+        while let Some(&(lexp, lc)) = rem.last() {
+            let mut qexp = [0u64; 4];
+            let mut divides = true;
+            for i in 0..w {
+                let d = lexp[i].wrapping_sub(dlead_exp[i]);
+                if d & overflow[i] != 0 {
+                    divides = false;
+                    break;
+                }
+                qexp[i] = d;
+            }
+            if !divides {
+                return SmallOutcome::NotDivisible;
+            }
+            if lc % dlead_c != 0 {
+                return SmallOutcome::NotDivisible;
+            }
+            let qc = lc / dlead_c;
+            quot.push((qexp, qc));
+            for &(de, dc) in div.iter() {
+                let mut pe = [0u64; 4];
+                for i in 0..w {
+                    pe[i] = qexp[i].wrapping_add(de[i]);
+                }
+                let Some(delta) = qc.checked_mul(dc) else {
+                    return SmallOutcome::OutOfDomain;
+                };
+                match rem.binary_search_by(|x| key_cmp(&x.0, &pe)) {
+                    Ok(idx) => {
+                        let Some(nv) = rem[idx].1.checked_sub(delta) else {
+                            return SmallOutcome::OutOfDomain;
+                        };
+                        if nv == 0 {
+                            rem.remove(idx);
+                        } else {
+                            rem[idx].1 = nv;
+                        }
+                    }
+                    Err(idx) if delta == 0 => {
+                        let _ = idx;
+                    }
+                    Err(idx) => {
+                        let Some(nv) = delta.checked_neg() else {
+                            return SmallOutcome::OutOfDomain;
+                        };
+                        rem.insert(idx, (pe, nv));
+                    }
+                }
+            }
+            guard += 1;
+            if guard > self.len() + divisor.len() + 64 {
+                return SmallOutcome::OutOfDomain;
+            }
+        }
+        let mut out = MPoly::with_capacity(ctx.clone(), quot.len());
+        for &(e, c) in quot.iter() {
+            out.push_term(&e[..w], Coeff8::from_i128(c as i128, big));
+        }
+        SmallOutcome::Quotient(out)
+    }
+}
+
 // ----------------------------------------------------------------------
 // NmodMPoly: exact multivariate division over Z_p
 // ----------------------------------------------------------------------
@@ -239,8 +507,8 @@ impl NmodMPoly {
         if self.is_empty() {
             return Some(NmodMPoly::zero(&self.ctx, self.mod_ctx));
         }
-        let dmax = divisor.max_per_var();
-        let nmax = self.max_per_var();
+        let dmax = divisor.max_per_var_small();
+        let nmax = self.max_per_var_small();
         for (d, n) in dmax.iter().zip(nmax.iter()) {
             if d > n {
                 return None;
@@ -837,6 +1105,170 @@ mod tests {
         f.push_term(&ctx.pack(&[1, 0]), Coeff8::from_small_int_const(1));
         f.push_term(&ctx.pack(&[0, 1]), Coeff8::from_small_int_const(2));
         assert!(f.divides(&g, &big).is_none());
+    }
+
+    /// The stack-backed small-polynomial division must agree with the general
+    /// heap-based path on every input: same quotient when divisible, same
+    /// rejection otherwise.
+    #[test]
+    fn small_divides_matches_general_path() {
+        let arena = test_arena();
+        let big = BigArena::new();
+        let ctx = MPolyCtx::new(2, MonoOrder::Lex);
+        struct Lcg(u64);
+        impl Lcg {
+            fn next(&mut self) -> u64 {
+                self.0 = self
+                    .0
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                self.0 >> 33
+            }
+            fn range(&mut self, lo: i64, hi: i64) -> i64 {
+                lo + (self.next() % (hi - lo + 1) as u64) as i64
+            }
+        }
+        let mut rng = Lcg(0xD1FF_5A11);
+        let mut divisible = 0usize;
+        let mut rejected = 0usize;
+        for _ in 0..500 {
+            let mk = |rng: &mut Lcg, terms: usize, max_exp: u64| {
+                let mut p = MPoly::zero(&ctx);
+                for _ in 0..terms {
+                    let e = [rng.next() % (max_exp + 1), rng.next() % (max_exp + 1)];
+                    let c = rng.range(-4, 4);
+                    if c != 0 {
+                        p.push_term(&ctx.pack(&e), Coeff8::from_i128(c as i128, &big));
+                    }
+                }
+                p.normalize(&arena);
+                p
+            };
+            let gt = 1 + (rng.next() % 3) as usize;
+            let ht = 1 + (rng.next() % 3) as usize;
+            let g = mk(&mut rng, gt, 3);
+            let h = mk(&mut rng, ht, 3);
+            if g.is_empty() || h.is_empty() {
+                continue;
+            }
+            let prod = crate::mul::mul_johnson(&g, &h, &arena);
+            for (dividend, divisor) in [(&prod, &g), (&g, &prod), (&prod, &h)] {
+                let fast = dividend.divides_small(divisor, &big);
+                let general = dividend.divides_packed(divisor, true, &big);
+                match (fast, general) {
+                    (SmallOutcome::Quotient(a), Some(b)) => {
+                        let mut a = a;
+                        a.normalize(&arena);
+                        let mut b = b;
+                        b.normalize(&arena);
+                        assert_eq!(a, b, "quotient mismatch");
+                        divisible += 1;
+                    }
+                    (SmallOutcome::NotDivisible, None) => rejected += 1,
+                    (SmallOutcome::OutOfDomain, _) => {}
+                    (fast, general) => panic!(
+                        "disagreement: fast={:?} general={:?}",
+                        match fast {
+                            SmallOutcome::Quotient(_) => "q",
+                            SmallOutcome::NotDivisible => "nd",
+                            SmallOutcome::OutOfDomain => "ood",
+                        },
+                        general.is_some()
+                    ),
+                }
+            }
+        }
+        assert!(divisible > 100, "exercised the fast path: {divisible}");
+        assert!(rejected > 10, "exercised the rejection path: {rejected}");
+    }
+
+    #[test]
+    fn wide_divides_matches_general_path() {
+        // The factor pipeline runs in a 64-bit guard-width context, so every
+        // exponent vector spans several words. Check the stack-backed path
+        // against the hash-map path in both 2-word and 3-word contexts.
+        let arena = test_arena();
+        let big = BigArena::new();
+        struct Lcg(u64);
+        impl Lcg {
+            fn next(&mut self) -> u64 {
+                self.0 = self
+                    .0
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                self.0 >> 33
+            }
+            fn range(&mut self, lo: i64, hi: i64) -> i64 {
+                lo + (self.next() % (hi - lo + 1) as u64) as i64
+            }
+        }
+        for (nvars, ord) in [
+            (2usize, MonoOrder::Lex),
+            (3usize, MonoOrder::Lex),
+            (3usize, MonoOrder::DegRevLex),
+        ] {
+            let ctx = MPolyCtx::with_bits(nvars, ord, 64);
+            assert!(ctx.words_per_exp >= 2);
+            let mut rng = Lcg(0xC0FF_EE00 ^ nvars as u64);
+            let mut divisible = 0usize;
+            let mut rejected = 0usize;
+            for _ in 0..300 {
+                let mk = |rng: &mut Lcg, terms: usize, max_exp: u64| {
+                    let mut p = MPoly::zero(&ctx);
+                    for _ in 0..terms {
+                        let e: Vec<u64> = (0..nvars).map(|_| rng.next() % (max_exp + 1)).collect();
+                        let c = rng.range(-4, 4);
+                        if c != 0 {
+                            p.push_term(&ctx.pack(&e), Coeff8::from_i128(c as i128, &big));
+                        }
+                    }
+                    p.normalize(&arena);
+                    p
+                };
+                let gt = 1 + (rng.next() % 3) as usize;
+                let ht = 1 + (rng.next() % 3) as usize;
+                let g = mk(&mut rng, gt, 3);
+                let h = mk(&mut rng, ht, 3);
+                if g.is_empty() || h.is_empty() {
+                    continue;
+                }
+                let prod = crate::mul::mul_johnson(&g, &h, &arena);
+                for (dividend, divisor) in [(&prod, &g), (&g, &prod), (&prod, &h)] {
+                    let fast = dividend.divides_small_wide(divisor, &big);
+                    let general = dividend.divides_general_multiword(divisor, true, &big);
+                    match (fast, general) {
+                        (SmallOutcome::Quotient(a), Some(b)) => {
+                            let mut a = a;
+                            a.normalize(&arena);
+                            let mut b = b;
+                            b.normalize(&arena);
+                            assert_eq!(a, b, "wide quotient mismatch (nvars={nvars})");
+                            divisible += 1;
+                        }
+                        (SmallOutcome::NotDivisible, None) => rejected += 1,
+                        (SmallOutcome::OutOfDomain, _) => {}
+                        (fast, general) => panic!(
+                            "wide disagreement: fast={:?} general={:?} nvars={nvars} ord={ord:?} \
+                             dividend={dividend:?} divisor={divisor:?}",
+                            match fast {
+                                SmallOutcome::Quotient(_) => "q",
+                                SmallOutcome::NotDivisible => "nd",
+                                SmallOutcome::OutOfDomain => "ood",
+                            },
+                            general.is_some()
+                        ),
+                    }
+                }
+            }
+            assert!(
+                divisible > 60,
+                "exercised the wide fast path: {divisible} (nvars={nvars})"
+            );
+            assert!(
+                rejected > 5,
+                "exercised the wide rejection path: {rejected}"
+            );
+        }
     }
 
     #[test]

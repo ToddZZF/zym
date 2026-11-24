@@ -4166,4 +4166,10 @@ fn main() {
     // Silence the unused `RegionKind` import when every case is filtered out.
     let _ = RegionKind::Base;
     let _ = &mut arena;
+    // Diagnostic stage table (`ZYM_STAGE_TRACE=1`); silent by default.
+    zym_core::stage::dump_stage_trace(&format!(
+        "tag={} filter={:?}",
+        tag(),
+        only_cases().or_else(|| only().map(|f| vec![f]))
+    ));
 }

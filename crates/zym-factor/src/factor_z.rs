@@ -1539,16 +1539,30 @@ fn factor_primitive_squarefree_z(h: &[Integer]) -> Vec<Vec<Integer>> {
         }
     }
     let mut work = h;
+    let _td = zym_core::timer("fz.deflate");
     let mut linear = zrational_root_deflate(&mut work);
+    drop(_td);
     if work.len() <= 2 {
         if work.len() == 2 {
             linear.push(work);
         }
         return linear;
     }
+    // After deflating every rational root the remainder is squarefree (the
+    // input component is). When roots *were* deflated, a degree-2 remainder is
+    // decided by the discriminant test at the top of this function, so recurse
+    // instead of paying for prime screening and Hensel lifting. The
+    // `!linear.is_empty()` guard keeps inputs that reach this point without any
+    // deflation on their original path (those quadratics fall through the
+    // discriminant case by design), so the recursion cannot loop.
+    if work.len() == 3 && !linear.is_empty() {
+        linear.extend(factor_primitive_squarefree_z(&work));
+        return linear;
+    }
 
     // DDF-only screening: counting modular factors must not pay for
     // Cantor–Zassenhaus. Only the prime finally chosen runs a full EDF.
+    let _ts = zym_core::timer("fz.scout");
     let scout = needs_prime_scout(&work, work.len() - 1);
     let mut best: Option<(u64, usize)> = None;
     let mut p = HENSEL_PRIME_FLOOR;
@@ -1580,6 +1594,7 @@ fn factor_primitive_squarefree_z(h: &[Integer]) -> Vec<Vec<Integer>> {
         }
         p = next_prime(p + 1);
     }
+    drop(_ts);
     let Some((p, _count)) = best else {
         return vec![work];
     };
@@ -1593,12 +1608,15 @@ fn factor_primitive_squarefree_z(h: &[Integer]) -> Vec<Vec<Integer>> {
     let mod_int: Vec<Vec<Integer>> = facs.iter().map(|(f, _)| int_poly_from_u64(f)).collect();
     // The dense core accepts a non-monic `work` with monic modular factors:
     // it reconstructs `lc(work) * prod(G_i) == work (mod p^digits)`.
+    let _tl = zym_core::timer("fz.lift");
     let lifted = match hensel_lift_univariate_dense(&work, &mod_int, p, digits) {
         Ok(v) => v,
         Err(_) => return vec![work],
     };
     let m = lifting_modulus(p, digits);
     let lc = work.last().cloned().unwrap_or_else(zzone);
+    drop(_tl);
+    let _tr = zym_core::timer("fz.recombine");
     let recombined = recombine_zassenhaus(&work, &lifted, &m, &lc);
     linear.extend(recombined);
     linear
@@ -1645,6 +1663,7 @@ fn mpoly_from_int_dense(
 /// Arena-free factorization for univariate inputs; `None` when the input has
 /// other variables (the multivariate path applies).
 fn factor_univariate_dense_path(f: &MPoly, var: usize, arena: &Arena) -> Option<Factorization> {
+    let _stage = zym_core::timer("fz.dense_path");
     let big: &BigArena = &arena.base_big;
     let dense = dense_univar_coeffs(f, var, arena)?;
     if dense.is_empty() {
@@ -1674,7 +1693,10 @@ fn factor_univariate_dense_path(f: &MPoly, var: usize, arena: &Arena) -> Option<
             factors: Vec::new(),
         });
     }
-    let sf = yun_squarefree_z(&pp);
+    let sf = {
+        let _t = zym_core::timer("fz.yun");
+        yun_squarefree_z(&pp)
+    };
     let mut factor_ints: Vec<(Vec<Integer>, u32)> = Vec::new();
     for (comp, mult) in sf {
         for g in factor_squarefree_component_z(&comp) {
@@ -1709,6 +1731,7 @@ fn factor_univariate_dense_path(f: &MPoly, var: usize, arena: &Arena) -> Option<
 
 /// Irreducible factorization over `Z[x]` (univariate `f` in `var`).
 pub fn factor_univariate_z(f: &MPoly, var: usize, arena: &Arena) -> Factorization {
+    let _stage = zym_core::timer("factor_univariate_z");
     let big: &BigArena = &arena.base_big;
     if let Some(fac) = factor_univariate_dense_path(f, var, arena) {
         return fac;
