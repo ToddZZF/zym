@@ -1,0 +1,18 @@
+[package]
+name = "zym-groebner"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Zym Gröbner bases: Buchberger/F4, FGLM, zero-dimensional polynomial system solving"
+
+[dependencies]
+malachite-nz.workspace = true
+malachite-base.workspace = true
+zym-core = { path = "../zym-core" }
+zym-poly = { path = "../zym-poly" }
+zym-factor = { path = "../zym-factor" }
+zym-linalg = { path = "../zym-linalg" }
+
+[dev-dependencies]
+zym-rules = { path = "../zym-rules" }

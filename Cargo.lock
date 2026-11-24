@@ -1618,6 +1618,7 @@ dependencies = [
  "zym-core",
  "zym-factor",
  "zym-gpu",
+ "zym-groebner",
  "zym-jit",
  "zym-linalg",
  "zym-poly",
@@ -1678,6 +1679,19 @@ dependencies = [
  "wide",
  "zym-core",
  "zym-poly",
+]
+
+[[package]]
+name = "zym-groebner"
+version = "0.1.0"
+dependencies = [
+ "malachite-base",
+ "malachite-nz",
+ "zym-core",
+ "zym-factor",
+ "zym-linalg",
+ "zym-poly",
+ "zym-rules",
 ]
 
 [[package]]

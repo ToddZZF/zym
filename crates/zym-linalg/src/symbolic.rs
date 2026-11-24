@@ -1,0 +1,1098 @@
+//! General symbolic matrices over `ExprId` entries.
+//!
+//! Entries are converted to exact rational functions over `Q` (a pair of
+//! multivariate polynomials with `Coeff8` coefficients). Determinants use
+//! closed forms for `n <= 3` and fraction-free Bareiss elimination otherwise;
+//! `rref`/`solve`/`inv`/`nullspace` use exact Gaussian elimination with
+//! polynomial-GCD cancellation; `charpoly` uses the division-free
+//! Faddeev–LeVerrier recurrence.
+//!
+//! All work happens in a thread-local private arena, so repeated calls leave
+//! the caller's `base_big` untouched (`base_big_delta == 0`). Non-rational
+//! entries (for example `sin(x)`) fall back to structural `ExprId`
+//! arithmetic.
+
+use std::collections::HashMap;
+
+use zym_core::{private_arena, Arena, Coeff8, ExprId, Op, RegionKind};
+use zym_poly::ctx::{MPolyCtx, Ordering as PolyOrdering};
+use zym_poly::mpoly::MPoly;
+use zym_poly::{add_polys, mul as mpoly_mul};
+
+/// Dense matrix with `ExprId` entries in row-major order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SymMatrix {
+    pub rows: usize,
+    pub cols: usize,
+    pub entries: Vec<ExprId>,
+}
+
+impl SymMatrix {
+    pub fn new(rows: usize, cols: usize, entries: Vec<ExprId>) -> Self {
+        assert_eq!(entries.len(), rows * cols, "entry count mismatch");
+        Self {
+            rows,
+            cols,
+            entries,
+        }
+    }
+
+    pub fn zeros(arena: &Arena, rows: usize, cols: usize) -> Self {
+        let _ = arena;
+        Self {
+            rows,
+            cols,
+            entries: vec![ExprId::ZERO; rows * cols],
+        }
+    }
+
+    pub fn identity(arena: &Arena, n: usize) -> Self {
+        let mut entries = vec![ExprId::ZERO; n * n];
+        for i in 0..n {
+            entries[i * n + i] = ExprId::ONE;
+        }
+        let _ = arena;
+        Self {
+            rows: n,
+            cols: n,
+            entries,
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, r: usize, c: usize) -> ExprId {
+        self.entries[r * self.cols + c]
+    }
+
+    #[inline]
+    pub fn set(&mut self, r: usize, c: usize, v: ExprId) {
+        self.entries[r * self.cols + c] = v;
+    }
+
+    pub fn row(&self, r: usize) -> &[ExprId] {
+        &self.entries[r * self.cols..(r + 1) * self.cols]
+    }
+
+    pub fn is_square(&self) -> bool {
+        self.rows == self.cols
+    }
+}
+
+// ----------------------------------------------------------------------
+// Rational functions over Q
+// ----------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct RatFun {
+    num: MPoly,
+    den: MPoly,
+}
+
+fn is_constant_poly(p: &MPoly) -> bool {
+    p.len() == 0 || (p.len() == 1 && p.exps_of(0).iter().all(|&e| e == 0))
+}
+
+fn one_poly(p: &MPoly) -> MPoly {
+    MPoly::one(&p.ctx)
+}
+
+fn zero_poly(p: &MPoly) -> MPoly {
+    MPoly::zero(&p.ctx)
+}
+
+impl RatFun {
+    fn zero(ctx: &MPolyCtx) -> Self {
+        Self {
+            num: MPoly::zero(ctx),
+            den: MPoly::one(ctx),
+        }
+    }
+
+    fn one(ctx: &MPolyCtx) -> Self {
+        Self {
+            num: MPoly::one(ctx),
+            den: MPoly::one(ctx),
+        }
+    }
+
+    fn constant(ctx: &MPolyCtx, c: Coeff8) -> Self {
+        Self {
+            num: MPoly::constant(ctx, c),
+            den: MPoly::one(ctx),
+        }
+    }
+
+    fn is_zero(&self) -> bool {
+        self.num.is_empty()
+    }
+
+    fn normalize(&mut self, arena: &Arena) {
+        let big = &arena.base_big;
+        if self.num.is_empty() {
+            self.den = one_poly(&self.num);
+            return;
+        }
+        if self.den.is_empty() {
+            self.den = one_poly(&self.num);
+            return;
+        }
+        self.num.normalize(arena);
+        self.den.normalize(arena);
+        loop {
+            if is_constant_poly(&self.den) {
+                let d = self.den.coeff_of(0);
+                if d.is_zero(big) {
+                    self.num = zero_poly(&self.num);
+                    self.den = one_poly(&self.num);
+                    return;
+                }
+                if d.is_one(big) {
+                    self.den = one_poly(&self.num);
+                    return;
+                }
+                let inv = Coeff8::ONE.div(d, big).unwrap_or(Coeff8::ONE);
+                for i in 0..self.num.len() {
+                    self.num.coeffs[i] = self.num.coeffs[i].mul(inv, big);
+                }
+                self.den = one_poly(&self.num);
+                return;
+            }
+            let g = zym_factor::gcd(&self.num, &self.den, arena);
+            if g.is_empty() || is_constant_poly(&g) {
+                return;
+            }
+            let (Some(n), Some(d)) = (self.num.divides(&g, big), self.den.divides(&g, big)) else {
+                return;
+            };
+            self.num = n;
+            self.den = d;
+        }
+    }
+
+    fn neg(&self, arena: &Arena) -> Self {
+        let mut out = self.clone();
+        for i in 0..out.num.len() {
+            out.num.coeffs[i] = out.num.coeffs[i].neg(&arena.base_big);
+        }
+        out
+    }
+
+    fn add(&self, other: &Self, arena: &Arena) -> Self {
+        let n1 = mpoly_mul(&self.num, &other.den, arena);
+        let n2 = mpoly_mul(&other.num, &self.den, arena);
+        let num = add_polys(&n1, &n2, arena);
+        let den = mpoly_mul(&self.den, &other.den, arena);
+        let mut out = Self { num, den };
+        out.normalize(arena);
+        out
+    }
+
+    fn sub(&self, other: &Self, arena: &Arena) -> Self {
+        self.add(&other.neg(arena), arena)
+    }
+
+    fn mul(&self, other: &Self, arena: &Arena) -> Self {
+        let num = mpoly_mul(&self.num, &other.num, arena);
+        let den = mpoly_mul(&self.den, &other.den, arena);
+        let mut out = Self { num, den };
+        out.normalize(arena);
+        out
+    }
+
+    fn div(&self, other: &Self, arena: &Arena) -> Option<Self> {
+        if other.is_zero() {
+            return None;
+        }
+        let num = mpoly_mul(&self.num, &other.den, arena);
+        let den = mpoly_mul(&self.den, &other.num, arena);
+        let mut out = Self { num, den };
+        out.normalize(arena);
+        Some(out)
+    }
+
+    fn pow(&self, exp: i64, arena: &Arena) -> Option<Self> {
+        if exp == 0 {
+            return Some(Self::one(&self.num.ctx));
+        }
+        let base = if exp < 0 {
+            if self.is_zero() {
+                return None;
+            }
+            Self {
+                num: self.den.clone(),
+                den: self.num.clone(),
+            }
+        } else {
+            self.clone()
+        };
+        let mut e = exp.unsigned_abs();
+        let mut acc = Self::one(&self.num.ctx);
+        let mut cur = base;
+        while e > 0 {
+            if e & 1 == 1 {
+                acc = acc.mul(&cur, arena);
+            }
+            e >>= 1;
+            if e > 0 {
+                cur = cur.mul(&cur, arena);
+            }
+        }
+        Some(acc)
+    }
+
+    fn to_expr(&self, arena: &Arena, kind: RegionKind, gens: &[ExprId]) -> ExprId {
+        if self.num.is_empty() {
+            return ExprId::ZERO;
+        }
+        let num = self.num.to_dag(arena, kind, gens);
+        if is_constant_poly(&self.den) && self.den.coeff_of(0) == Coeff8::ONE {
+            return num;
+        }
+        let den = self.den.to_dag(arena, kind, gens);
+        let inv = arena.pow(kind, den, arena.int(kind, -1));
+        arena.mul(kind, &[num, inv])
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RatMat {
+    rows: usize,
+    cols: usize,
+    data: Vec<RatFun>,
+}
+
+impl RatMat {
+    fn zero(ctx: &MPolyCtx, rows: usize, cols: usize) -> Self {
+        Self {
+            rows,
+            cols,
+            data: vec![RatFun::zero(ctx); rows * cols],
+        }
+    }
+
+    fn identity(ctx: &MPolyCtx, n: usize) -> Self {
+        let mut m = Self::zero(ctx, n, n);
+        for i in 0..n {
+            m.data[i * n + i] = RatFun::one(ctx);
+        }
+        m
+    }
+
+    fn get(&self, r: usize, c: usize) -> &RatFun {
+        &self.data[r * self.cols + c]
+    }
+
+    fn set(&mut self, r: usize, c: usize, v: RatFun) {
+        self.data[r * self.cols + c] = v;
+    }
+
+    fn swap_rows(&mut self, a: usize, b: usize) {
+        if a == b {
+            return;
+        }
+        for c in 0..self.cols {
+            self.data.swap(a * self.cols + c, b * self.cols + c);
+        }
+    }
+
+    fn mul(&self, other: &Self, arena: &Arena) -> Self {
+        debug_assert_eq!(self.cols, other.rows);
+        let ctx = &self.data[0].num.ctx;
+        let mut out = Self::zero(ctx, self.rows, other.cols);
+        for i in 0..self.rows {
+            for k in 0..self.cols {
+                let a = self.get(i, k);
+                if a.is_zero() {
+                    continue;
+                }
+                for j in 0..other.cols {
+                    let b = other.get(k, j);
+                    if b.is_zero() {
+                        continue;
+                    }
+                    let prod = a.mul(b, arena);
+                    let cur = out.get(i, j).clone();
+                    out.set(i, j, cur.add(&prod, arena));
+                }
+            }
+        }
+        out
+    }
+
+    fn trace(&self, arena: &Arena) -> RatFun {
+        let ctx = &self.data[0].num.ctx;
+        let mut acc = RatFun::zero(ctx);
+        for i in 0..self.rows.min(self.cols) {
+            acc = acc.add(self.get(i, i), arena);
+        }
+        acc
+    }
+}
+
+fn expr_exponent(arena: &Arena, id: ExprId) -> Option<i64> {
+    let c = arena.coeff_of(id)?;
+    c.to_i64(arena.big_of_coeff(c))
+}
+
+fn ratfun_from_expr(
+    arena: &Arena,
+    root: ExprId,
+    gens: &[ExprId],
+    ctx: &MPolyCtx,
+) -> Option<RatFun> {
+    let mut gen_index: HashMap<u32, usize> = HashMap::new();
+    for (i, &g) in gens.iter().enumerate() {
+        if arena.op(g) == Op::Sym {
+            gen_index.insert(arena.node(g).payload, i);
+        }
+    }
+    let mut memo: HashMap<ExprId, RatFun> = HashMap::new();
+    for item in arena.post_order(root) {
+        let (id, _) = item.ok()?;
+        if memo.contains_key(&id) {
+            continue;
+        }
+        let n = arena.node(id);
+        let value = match n.op() {
+            Op::Zero => RatFun::zero(ctx),
+            Op::Int | Op::Rat => RatFun::constant(ctx, arena.coeff_of(id)?),
+            Op::Sym => {
+                let gi = *gen_index.get(&n.payload)?;
+                let mut exp = vec![0u64; ctx.nvars];
+                exp[gi] = 1;
+                let mut p = MPoly::new(ctx.clone());
+                p.push_term(&ctx.pack(&exp), Coeff8::ONE);
+                RatFun {
+                    num: p,
+                    den: MPoly::one(ctx),
+                }
+            }
+            Op::Add => {
+                let mut acc: Option<RatFun> = None;
+                for &c in arena.children_of(id) {
+                    let v = memo.get(&c)?.clone();
+                    acc = Some(match acc {
+                        Some(a) => a.add(&v, arena),
+                        None => v,
+                    });
+                }
+                acc.unwrap_or_else(|| RatFun::zero(ctx))
+            }
+            Op::Mul => {
+                let mut acc: Option<RatFun> = None;
+                for &c in arena.children_of(id) {
+                    let v = memo.get(&c)?.clone();
+                    acc = Some(match acc {
+                        Some(a) => a.mul(&v, arena),
+                        None => v,
+                    });
+                }
+                acc.unwrap_or_else(|| RatFun::one(ctx))
+            }
+            Op::Pow => {
+                let ch = arena.children_of(id);
+                if ch.len() != 2 {
+                    return None;
+                }
+                let base = memo.get(&ch[0])?.clone();
+                let e = expr_exponent(arena, ch[1])?;
+                base.pow(e, arena)?
+            }
+            Op::Fun | Op::Ext => return None,
+        };
+        memo.insert(id, value);
+    }
+    memo.get(&root).cloned()
+}
+
+fn ratmat_from_exprs(
+    arena: &Arena,
+    rows: usize,
+    cols: usize,
+    entries: &[ExprId],
+    gens: &[ExprId],
+    ctx: &MPolyCtx,
+) -> Option<RatMat> {
+    let mut data = Vec::with_capacity(entries.len());
+    for &e in entries {
+        data.push(ratfun_from_expr(arena, e, gens, ctx)?);
+    }
+    Some(RatMat { rows, cols, data })
+}
+
+// ----------------------------------------------------------------------
+// Matrix algorithms over rational functions
+// ----------------------------------------------------------------------
+
+fn det_rat(m: &RatMat, arena: &Arena) -> RatFun {
+    let n = m.rows;
+    let ctx = &m.data[0].num.ctx;
+    if n == 0 {
+        return RatFun::one(ctx);
+    }
+    assert_eq!(m.rows, m.cols, "determinant requires a square matrix");
+    if n == 1 {
+        return m.get(0, 0).clone();
+    }
+    if n == 2 {
+        let a = m.get(0, 0).mul(m.get(1, 1), arena);
+        let b = m.get(0, 1).mul(m.get(1, 0), arena);
+        return a.sub(&b, arena);
+    }
+    if n == 3 {
+        let t1 = m.get(0, 0).mul(m.get(1, 1), arena).mul(m.get(2, 2), arena);
+        let t2 = m.get(0, 1).mul(m.get(1, 2), arena).mul(m.get(2, 0), arena);
+        let t3 = m.get(0, 2).mul(m.get(1, 0), arena).mul(m.get(2, 1), arena);
+        let t4 = m.get(0, 2).mul(m.get(1, 1), arena).mul(m.get(2, 0), arena);
+        let t5 = m.get(0, 0).mul(m.get(1, 2), arena).mul(m.get(2, 1), arena);
+        let t6 = m.get(0, 1).mul(m.get(1, 0), arena).mul(m.get(2, 2), arena);
+        return t1
+            .add(&t2, arena)
+            .add(&t3, arena)
+            .sub(&t4, arena)
+            .sub(&t5, arena)
+            .sub(&t6, arena);
+    }
+    // Fraction-free Bareiss elimination.
+    let mut a = m.clone();
+    let mut sign = RatFun::one(ctx);
+    let mut prev = RatFun::one(ctx);
+    for k in 0..n - 1 {
+        if a.get(k, k).is_zero() {
+            let mut found = None;
+            for i in k + 1..n {
+                if !a.get(i, k).is_zero() {
+                    found = Some(i);
+                    break;
+                }
+            }
+            let Some(i) = found else {
+                return RatFun::zero(ctx);
+            };
+            a.swap_rows(k, i);
+            sign = sign.neg(arena);
+        }
+        let pivot = a.get(k, k).clone();
+        for i in k + 1..n {
+            let aik = a.get(i, k).clone();
+            for j in k + 1..n {
+                let first = pivot.mul(a.get(i, j), arena);
+                let second = aik.mul(a.get(k, j), arena);
+                let numer = first.sub(&second, arena);
+                let value = numer.div(&prev, arena).unwrap_or_else(|| RatFun::zero(ctx));
+                a.set(i, j, value);
+            }
+        }
+        prev = pivot;
+    }
+    sign.mul(a.get(n - 1, n - 1), arena)
+}
+
+fn rref_rat(m: &RatMat, arena: &Arena) -> (RatMat, Vec<usize>) {
+    let ctx = &m.data[0].num.ctx;
+    let mut a = m.clone();
+    let mut pivot_row = 0usize;
+    let mut pivots = Vec::new();
+    for col in 0..a.cols {
+        if pivot_row >= a.rows {
+            break;
+        }
+        let mut found = None;
+        for r in pivot_row..a.rows {
+            if !a.get(r, col).is_zero() {
+                found = Some(r);
+                break;
+            }
+        }
+        let Some(r) = found else { continue };
+        a.swap_rows(pivot_row, r);
+        let pivot = a.get(pivot_row, col).clone();
+        for j in col..a.cols {
+            let v = a.get(pivot_row, j).clone();
+            let q = v.div(&pivot, arena).unwrap_or_else(|| RatFun::zero(ctx));
+            a.set(pivot_row, j, q);
+        }
+        for i in 0..a.rows {
+            if i == pivot_row {
+                continue;
+            }
+            let f = a.get(i, col).clone();
+            if f.is_zero() {
+                continue;
+            }
+            for j in col..a.cols {
+                let prod = f.mul(a.get(pivot_row, j), arena);
+                let v = a.get(i, j).sub(&prod, arena);
+                a.set(i, j, v);
+            }
+        }
+        pivots.push(col);
+        pivot_row += 1;
+    }
+    (a, pivots)
+}
+
+fn solve_rat(a: &RatMat, b: &[RatFun], arena: &Arena) -> Option<Vec<RatFun>> {
+    assert_eq!(a.rows, b.len(), "rhs length mismatch");
+    let ctx = &a.data[0].num.ctx;
+    let mut aug = RatMat::zero(ctx, a.rows, a.cols + 1);
+    for i in 0..a.rows {
+        for j in 0..a.cols {
+            aug.set(i, j, a.get(i, j).clone());
+        }
+        aug.set(i, a.cols, b[i].clone());
+    }
+    let (r, pivots) = rref_rat(&aug, arena);
+    if pivots.iter().any(|&c| c == a.cols) {
+        return None;
+    }
+    let mut x = vec![RatFun::zero(ctx); a.cols];
+    for (row, &col) in pivots.iter().enumerate() {
+        x[col] = r.get(row, a.cols).clone();
+    }
+    Some(x)
+}
+
+fn inv_rat(m: &RatMat, arena: &Arena) -> Option<RatMat> {
+    if m.rows != m.cols {
+        return None;
+    }
+    let n = m.rows;
+    let ctx = &m.data[0].num.ctx;
+    let mut aug = RatMat::zero(ctx, n, 2 * n);
+    for i in 0..n {
+        for j in 0..n {
+            aug.set(i, j, m.get(i, j).clone());
+        }
+        aug.set(i, n + i, RatFun::one(ctx));
+    }
+    let (r, pivots) = rref_rat(&aug, arena);
+    if pivots.len() != n || pivots.iter().any(|&c| c >= n) {
+        return None;
+    }
+    let mut out = RatMat::zero(ctx, n, n);
+    for i in 0..n {
+        for j in 0..n {
+            out.set(i, j, r.get(i, n + j).clone());
+        }
+    }
+    Some(out)
+}
+
+fn nullspace_rat(m: &RatMat, arena: &Arena) -> Vec<Vec<RatFun>> {
+    let ctx = &m.data[0].num.ctx;
+    let (r, pivots) = rref_rat(m, arena);
+    let mut free = Vec::new();
+    for c in 0..m.cols {
+        if !pivots.contains(&c) {
+            free.push(c);
+        }
+    }
+    let mut out = Vec::with_capacity(free.len());
+    for f in free {
+        let mut v = vec![RatFun::zero(ctx); m.cols];
+        v[f] = RatFun::one(ctx);
+        for (row, &pc) in pivots.iter().enumerate() {
+            v[pc] = r.get(row, f).neg(arena);
+        }
+        out.push(v);
+    }
+    out
+}
+
+fn charpoly_coeffs_rat(m: &RatMat, arena: &Arena) -> Vec<RatFun> {
+    let n = m.rows;
+    let ctx = &m.data[0].num.ctx;
+    let mut coeffs = Vec::with_capacity(n);
+    let mut mk = RatMat::identity(ctx, n);
+    for k in 1..=n {
+        let am = m.mul(&mk, arena);
+        let tr = am.trace(arena);
+        let ck = tr.neg(arena).div(
+            &RatFun::constant(ctx, Coeff8::from_i128(k as i128, &arena.base_big)),
+            arena,
+        );
+        let ck = match ck {
+            Some(v) => v,
+            None => RatFun::zero(ctx),
+        };
+        coeffs.push(ck.clone());
+        let mut next = am;
+        for i in 0..n {
+            let v = next.get(i, i).add(&ck, arena);
+            next.set(i, i, v);
+        }
+        mk = next;
+    }
+    coeffs
+}
+
+// ----------------------------------------------------------------------
+// Structural ExprId fallbacks
+// ----------------------------------------------------------------------
+
+fn expr_div(arena: &Arena, kind: RegionKind, a: ExprId, b: ExprId) -> ExprId {
+    if b == ExprId::ONE {
+        a
+    } else {
+        let inv = arena.pow(kind, b, arena.int(kind, -1));
+        arena.mul(kind, &[a, inv])
+    }
+}
+
+fn expr_mat_mul(
+    arena: &Arena,
+    kind: RegionKind,
+    a: &[ExprId],
+    ar: usize,
+    ac: usize,
+    b: &[ExprId],
+    bc: usize,
+) -> Vec<ExprId> {
+    let mut out = vec![ExprId::ZERO; ar * bc];
+    for i in 0..ar {
+        for k in 0..ac {
+            let av = a[i * ac + k];
+            if av == ExprId::ZERO {
+                continue;
+            }
+            for j in 0..bc {
+                let bv = b[k * bc + j];
+                if bv == ExprId::ZERO {
+                    continue;
+                }
+                let prod = arena.mul(kind, &[av, bv]);
+                let idx = i * bc + j;
+                out[idx] = arena.add(kind, &[out[idx], prod]);
+            }
+        }
+    }
+    out
+}
+
+fn rref_expr(
+    arena: &Arena,
+    kind: RegionKind,
+    rows: usize,
+    cols: usize,
+    entries: &[ExprId],
+) -> (Vec<ExprId>, Vec<usize>) {
+    let mut a = entries.to_vec();
+    let mut pivot_row = 0usize;
+    let mut pivots = Vec::new();
+    for col in 0..cols {
+        if pivot_row >= rows {
+            break;
+        }
+        let mut found = None;
+        for r in pivot_row..rows {
+            if a[r * cols + col] != ExprId::ZERO {
+                found = Some(r);
+                break;
+            }
+        }
+        let Some(r) = found else { continue };
+        if r != pivot_row {
+            for j in 0..cols {
+                a.swap(pivot_row * cols + j, r * cols + j);
+            }
+        }
+        let pivot = a[pivot_row * cols + col];
+        for j in col..cols {
+            let v = a[pivot_row * cols + j];
+            a[pivot_row * cols + j] = expr_div(arena, kind, v, pivot);
+        }
+        for i in 0..rows {
+            if i == pivot_row {
+                continue;
+            }
+            let f = a[i * cols + col];
+            if f == ExprId::ZERO {
+                continue;
+            }
+            for j in col..cols {
+                let prod = arena.mul(kind, &[f, a[pivot_row * cols + j]]);
+                let v = arena.sub(kind, a[i * cols + j], prod);
+                a[i * cols + j] = v;
+            }
+        }
+        pivots.push(col);
+        pivot_row += 1;
+    }
+    (a, pivots)
+}
+
+fn charpoly_coeffs_expr(
+    arena: &Arena,
+    kind: RegionKind,
+    n: usize,
+    entries: &[ExprId],
+) -> Vec<ExprId> {
+    let mut mk = vec![ExprId::ZERO; n * n];
+    for i in 0..n {
+        mk[i * n + i] = ExprId::ONE;
+    }
+    let mut coeffs = Vec::with_capacity(n);
+    for k in 1..=n {
+        let am = expr_mat_mul(arena, kind, entries, n, n, &mk, n);
+        let mut tr = ExprId::ZERO;
+        for i in 0..n {
+            tr = arena.add(kind, &[tr, am[i * n + i]]);
+        }
+        let denom = arena.int(kind, k as i64);
+        let ck = expr_div(arena, kind, arena.neg(kind, tr), denom);
+        coeffs.push(ck);
+        let mut next = am;
+        for i in 0..n {
+            next[i * n + i] = arena.add(kind, &[next[i * n + i], ck]);
+        }
+        mk = next;
+    }
+    coeffs
+}
+
+// ----------------------------------------------------------------------
+// Arena plumbing
+// ----------------------------------------------------------------------
+
+fn collect_symbols(arena: &Arena, roots: &[ExprId]) -> Vec<zym_core::SymbolId> {
+    let mut seen = std::collections::HashSet::new();
+    let mut stack: Vec<ExprId> = roots.to_vec();
+    while let Some(id) = stack.pop() {
+        let n = arena.node(id);
+        if n.op() == Op::Sym {
+            seen.insert(n.payload);
+        }
+        if !n.is_leaf() {
+            for &c in arena.children_of(id) {
+                stack.push(c);
+            }
+        }
+    }
+    let mut ids: Vec<zym_core::SymbolId> = seen.into_iter().map(zym_core::SymbolId).collect();
+    ids.sort_by(|a, b| arena.symbols.name(*a).cmp(arena.symbols.name(*b)));
+    ids
+}
+
+fn copy_in(arena: &Arena, src: &Arena, ids: &[ExprId]) -> Vec<ExprId> {
+    ids.iter()
+        .map(|&id| {
+            arena
+                .copy_expr_from(src, id, RegionKind::Base)
+                .expect("symbolic matrix entry must be copyable into the private arena")
+        })
+        .collect()
+}
+
+fn copy_out(arena: &Arena, src: &Arena, ids: &[ExprId]) -> Vec<ExprId> {
+    ids.iter()
+        .map(|&id| {
+            arena
+                .copy_expr_from(src, id, RegionKind::Base)
+                .expect("symbolic result must be copyable into the caller arena")
+        })
+        .collect()
+}
+
+fn setup_symbolic_ctx(arena: &Arena, entries: &[ExprId]) -> (Vec<ExprId>, MPolyCtx) {
+    let syms = collect_symbols(arena, entries);
+    let gens: Vec<ExprId> = syms
+        .iter()
+        .map(|&s| arena.intern_sym(RegionKind::Base, s))
+        .collect();
+    if gens.is_empty() {
+        // Constant matrices still need a one-variable context.
+        let dummy = arena.symbol("__zym_sym_matrix_dummy");
+        return (
+            vec![arena.intern_sym(RegionKind::Base, dummy)],
+            MPolyCtx::with_bits(1, PolyOrdering::DegRevLex, 21),
+        );
+    }
+    let n = gens.len();
+    (gens, MPolyCtx::with_bits(n, PolyOrdering::DegRevLex, 21))
+}
+
+/// Determinant of a symbolic square matrix.
+pub fn det(arena: &Arena, m: &SymMatrix) -> ExprId {
+    assert!(m.is_square(), "determinant requires a square matrix");
+    if m.rows == 0 {
+        return ExprId::ONE;
+    }
+    let pa = private_arena();
+    let priv_arena = pa.arena();
+    let local = copy_in(priv_arena, arena, &m.entries);
+    let (gens, ctx) = setup_symbolic_ctx(priv_arena, &local);
+    let out = if let Some(rm) = ratmat_from_exprs(priv_arena, m.rows, m.cols, &local, &gens, &ctx) {
+        det_rat(&rm, priv_arena).to_expr(priv_arena, RegionKind::Base, &gens)
+    } else if m.rows == 0 {
+        ExprId::ONE
+    } else {
+        let coeffs = charpoly_coeffs_expr(priv_arena, RegionKind::Base, m.rows, &local);
+        let det = coeffs.last().copied().unwrap_or(ExprId::ZERO);
+        if m.rows % 2 == 0 {
+            det
+        } else {
+            priv_arena.neg(RegionKind::Base, det)
+        }
+    };
+    copy_out(arena, priv_arena, &[out])[0]
+}
+
+/// Reduced row echelon form and pivot columns.
+pub fn rref(arena: &Arena, m: &SymMatrix) -> (SymMatrix, Vec<usize>) {
+    if m.rows == 0 || m.cols == 0 {
+        return (SymMatrix::new(m.rows, m.cols, Vec::new()), Vec::new());
+    }
+    let pa = private_arena();
+    let priv_arena = pa.arena();
+    let local = copy_in(priv_arena, arena, &m.entries);
+    let (gens, ctx) = setup_symbolic_ctx(priv_arena, &local);
+    let (entries, pivots) =
+        if let Some(rm) = ratmat_from_exprs(priv_arena, m.rows, m.cols, &local, &gens, &ctx) {
+            let (r, p) = rref_rat(&rm, priv_arena);
+            let entries = r
+                .data
+                .iter()
+                .map(|v| v.to_expr(priv_arena, RegionKind::Base, &gens))
+                .collect();
+            (entries, p)
+        } else {
+            rref_expr(priv_arena, RegionKind::Base, m.rows, m.cols, &local)
+        };
+    let copied = copy_out(arena, priv_arena, &entries);
+    (SymMatrix::new(m.rows, m.cols, copied), pivots)
+}
+
+/// Solves `A x = b` exactly; `None` when the system is inconsistent.
+pub fn solve(arena: &Arena, m: &SymMatrix, b: &[ExprId]) -> Option<Vec<ExprId>> {
+    assert_eq!(m.rows, b.len(), "rhs length mismatch");
+    if m.rows == 0 {
+        return Some(vec![ExprId::ZERO; m.cols]);
+    }
+    if m.cols == 0 {
+        return if b.iter().all(|&v| v == ExprId::ZERO) {
+            Some(Vec::new())
+        } else {
+            None
+        };
+    }
+    let pa = private_arena();
+    let priv_arena = pa.arena();
+    let mut inputs = m.entries.clone();
+    inputs.extend_from_slice(b);
+    let local = copy_in(priv_arena, arena, &inputs);
+    let local_a = &local[..m.entries.len()];
+    let local_b = &local[m.entries.len()..];
+    let (gens, ctx) = setup_symbolic_ctx(priv_arena, &local);
+    let entries =
+        if let Some(rm) = ratmat_from_exprs(priv_arena, m.rows, m.cols, local_a, &gens, &ctx) {
+            let rhs: Option<Vec<RatFun>> = local_b
+                .iter()
+                .map(|&e| ratfun_from_expr(priv_arena, e, &gens, &ctx))
+                .collect();
+            let rhs = rhs?;
+            let sol = solve_rat(&rm, &rhs, priv_arena)?;
+            sol.iter()
+                .map(|v| v.to_expr(priv_arena, RegionKind::Base, &gens))
+                .collect::<Vec<_>>()
+        } else {
+            let mut aug = vec![ExprId::ZERO; m.rows * (m.cols + 1)];
+            for i in 0..m.rows {
+                for j in 0..m.cols {
+                    aug[i * (m.cols + 1) + j] = local_a[i * m.cols + j];
+                }
+                aug[i * (m.cols + 1) + m.cols] = local_b[i];
+            }
+            let (r, pivots) = rref_expr(priv_arena, RegionKind::Base, m.rows, m.cols + 1, &aug);
+            if pivots.iter().any(|&c| c == m.cols) {
+                return None;
+            }
+            let mut x = vec![ExprId::ZERO; m.cols];
+            for (row, &col) in pivots.iter().enumerate() {
+                x[col] = r[row * (m.cols + 1) + m.cols];
+            }
+            x
+        };
+    Some(copy_out(arena, priv_arena, &entries))
+}
+
+/// Inverse of a symbolic square matrix.
+pub fn inv(arena: &Arena, m: &SymMatrix) -> Option<SymMatrix> {
+    if !m.is_square() {
+        return None;
+    }
+    let pa = private_arena();
+    let priv_arena = pa.arena();
+    let local = copy_in(priv_arena, arena, &m.entries);
+    let (gens, ctx) = setup_symbolic_ctx(priv_arena, &local);
+    let n = m.rows;
+    if n == 0 {
+        return Some(SymMatrix::new(0, 0, Vec::new()));
+    }
+    let entries = if let Some(rm) = ratmat_from_exprs(priv_arena, n, n, &local, &gens, &ctx) {
+        let inv = inv_rat(&rm, priv_arena)?;
+        inv.data
+            .iter()
+            .map(|v| v.to_expr(priv_arena, RegionKind::Base, &gens))
+            .collect::<Vec<_>>()
+    } else {
+        let mut aug = vec![ExprId::ZERO; n * 2 * n];
+        for i in 0..n {
+            for j in 0..n {
+                aug[i * 2 * n + j] = local[i * n + j];
+            }
+            aug[i * 2 * n + n + i] = ExprId::ONE;
+        }
+        let (r, pivots) = rref_expr(priv_arena, RegionKind::Base, n, 2 * n, &aug);
+        if pivots.len() != n || pivots.iter().any(|&c| c >= n) {
+            return None;
+        }
+        let mut out = vec![ExprId::ZERO; n * n];
+        for i in 0..n {
+            for j in 0..n {
+                out[i * n + j] = r[i * 2 * n + n + j];
+            }
+        }
+        out
+    };
+    let copied = copy_out(arena, priv_arena, &entries);
+    Some(SymMatrix::new(n, n, copied))
+}
+
+/// A basis of the nullspace of `m`.
+pub fn nullspace(arena: &Arena, m: &SymMatrix) -> Vec<Vec<ExprId>> {
+    if m.cols == 0 {
+        return Vec::new();
+    }
+    if m.rows == 0 {
+        return (0..m.cols)
+            .map(|c| {
+                let mut v = vec![ExprId::ZERO; m.cols];
+                v[c] = ExprId::ONE;
+                v
+            })
+            .collect();
+    }
+    let pa = private_arena();
+    let priv_arena = pa.arena();
+    let local = copy_in(priv_arena, arena, &m.entries);
+    let (gens, ctx) = setup_symbolic_ctx(priv_arena, &local);
+    let vectors: Vec<Vec<ExprId>> =
+        if let Some(rm) = ratmat_from_exprs(priv_arena, m.rows, m.cols, &local, &gens, &ctx) {
+            nullspace_rat(&rm, priv_arena)
+                .into_iter()
+                .map(|v| {
+                    v.iter()
+                        .map(|x| x.to_expr(priv_arena, RegionKind::Base, &gens))
+                        .collect()
+                })
+                .collect()
+        } else {
+            let (r, pivots) = rref_expr(priv_arena, RegionKind::Base, m.rows, m.cols, &local);
+            let mut out = Vec::new();
+            for c in 0..m.cols {
+                if pivots.contains(&c) {
+                    continue;
+                }
+                let mut v = vec![ExprId::ZERO; m.cols];
+                v[c] = ExprId::ONE;
+                for (row, &pc) in pivots.iter().enumerate() {
+                    v[pc] = priv_arena.neg(RegionKind::Base, r[row * m.cols + c]);
+                }
+                out.push(v);
+            }
+            out
+        };
+    vectors
+        .into_iter()
+        .map(|v| copy_out(arena, priv_arena, &v))
+        .collect()
+}
+
+/// Coefficients of the characteristic polynomial in descending order:
+/// `[1, c_1, ..., c_n]` for `var^n + c_1 var^(n-1) + ... + c_n`.
+pub fn charpoly_coeffs(arena: &Arena, m: &SymMatrix) -> Vec<ExprId> {
+    assert!(
+        m.is_square(),
+        "characteristic polynomial requires a square matrix"
+    );
+    let pa = private_arena();
+    let priv_arena = pa.arena();
+    let n = m.rows;
+    if n == 0 {
+        return vec![ExprId::ONE];
+    }
+    let local = copy_in(priv_arena, arena, &m.entries);
+    let (gens, ctx) = setup_symbolic_ctx(priv_arena, &local);
+    let internal: Vec<ExprId> =
+        if let Some(rm) = ratmat_from_exprs(priv_arena, n, n, &local, &gens, &ctx) {
+            let coeffs = charpoly_coeffs_rat(&rm, priv_arena);
+            coeffs
+                .iter()
+                .map(|c| c.to_expr(priv_arena, RegionKind::Base, &gens))
+                .collect()
+        } else {
+            charpoly_coeffs_expr(priv_arena, RegionKind::Base, n, &local)
+        };
+    let mut out = Vec::with_capacity(n + 1);
+    out.push(ExprId::ONE);
+    out.extend(copy_out(arena, priv_arena, &internal));
+    out
+}
+
+/// Characteristic polynomial `p(var) = det(var*I - A)`.
+pub fn charpoly(arena: &Arena, m: &SymMatrix, var: ExprId) -> ExprId {
+    assert!(
+        m.is_square(),
+        "characteristic polynomial requires a square matrix"
+    );
+    let coeffs = charpoly_coeffs(arena, m);
+    let n = coeffs.len() - 1;
+    let mut terms = Vec::with_capacity(n + 1);
+    for (i, &c) in coeffs.iter().enumerate() {
+        if c == ExprId::ZERO {
+            continue;
+        }
+        let power = n - i;
+        let vp = match power {
+            0 => ExprId::ONE,
+            1 => var,
+            _ => arena.pow(
+                RegionKind::Base,
+                var,
+                arena.int(RegionKind::Base, power as i64),
+            ),
+        };
+        terms.push(arena.mul(RegionKind::Base, &[c, vp]));
+    }
+    arena.add(RegionKind::Base, &terms)
+}
+
+/// Rewrites a rational expression in canonical cancelled form using exact
+/// polynomial GCD cancellation. Returns the input unchanged when it is not a
+/// rational function (for example when it contains `sin`).
+pub fn simplify_rational_expr(arena: &Arena, e: ExprId) -> ExprId {
+    let pa = private_arena();
+    let priv_arena = pa.arena();
+    let local = copy_in(priv_arena, arena, &[e]);
+    let (gens, ctx) = setup_symbolic_ctx(priv_arena, &local);
+    let Some(rf) = ratfun_from_expr(priv_arena, local[0], &gens, &ctx) else {
+        return e;
+    };
+    let out = rf.to_expr(priv_arena, RegionKind::Base, &gens);
+    copy_out(arena, priv_arena, &[out])[0]
+}
+
+/// Whether a rational expression is exactly zero.
+pub fn is_zero_rational_expr(arena: &Arena, e: ExprId) -> bool {
+    if e == ExprId::ZERO {
+        return true;
+    }
+    let pa = private_arena();
+    let priv_arena = pa.arena();
+    let local = copy_in(priv_arena, arena, &[e]);
+    let (gens, ctx) = setup_symbolic_ctx(priv_arena, &local);
+    ratfun_from_expr(priv_arena, local[0], &gens, &ctx)
+        .map(|r| r.is_zero())
+        .unwrap_or(false)
+}

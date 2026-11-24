@@ -5,7 +5,10 @@
 
 pub mod crt;
 pub mod dense;
+pub mod int_forms;
+pub mod modular_sparse;
 pub mod sparse;
+pub mod symbolic;
 
 pub use crt::{
     coeff_to_integer, integer_mod_u64, integer_to_coeff8, inv_mod_integer, reconstruct_rational,
@@ -19,9 +22,15 @@ pub use dense::{
     solve_multi_mod, DenseMatrix, BAREISS_MAX, COFACTOR_MAX, CRAMER_MAX, CRT_STABLE_BITS, FFLU_MAX,
     MULTI_MOD_PROBE_BATCH, NMOD_MAT_OPTIMAL_MODULUS_BITS, SIMD_LU_MIN_DIM,
 };
+pub use int_forms::{abs_det, hnf, lll, lll_with_delta, snf, IntFormsError, IntMatrix, LllResult};
+pub use modular_sparse::{sparse_echelon_mod, SparseEchelonRow};
 pub use sparse::{
     compile_sparse_lu, compile_with_ordering, exact_min_degree_order, fill_for_order,
     markowitz_order, permutation_odd, solve_transfer_function, solve_transfer_function_with_report,
     Coeff8Csr, CsrMatrix, ExprIdCsr, MnaError, MnaReport, MnaSystem, Ordering, SPoly, SPolyCsr,
     SparseElimOp, SparseLuPlan, SparseSolveMod, SparseSolveScratch, TransferFunction,
+};
+pub use symbolic::{
+    charpoly, charpoly_coeffs, det as sym_det, inv as sym_inv, is_zero_rational_expr, nullspace,
+    rref as sym_rref, simplify_rational_expr, solve as sym_solve, SymMatrix,
 };

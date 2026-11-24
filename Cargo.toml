@@ -9,6 +9,7 @@ members = [
     "crates/zym-jit",
     "crates/zym-rules",
     "crates/zym-calculus",
+    "crates/zym-groebner",
 ]
 
 [package]
@@ -30,6 +31,7 @@ zym-linalg = { path = "crates/zym-linalg" }
 zym-jit = { path = "crates/zym-jit" }
 zym-rules = { path = "crates/zym-rules" }
 zym-calculus = { path = "crates/zym-calculus" }
+zym-groebner = { path = "crates/zym-groebner" }
 
 [[bench]]
 name = "p0_arena_intern"
@@ -69,6 +71,11 @@ harness = false
 [[bench]]
 name = "p5c_calculus"
 path = "benches/p5c_calculus.rs"
+harness = false
+
+[[bench]]
+name = "p5d_groebner_linalg"
+path = "benches/p5d_groebner_linalg.rs"
 harness = false
 
 [workspace.package]
