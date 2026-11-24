@@ -1,0 +1,18 @@
+[package]
+name = "zym-calculus"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Zym calculus: truncated power series, Gruntz limits, tiered symbolic integration and Gosper summation"
+
+[dependencies]
+hashbrown.workspace = true
+zym-core = { path = "../zym-core" }
+zym-poly = { path = "../zym-poly" }
+zym-factor = { path = "../zym-factor" }
+zym-linalg = { path = "../zym-linalg" }
+zym-rules = { path = "../zym-rules" }
+
+[dev-dependencies]
+zym-jit = { path = "../zym-jit" }

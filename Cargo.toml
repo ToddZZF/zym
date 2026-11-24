@@ -8,6 +8,7 @@ members = [
     "crates/zym-linalg",
     "crates/zym-jit",
     "crates/zym-rules",
+    "crates/zym-calculus",
 ]
 
 [package]
@@ -28,6 +29,7 @@ zym-factor = { path = "crates/zym-factor" }
 zym-linalg = { path = "crates/zym-linalg" }
 zym-jit = { path = "crates/zym-jit" }
 zym-rules = { path = "crates/zym-rules" }
+zym-calculus = { path = "crates/zym-calculus" }
 
 [[bench]]
 name = "p0_arena_intern"
@@ -62,6 +64,11 @@ harness = false
 [[bench]]
 name = "p4_rules_simplify"
 path = "benches/p4_rules_simplify.rs"
+harness = false
+
+[[bench]]
+name = "p5c_calculus"
+path = "benches/p5c_calculus.rs"
 harness = false
 
 [workspace.package]

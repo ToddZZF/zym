@@ -1614,9 +1614,23 @@ dependencies = [
  "criterion",
  "malachite-nz",
  "rayon",
+ "zym-calculus",
  "zym-core",
  "zym-factor",
  "zym-gpu",
+ "zym-jit",
+ "zym-linalg",
+ "zym-poly",
+ "zym-rules",
+]
+
+[[package]]
+name = "zym-calculus"
+version = "0.1.0"
+dependencies = [
+ "hashbrown 0.15.5",
+ "zym-core",
+ "zym-factor",
  "zym-jit",
  "zym-linalg",
  "zym-poly",

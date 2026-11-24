@@ -1,0 +1,566 @@
+//! Shared expression helpers: region resolution, exact value extraction,
+//! fresh internal symbols and single-symbol / single-node substitution.
+//!
+//! Every traversal uses an explicit heap stack and a flat memo; the DAG is
+//! never walked recursively.
+
+use hashbrown::HashMap;
+use zym_core::{Arena, BigArena, Coeff8, ConstId, ExprId, Op, RegionKind, SymbolId};
+
+/// Region that owns `id`.
+#[inline(always)]
+pub(crate) fn region_of(id: ExprId) -> RegionKind {
+    if id.is_scratch() {
+        RegionKind::Scratch
+    } else {
+        RegionKind::Base
+    }
+}
+
+/// Big-value arena that owns the coefficients of `id`.
+#[inline(always)]
+pub(crate) fn big_of<'a>(arena: &'a Arena, id: ExprId) -> &'a BigArena {
+    arena.big_for(region_of(id))
+}
+
+/// Exact numeric leaf value as `(numerator, denominator)`.
+#[inline]
+pub(crate) fn rational(arena: &Arena, id: ExprId) -> Option<(i128, i128)> {
+    zym_rules::engine::expr_rational(arena, id)
+}
+
+/// Integer leaf value when it fits `i64`.
+pub(crate) fn int_value(arena: &Arena, id: ExprId) -> Option<i64> {
+    let (n, d) = rational(arena, id)?;
+    if d == 1 {
+        i64::try_from(n).ok()
+    } else {
+        None
+    }
+}
+
+/// Cheap structural zero test (no rewriting).
+#[inline]
+pub(crate) fn is_numeric_zero(arena: &Arena, id: ExprId) -> bool {
+    if id == ExprId::ZERO || arena.op(id) == Op::Zero {
+        return true;
+    }
+    match arena.coeff_of(id) {
+        Some(c) => c.is_zero(big_of(arena, id)),
+        None => false,
+    }
+}
+
+/// Numeric one test.
+#[inline]
+pub(crate) fn is_numeric_one(arena: &Arena, id: ExprId) -> bool {
+    if id == ExprId::ONE {
+        return true;
+    }
+    match arena.coeff_of(id) {
+        Some(c) => c.is_one(big_of(arena, id)),
+        None => false,
+    }
+}
+
+/// Zero test that also runs the fast simplifier, so a coefficient whose terms
+/// cancel symbolically (`sin(1) - sin(1)`, `exp(1)/exp(1) - 1`) is recognised.
+pub(crate) fn is_zero(arena: &Arena, id: ExprId) -> bool {
+    if is_numeric_zero(arena, id) {
+        return true;
+    }
+    zym_rules::simplify_fast(arena, id) == ExprId::ZERO
+}
+
+/// One test that also runs the fast simplifier.
+pub(crate) fn is_one(arena: &Arena, id: ExprId) -> bool {
+    if is_numeric_one(arena, id) {
+        return true;
+    }
+    zym_rules::simplify_fast(arena, id) == ExprId::ONE
+}
+
+/// `NaN` sentinel (the canonical result of an indeterminate numeric fold).
+pub(crate) fn is_nan(arena: &Arena, id: ExprId) -> bool {
+    arena.const_id(id) == Some(ConstId::NaN)
+}
+
+/// `+1` for `+oo`, `-1` for `-oo`.
+pub(crate) fn infinity_sign(arena: &Arena, id: ExprId) -> Option<i8> {
+    match arena.const_id(id)? {
+        ConstId::Infinity => Some(1),
+        ConstId::NegInfinity => Some(-1),
+        _ => None,
+    }
+}
+
+/// True when `expr` contains no occurrence of `var`.
+pub(crate) fn free_of(arena: &Arena, expr: ExprId, var: SymbolId) -> bool {
+    !zym_rules::depends_on(arena, expr, var)
+}
+
+/// Registers a fresh internal symbol derived from `stem`.
+///
+/// The name is probed against the (append-only) symbol table, so repeated
+/// calls inside one arena receive distinct names even when the arena is a
+/// reused thread-local pool.
+pub(crate) fn fresh_symbol(arena: &Arena, stem: &str) -> SymbolId {
+    for i in 0u32.. {
+        let name = format!("{stem}{i}");
+        if arena.symbols.lookup(&name).is_some() {
+            continue;
+        }
+        return arena.symbol(&name);
+    }
+    unreachable!("fresh symbol search is unbounded")
+}
+
+/// Canonical `base^exp` in `kind`, refusing the undefined `0^non-positive`.
+pub(crate) fn build_pow(arena: &Arena, kind: RegionKind, base: ExprId, exp: ExprId) -> ExprId {
+    if arena.op(base) == Op::Zero {
+        if let Some((n, _)) = rational(arena, exp) {
+            if n <= 0 {
+                return arena.const_in(kind, ConstId::NaN);
+            }
+        }
+    }
+    arena.pow(kind, base, exp)
+}
+
+/// Simultaneous substitution of one symbol, rebuilding changed nodes in
+/// `kind`.
+pub(crate) fn subs_symbol(
+    arena: &Arena,
+    kind: RegionKind,
+    expr: ExprId,
+    var: SymbolId,
+    repl: ExprId,
+) -> ExprId {
+    if free_of(arena, expr, var) {
+        return expr;
+    }
+    let mut memo: HashMap<ExprId, ExprId> = HashMap::new();
+    let mut stack: Vec<(ExprId, usize)> = vec![(expr, 0)];
+    while let Some(&(id, next)) = stack.last() {
+        let children = arena.children_of(id);
+        if next < children.len() {
+            let c = children[next];
+            stack.last_mut().expect("non-empty stack").1 += 1;
+            if c != id && !memo.contains_key(&c) {
+                stack.push((c, 0));
+            }
+            continue;
+        }
+        stack.pop();
+        let node = arena.node(id);
+        let out = if node.op() == Op::Sym && node.payload == var.0 {
+            repl
+        } else if node.is_leaf() {
+            id
+        } else {
+            let mut children_out: Vec<ExprId> = Vec::with_capacity(children.len());
+            let mut changed = false;
+            for &c in children {
+                let nc = memo.get(&c).copied().unwrap_or(c);
+                if nc != c {
+                    changed = true;
+                }
+                children_out.push(nc);
+            }
+            if changed {
+                zym_rules::rebuild_node(arena, kind, id, &children_out)
+            } else {
+                id
+            }
+        };
+        memo.insert(id, out);
+    }
+    memo.get(&expr).copied().unwrap_or(expr)
+}
+
+/// Simultaneous substitution of a set of nodes (maximal subexpressions).
+///
+/// Replacements are built by the caller and are **not** re-scanned, which is
+/// exactly the Gruntz `rewrite` contract for the mrv class.
+pub(crate) fn subs_nodes(
+    arena: &Arena,
+    kind: RegionKind,
+    expr: ExprId,
+    replacements: &[(ExprId, ExprId)],
+) -> ExprId {
+    if replacements.is_empty() {
+        return expr;
+    }
+    let map: HashMap<ExprId, ExprId> = replacements.iter().copied().collect();
+    let mut memo: HashMap<ExprId, ExprId> = HashMap::new();
+    let mut stack: Vec<(ExprId, usize)> = vec![(expr, 0)];
+    while let Some(&(id, next)) = stack.last() {
+        if next == 0 {
+            if let Some(&repl) = map.get(&id) {
+                stack.pop();
+                memo.insert(id, repl);
+                continue;
+            }
+        }
+        let children = arena.children_of(id);
+        if next < children.len() {
+            let c = children[next];
+            stack.last_mut().expect("non-empty stack").1 += 1;
+            if c != id && !memo.contains_key(&c) {
+                stack.push((c, 0));
+            }
+            continue;
+        }
+        stack.pop();
+        let node = arena.node(id);
+        let out = if node.is_leaf() {
+            id
+        } else {
+            let mut children_out: Vec<ExprId> = Vec::with_capacity(children.len());
+            let mut changed = false;
+            for &c in children {
+                let nc = memo.get(&c).copied().unwrap_or(c);
+                if nc != c {
+                    changed = true;
+                }
+                children_out.push(nc);
+            }
+            if changed {
+                zym_rules::rebuild_node(arena, kind, id, &children_out)
+            } else {
+                id
+            }
+        };
+        memo.insert(id, out);
+    }
+    memo.get(&expr).copied().unwrap_or(expr)
+}
+
+/// Collects the distinct maximal `exp(...)` subexpressions of `expr`.
+pub(crate) fn exp_atoms(arena: &Arena, expr: ExprId) -> Vec<ExprId> {
+    let mut out = Vec::new();
+    let mut seen: HashMap<ExprId, ()> = HashMap::new();
+    let mut stack = vec![expr];
+    while let Some(id) = stack.pop() {
+        if seen.insert(id, ()).is_some() {
+            continue;
+        }
+        if arena.fun_kind(id) == Some(zym_core::FunKind::Exp) {
+            out.push(id);
+            // Do not descend into the argument: `exp(exp(x))` contributes the
+            // outer atom; the inner one is a different tower level and is
+            // handled by the recursive limit of the exponent.
+            continue;
+        }
+        for &c in arena.children_of(id) {
+            stack.push(c);
+        }
+    }
+    out
+}
+
+/// Rewrites every variable power `a^b` with a non-constant exponent to
+/// `exp(b*log(a))`, bottom-up. Integer exponents keep their power form.
+pub(crate) fn rewrite_variable_powers(
+    arena: &Arena,
+    kind: RegionKind,
+    expr: ExprId,
+    var: SymbolId,
+) -> ExprId {
+    let mut memo: HashMap<ExprId, ExprId> = HashMap::new();
+    let mut stack: Vec<(ExprId, usize)> = vec![(expr, 0)];
+    while let Some(&(id, next)) = stack.last() {
+        let children = arena.children_of(id);
+        if next < children.len() {
+            let c = children[next];
+            stack.last_mut().expect("non-empty stack").1 += 1;
+            if c != id && !memo.contains_key(&c) {
+                stack.push((c, 0));
+            }
+            continue;
+        }
+        stack.pop();
+        let node = arena.node(id);
+        let mut children_out: Vec<ExprId> = Vec::with_capacity(children.len());
+        let mut changed = false;
+        for &c in children {
+            let nc = memo.get(&c).copied().unwrap_or(c);
+            if nc != c {
+                changed = true;
+            }
+            children_out.push(nc);
+        }
+        let out = if node.op() == Op::Pow && children_out.len() == 2 {
+            let base = children_out[0];
+            let exp = children_out[1];
+            let integer_exp = rational(arena, exp).map(|(_, d)| d == 1).unwrap_or(false);
+            let relevant = !free_of(arena, base, var) || !free_of(arena, exp, var);
+            if !integer_exp && relevant {
+                let log = arena.fun(kind, zym_core::FunKind::Log, &[base]);
+                let prod = arena.mul(kind, &[exp, log]);
+                arena.fun(kind, zym_core::FunKind::Exp, &[prod])
+            } else if changed {
+                zym_rules::rebuild_node(arena, kind, id, &children_out)
+            } else {
+                id
+            }
+        } else if changed {
+            zym_rules::rebuild_node(arena, kind, id, &children_out)
+        } else {
+            id
+        };
+        memo.insert(id, out);
+    }
+    memo.get(&expr).copied().unwrap_or(expr)
+}
+
+/// Builds the canonical `num/den` rational leaf in `kind`.
+pub(crate) fn build_rat(arena: &Arena, kind: RegionKind, num: i128, den: i128) -> ExprId {
+    let c = if den == 1 && num >= i64::MIN as i128 && num <= i64::MAX as i128 {
+        Coeff8::from_small_int_const(num as i64)
+    } else {
+        Coeff8::from_rat_i128(num, den, arena.big_for(kind)).expect("non-zero denominator")
+    };
+    arena.intern_int(kind, c)
+}
+
+/// Exact rational content of a coefficient owned by `big`.
+pub(crate) fn coeff_rat(big: &BigArena, c: Coeff8) -> Option<(i128, i128)> {
+    if let Some(v) = c.as_small_int() {
+        return Some((v as i128, 1));
+    }
+    if let Some((n, d)) = c.as_small_rat() {
+        return Some((n as i128, d as i128));
+    }
+    let v = c.to_bigval(big);
+    let num = i128::try_from(&v.num).ok()?;
+    let den = i128::try_from(&v.den).ok()?;
+    Some((num, den))
+}
+
+/// Coefficient value of `num/den` owned by `big`.
+pub(crate) fn coeff_from_rat(big: &BigArena, num: i128, den: i128) -> Option<Coeff8> {
+    Coeff8::from_rat_i128(num, den, big)
+}
+
+/// Splits a rational expression into `(numerator, denominator)` without
+/// expanding the denominator.
+pub(crate) fn split_fraction(arena: &Arena, expr: ExprId) -> (ExprId, ExprId) {
+    let combined = zym_rules::together(arena, expr);
+    let mut nums: Vec<ExprId> = Vec::new();
+    let mut dens: Vec<ExprId> = Vec::new();
+    match arena.op(combined) {
+        Op::Mul => {
+            for &f in arena.children_of(combined) {
+                split_factor(arena, f, &mut nums, &mut dens);
+            }
+        }
+        _ => split_factor(arena, combined, &mut nums, &mut dens),
+    }
+    let num = arena.mul(RegionKind::Base, &nums);
+    let den = arena.mul(RegionKind::Base, &dens);
+    (num, den)
+}
+
+fn split_factor(arena: &Arena, f: ExprId, nums: &mut Vec<ExprId>, dens: &mut Vec<ExprId>) {
+    if arena.op(f) == Op::Pow {
+        let ch = arena.children_of(f);
+        if ch.len() == 2 {
+            if let Some(n) = int_value(arena, ch[1]) {
+                if n < 0 {
+                    let pos = arena.int(RegionKind::Base, -n);
+                    dens.push(arena.pow(RegionKind::Base, ch[0], pos));
+                    return;
+                }
+            }
+        }
+    }
+    nums.push(f);
+}
+
+/// Expression-level division `a / b`.
+pub(crate) fn div(arena: &Arena, kind: RegionKind, a: ExprId, b: ExprId) -> ExprId {
+    let inv = build_pow(arena, kind, b, arena.int(kind, -1));
+    arena.mul(kind, &[a, inv])
+}
+
+/// Normalises every product of exponentials into a single `exp(sum)`.
+///
+/// `exp(u) * exp(v)^-1` becomes `exp(u - v)`, so a shift ratio such as
+/// `2^(k+1)/2^k` folds to the constant `2`. The rewrite is bottom-up, so
+/// products nested inside sums are normalised too.
+pub(crate) fn normalize_exponential_products(
+    arena: &Arena,
+    kind: RegionKind,
+    expr: ExprId,
+) -> ExprId {
+    let mut memo: HashMap<ExprId, ExprId> = HashMap::new();
+    let mut stack: Vec<(ExprId, usize)> = vec![(expr, 0)];
+    while let Some(&(id, next)) = stack.last() {
+        let children = arena.children_of(id);
+        if next < children.len() {
+            let c = children[next];
+            stack.last_mut().expect("non-empty").1 += 1;
+            if c != id && !memo.contains_key(&c) {
+                stack.push((c, 0));
+            }
+            continue;
+        }
+        stack.pop();
+        let node = arena.node(id);
+        let out = if node.is_leaf() {
+            id
+        } else {
+            let kids: Vec<ExprId> = children
+                .iter()
+                .map(|&c| memo.get(&c).copied().unwrap_or(c))
+                .collect();
+            let rebuilt = if kids == children {
+                id
+            } else {
+                zym_rules::rebuild_node(arena, kind, id, &kids)
+            };
+            if arena.op(rebuilt) == Op::Mul {
+                normalize_one_product(arena, kind, rebuilt)
+            } else {
+                rebuilt
+            }
+        };
+        memo.insert(id, out);
+    }
+    memo.get(&expr).copied().unwrap_or(expr)
+}
+
+fn normalize_one_product(arena: &Arena, kind: RegionKind, product: ExprId) -> ExprId {
+    // Flatten nested products and reciprocal products so every exponential is
+    // visible as a top-level factor.
+    let mut work: Vec<ExprId> = arena.children_of(product).to_vec();
+    let mut flat: Vec<ExprId> = Vec::new();
+    while let Some(f) = work.pop() {
+        if arena.op(f) == Op::Mul {
+            for &c in arena.children_of(f) {
+                work.push(c);
+            }
+            continue;
+        }
+        if arena.op(f) == Op::Pow {
+            let ch = arena.children_of(f);
+            if ch.len() == 2
+                && rational(arena, ch[1]) == Some((-1, 1))
+                && arena.op(ch[0]) == Op::Mul
+            {
+                for &c in arena.children_of(ch[0]) {
+                    work.push(arena.pow(kind, c, arena.int(kind, -1)));
+                }
+                continue;
+            }
+        }
+        flat.push(f);
+    }
+    let mut exponents: Vec<ExprId> = Vec::new();
+    let mut rest: Vec<ExprId> = Vec::new();
+    for f in flat {
+        if arena.fun_kind(f) == Some(zym_core::FunKind::Exp) {
+            let ch = arena.children_of(f);
+            if ch.len() == 1 {
+                exponents.push(ch[0]);
+                continue;
+            }
+        }
+        if arena.op(f) == Op::Pow {
+            let ch = arena.children_of(f);
+            if ch.len() == 2
+                && arena.fun_kind(ch[0]) == Some(zym_core::FunKind::Exp)
+                && rational(arena, ch[1]) == Some((-1, 1))
+            {
+                let inner = arena.children_of(ch[0]);
+                if inner.len() == 1 {
+                    exponents.push(arena.neg(kind, inner[0]));
+                    continue;
+                }
+            }
+        }
+        rest.push(f);
+    }
+    if exponents.len() < 2 {
+        return product;
+    }
+    // Distribute negated sums (`-1*(a+b)`) so like terms in the exponent
+    // cancel under the canonical `Add`.
+    let total = zym_rules::expand(arena, arena.add(kind, &exponents));
+    if !is_numeric_zero(arena, total) {
+        rest.push(arena.fun(kind, zym_core::FunKind::Exp, &[total]));
+    }
+    arena.mul(kind, &rest)
+}
+
+/// Dense coefficients in `var` when `expr` is a polynomial whose coefficients
+/// are free of `var` (they may contain other symbols).
+pub(crate) fn poly_coeffs(
+    arena: &Arena,
+    expr: ExprId,
+    var: SymbolId,
+    var_expr: ExprId,
+) -> Option<Vec<ExprId>> {
+    let expanded = zym_rules::expand(arena, expr);
+    let terms: Vec<ExprId> = if arena.op(expanded) == Op::Add {
+        arena.children_of(expanded).to_vec()
+    } else {
+        vec![expanded]
+    };
+    let mut coeffs: Vec<ExprId> = Vec::new();
+    for term in terms {
+        let (deg, coeff) = term_degree(arena, term, var, var_expr)?;
+        if coeffs.len() <= deg {
+            coeffs.resize(deg + 1, ExprId::ZERO);
+        }
+        coeffs[deg] = arena.add(RegionKind::Base, &[coeffs[deg], coeff]);
+    }
+    while coeffs.len() > 1 && is_zero(arena, *coeffs.last().expect("non-empty")) {
+        coeffs.pop();
+    }
+    if coeffs.is_empty() || (coeffs.len() == 1 && is_zero(arena, coeffs[0])) {
+        return Some(Vec::new());
+    }
+    Some(coeffs)
+}
+
+fn term_degree(
+    arena: &Arena,
+    term: ExprId,
+    var: SymbolId,
+    var_expr: ExprId,
+) -> Option<(usize, ExprId)> {
+    if free_of(arena, term, var) {
+        return Some((0, term));
+    }
+    match arena.op(term) {
+        Op::Sym if term == var_expr => Some((1, ExprId::ONE)),
+        Op::Pow => {
+            let ch = arena.children_of(term);
+            if ch.len() == 2 && ch[0] == var_expr {
+                let n = int_value(arena, ch[1])?;
+                if (0..=4096).contains(&n) {
+                    Some((n as usize, ExprId::ONE))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        Op::Mul => {
+            let mut deg = 0usize;
+            let mut coeffs: Vec<ExprId> = Vec::new();
+            for &f in arena.children_of(term) {
+                let (d, c) = term_degree(arena, f, var, var_expr)?;
+                deg = deg.checked_add(d)?;
+                if !is_numeric_one(arena, c) {
+                    coeffs.push(c);
+                }
+            }
+            Some((deg, arena.mul(RegionKind::Base, &coeffs)))
+        }
+        _ => None,
+    }
+}

@@ -123,6 +123,15 @@ impl SymbolTable {
         self.intern_with_attrs(name, SymbolAttributes::NONE)
     }
 
+    /// Looks an already registered symbol up by name without creating one.
+    ///
+    /// Used by the calculus engines to allocate fresh internal symbols whose
+    /// names are guaranteed not to collide with user symbols.
+    #[inline]
+    pub fn lookup(&self, name: &str) -> Option<SymbolId> {
+        self.by_name.read().get(name).copied()
+    }
+
     /// Interns a symbol with immutable attribute bits.
     ///
     /// Attributes are fixed at first registration: re-registering with a
