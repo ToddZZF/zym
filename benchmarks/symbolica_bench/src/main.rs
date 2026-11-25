@@ -9,15 +9,20 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
+use std::sync::Arc;
 use symbolica::domains::float::FloatField;
-use symbolica::domains::rational::RationalField;
+use symbolica::domains::rational::{Rational, RationalField};
 use symbolica::evaluate::ExpressionEvaluator;
+use symbolica::poly::groebner::GroebnerBasis;
 use symbolica::poly::polynomial::MultivariatePolynomial;
 use symbolica::poly::series::SeriesDepth;
+use symbolica::poly::{GrevLexOrder, PolyVariable};
 use symbolica::prelude::*;
 
 type ZPoly = MultivariatePolynomial<IntegerRing, u16>;
 type FpPoly = MultivariatePolynomial<Zp, u16>;
+type QGrev = MultivariatePolynomial<RationalField, u16, GrevLexOrder>;
+type FpGrev = MultivariatePolynomial<Zp, u16, GrevLexOrder>;
 
 const P: u32 = 998_244_353;
 
@@ -812,6 +817,160 @@ fn distinct_x_powers(expr: &Atom, xname: &str) -> usize {
         set.insert(d);
     }
     set.len()
+}
+
+// ----------------------------------------------------------------------
+// Phase 5D.1 Gröbner fixtures and signatures
+// ----------------------------------------------------------------------
+
+fn p51_katsura(n: usize) -> Vec<Vec<(Vec<u32>, i64)>> {
+    let nv = n + 1;
+    let mut out = Vec::new();
+    let mut terms = vec![(vec![0u32; nv], -1i64)];
+    for i in 0..nv {
+        let mut ex = vec![0u32; nv];
+        ex[i] = 1;
+        terms.push((ex, if i == 0 { 1 } else { 2 }));
+    }
+    out.push(terms);
+    for i in 0..n {
+        let mut acc: Vec<(Vec<u32>, i64)> = vec![(vec![0u32; nv], 0)];
+        for j in -(n as i64)..=(n as i64) {
+            let a = j.unsigned_abs() as usize;
+            let b = (i as i64 - j).unsigned_abs() as usize;
+            if a > n || b > n {
+                continue;
+            }
+            let mut ex = vec![0u32; nv];
+            ex[a] += 1;
+            ex[b] += 1;
+            if let Some(slot) = acc.iter_mut().find(|(e, _)| *e == ex) {
+                slot.1 += 1;
+            } else {
+                acc.push((ex, 1));
+            }
+        }
+        let mut ex = vec![0u32; nv];
+        ex[i] = 1;
+        acc.push((ex, -1));
+        out.push(acc);
+    }
+    out
+}
+
+fn p51_cyclic(n: usize) -> Vec<Vec<(Vec<u32>, i64)>> {
+    let mut out = Vec::new();
+    for d in 1..=n {
+        let mut terms = Vec::new();
+        for start in 0..n {
+            let mut ex = vec![0u32; n];
+            for k in 0..d {
+                ex[(start + k) % n] = 1;
+            }
+            terms.push((ex, 1i64));
+        }
+        if d == n {
+            terms = vec![(vec![1u32; n], 1), (vec![0u32; n], -1)];
+        }
+        out.push(terms);
+    }
+    out
+}
+
+fn p51_expr(terms: &[(Vec<u32>, i64)], n: usize) -> String {
+    let mut parts = Vec::new();
+    for (ex, c) in terms {
+        if *c == 0 {
+            continue;
+        }
+        let mut factors = Vec::new();
+        if c.abs() != 1 {
+            factors.push(c.abs().to_string());
+        }
+        for (i, &e) in ex.iter().enumerate().take(n) {
+            if e == 1 {
+                factors.push(format!("x{i}"));
+            } else if e > 1 {
+                factors.push(format!("x{i}^{e}"));
+            }
+        }
+        let body = if factors.is_empty() {
+            "1".to_string()
+        } else {
+            factors.join("*")
+        };
+        parts.push(if *c < 0 { format!("-{body}") } else { body });
+    }
+    parts.join("+")
+}
+
+fn p51_vars(n: usize) -> Arc<Vec<PolyVariable>> {
+    Arc::new(
+        (0..n)
+            .map(|i| parse_atom(&format!("x{i}")).try_into().unwrap())
+            .collect(),
+    )
+}
+
+fn p51_grevlex_key(exp: &[u32]) -> (u64, Vec<i64>) {
+    (
+        exp.iter().map(|&e| e as u64).sum(),
+        exp.iter().rev().map(|&e| -(e as i64)).collect(),
+    )
+}
+
+fn p51_poly_sig<F: Ring>(
+    p: &MultivariatePolynomial<F, u16, GrevLexOrder>,
+    idx: &HashMap<String, usize>,
+    fmt: &dyn Fn(&F::Element) -> String,
+) -> (Vec<u32>, String) {
+    let n = idx.len();
+    let mut terms: Vec<(Vec<u32>, String)> = Vec::with_capacity(p.nterms());
+    let mut exps = Vec::with_capacity(n);
+    for i in 0..p.nterms() {
+        exps.clear();
+        exps.resize(n, 0u32);
+        for (j, v) in p.variables().iter().enumerate() {
+            let name = v.to_string();
+            if let Some(&k) = idx.get(&name) {
+                exps[k] = p.exponents(i)[j] as u32;
+            }
+        }
+        terms.push((exps.clone(), fmt(&p.coefficients[i])));
+    }
+    terms.sort_by(|a, b| a.0.cmp(&b.0));
+    let lm = terms
+        .iter()
+        .max_by(|a, b| p51_grevlex_key(&a.0).cmp(&p51_grevlex_key(&b.0)))
+        .map(|t| t.0.clone())
+        .unwrap_or_default();
+    let sig = terms
+        .into_iter()
+        .map(|(e, c)| {
+            let m = e
+                .iter()
+                .map(|x| x.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{c}@{m}")
+        })
+        .collect::<Vec<_>>()
+        .join("+");
+    (lm, sig)
+}
+
+fn p51_basis_sig<F: Ring>(
+    basis: &[MultivariatePolynomial<F, u16, GrevLexOrder>],
+    idx: &HashMap<String, usize>,
+    fmt: &dyn Fn(&F::Element) -> String,
+) -> String {
+    let mut rows: Vec<(Vec<u32>, String)> =
+        basis.iter().map(|p| p51_poly_sig(p, idx, fmt)).collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows.into_iter()
+        .map(|(_, s)| s)
+        .collect::<Vec<_>>()
+        .join("|")
 }
 
 fn main() {
@@ -1957,5 +2116,88 @@ fn main() {
                 "Symbolica 3.0.2 exposes no assumption-aware refine API (no AtomCore::refine with POSITIVE/NEGATIVE/REAL assumptions)",
             );
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Phase 5D.1: Gröbner bases over F_p and Q
+    // ------------------------------------------------------------------
+    if enabled("groebner_fp") {
+        let zp = Zp::new(P);
+        let cases = [
+            ("katsura4_fp", p51_katsura(4), 5usize),
+            ("cyclic4_fp", p51_cyclic(4), 4usize),
+        ];
+        for (variant, terms, nv) in cases {
+            let vars = p51_vars(nv);
+            let ideal: Vec<FpGrev> = terms
+                .iter()
+                .map(|t| {
+                    parse_atom(&p51_expr(t, nv))
+                        .to_polynomial(&zp, Some(vars.clone()))
+                        .reorder::<GrevLexOrder>()
+                })
+                .collect();
+            let idx: HashMap<String, usize> = (0..nv).map(|i| (format!("x{i}"), i)).collect();
+            timed(
+                "groebner_fp",
+                &format!("{{\"variant\":\"{variant}\",\"p\":{P}}}"),
+                3,
+                || GroebnerBasis::new(&ideal, false).system,
+                |sys| {
+                    format!(
+                        "sig={}",
+                        p51_basis_sig(sys, &idx, &|c| zp.to_integer(c).to_string())
+                    )
+                },
+                "Symbolica GroebnerBasis over F_p; canonical term signature",
+            );
+        }
+    }
+
+    if enabled("groebner_q") {
+        let cases = [
+            ("katsura3_q", p51_katsura(3), 4usize),
+            ("cyclic4_q", p51_cyclic(4), 4usize),
+        ];
+        for (variant, terms, nv) in cases {
+            let vars = p51_vars(nv);
+            let ideal: Vec<QGrev> = terms
+                .iter()
+                .map(|t| {
+                    parse_atom(&p51_expr(t, nv))
+                        .to_polynomial(&Q, Some(vars.clone()))
+                        .reorder::<GrevLexOrder>()
+                })
+                .collect();
+            let idx: HashMap<String, usize> = (0..nv).map(|i| (format!("x{i}"), i)).collect();
+            timed(
+                "groebner_q",
+                &format!("{{\"variant\":\"{variant}\"}}"),
+                2,
+                || GroebnerBasis::new(&ideal, false).system,
+                |sys| {
+                    format!(
+                        "sig={}",
+                        p51_basis_sig(sys, &idx, &|c: &Rational| rat_decimal(c))
+                    )
+                },
+                "Symbolica GroebnerBasis over Q; canonical rational signature",
+            );
+        }
+    }
+
+    for variant in ["det_4x4", "solve_4x4", "charpoly_4x4"] {
+        emit_skip(
+            "sym_matrix",
+            &format!("{{\"variant\":\"{variant}\"}}"),
+            "Symbolica 3.0.2 exposes no general symbolic-matrix det/solve/charpoly API in this harness",
+        );
+    }
+    for variant in ["hnf_8x8", "snf_6x6", "lll_10x10"] {
+        emit_skip(
+            "int_forms",
+            &format!("{{\"variant\":\"{variant}\"}}"),
+            "Symbolica 3.0.2 exposes no integer HNF/SNF/LLL API in this harness",
+        );
     }
 }

@@ -331,7 +331,11 @@ fn to_order<F: Field>(gens: &[Poly<F>], order: MonomialOrder) -> Vec<Poly<F>> {
 
 #[test]
 fn fglm_matches_direct_lex_over_q() {
-    for gens in [circle_hyperbola_q(), katsura(3, MonomialOrder::GRevLex)] {
+    for gens in [
+        circle_hyperbola_q(),
+        katsura(3, MonomialOrder::GRevLex),
+        katsura(4, MonomialOrder::GRevLex),
+    ] {
         let src = groebner_basis_q(&gens);
         let via_fglm = zym_groebner::fglm_to_lex(&src).unwrap();
         let direct = groebner_basis_q(&to_order(&gens, MonomialOrder::Lex));

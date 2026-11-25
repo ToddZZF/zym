@@ -1,0 +1,94 @@
+# Step 4 — post-optimization combined verification ledger
+# date: 2026-11-24T17:27:01+08:00  commit: 0a813cc
+# binary sha256: 1ff3015df45bd830b0d025f717274532e82a8ccf3ea78630c688d87038238fde
+
+## perf stat -e instructions, final binary (4 families, zym-1t)
+### calc_series
+ Performance counter stats for 'env RAYON_NUM_THREADS=1 /home/todd/Code/zym/target/release/examples/cross_bench --only-case calc_series --tag zym-1t':
+
+          18797877      instructions                                                          
+          17350730      cycles                                                                
+
+       0.005067136 seconds time elapsed
+
+       0.000178000 seconds user
+       0.004982000 seconds sys
+
+
+### calc_limit
+ Performance counter stats for 'env RAYON_NUM_THREADS=1 /home/todd/Code/zym/target/release/examples/cross_bench --only-case calc_limit --tag zym-1t':
+
+          17911116      instructions                                                          
+          16826216      cycles                                                                
+
+       0.004258210 seconds time elapsed
+
+       0.004399000 seconds user
+       0.000000000 seconds sys
+
+
+### calc_integrate
+ Performance counter stats for 'env RAYON_NUM_THREADS=1 /home/todd/Code/zym/target/release/examples/cross_bench --only-case calc_integrate --tag zym-1t':
+
+          20813117      instructions                                                          
+          18643816      cycles                                                                
+
+       0.004289719 seconds time elapsed
+
+       0.000000000 seconds user
+       0.004464000 seconds sys
+
+
+### calc_sum
+ Performance counter stats for 'env RAYON_NUM_THREADS=1 /home/todd/Code/zym/target/release/examples/cross_bench --only-case calc_sum --tag zym-1t':
+
+          16394103      instructions                                                          
+          17925878      cycles                                                                
+
+       0.004837669 seconds time elapsed
+
+       0.004936000 seconds user
+       0.000000000 seconds sys
+
+
+
+## Deterministic checksums of the final binary vs the shipped full-suite records
+checksums compared=19 mismatches=0
+
+## p5c_calculus entry-point bench (post-optimization)
+p5c_calculus
+  series exp(sin(x)) O(x^12)            10.111 us/iter          200 iters
+  limit (1+1/x)^x -> e                  11.093 us/iter          100 iters
+  integrate (x^4+1)/(x^4-1)             22.429 us/iter           50 iters
+  integrate x^2 sin(x)                  29.471 us/iter          200 iters
+  sum 1/(k(k+1)) Gosper                 27.012 us/iter          200 iters
+
+## Leak audit (managed rows: base_big_delta / scratch nodes / scratch ext / peak RSS)
+series             base_big_delta=0 scratch=0/0 rss_after_kb=10688
+limit              base_big_delta=0 scratch=0/0 rss_after_kb=10952
+integrate          base_big_delta=0 scratch=0/0 rss_after_kb=13828
+definite_integrate base_big_delta=0 scratch=0/0 rss_after_kb=17244
+summation          base_big_delta=0 scratch=0/0 rss_after_kb=17692
+
+## Workspace gates (see results-p5c1/workspace.md)
+- Result: **PASS** (exit 0)
+- Result: **PASS** (exit 0)
+- Result: **PASS** (exit 0)
+- Result: **PASS** (exit 0)
+- Result: **PASS** (exit 0; zero-allocation assertions did not panic)
+- Result: **PASS**
+KERNEL_EDITS: none
+## Overall
+
+## Full/isolated verification
+SUMMARY records=964 groups=200 mismatches=0 unverified_groups=0
+SUMMARY records=3200 groups=110 mismatches=0 unverified_groups=0
+
+## Scorecard verdict
+# Verdict: PASS
+| gates_pass | 18 |
+| mismatches | 0 |
+| leaks | 0 |
+| memory_pass | pass |
+| isolated_checksum_mismatches | 0 |
+| records | groups | mismatches | unverified | skipped |

@@ -1,0 +1,83 @@
+# Step 2 A/B — limit fast paths, single private arena, memoized Gruntz
+# date: 2026-11-24T15:41:37+08:00  commit: 0a813cc
+# A = pre-opt binary sha256 b0c4edf408b2f2381c069e3d51fdcf044043b0dbbe9fba90a8f1a05356da1d51
+# B = p5c1 binary    sha256 02f7da366dcababe67e491c4d7aaa0514c4f316a902dd49235393357df03190d
+
+## Interleaved per-variant timing (A then B, 5 rounds; min_ms per process)
+sin_over_x round1 A=0.118220 B=0.008115 speedup=14.57
+sin_over_x round2 A=0.121556 B=0.008226 speedup=14.78
+sin_over_x round3 A=0.123490 B=0.008215 speedup=15.03
+sin_over_x round4 A=0.212255 B=0.008416 speedup=25.22
+sin_over_x round5 A=0.122287 B=0.008216 speedup=14.88
+tan_minus_sin round1 A=0.571744 B=0.022362 speedup=25.57
+tan_minus_sin round2 A=0.573076 B=0.021800 speedup=26.29
+tan_minus_sin round3 A=0.576082 B=0.023764 speedup=24.24
+tan_minus_sin round4 A=0.606618 B=0.023043 speedup=26.33
+tan_minus_sin round5 A=0.594305 B=0.022702 speedup=26.18
+euler_e round1 A=1.006263 B=0.013695 speedup=73.48
+euler_e round2 A=0.988720 B=0.011281 speedup=87.64
+euler_e round3 A=0.989210 B=0.011401 speedup=86.77
+euler_e round4 A=0.983840 B=0.022021 speedup=44.68
+euler_e round5 A=0.985523 B=0.011912 speedup=82.73
+gruntz_exp_ratio round1 A=3.086050 B=0.047638 speedup=64.78
+gruntz_exp_ratio round2 A=3.079558 B=0.045325 speedup=67.94
+gruntz_exp_ratio round3 A=3.066203 B=0.045925 speedup=66.77
+gruntz_exp_ratio round4 A=3.141543 B=0.048641 speedup=64.59
+gruntz_exp_ratio round5 A=3.274240 B=0.048450 speedup=67.58
+x_log_x round1 A=0.001022 B=0.000942 speedup=1.08
+x_log_x round2 A=0.000991 B=0.000942 speedup=1.05
+x_log_x round3 A=0.000972 B=0.000891 speedup=1.09
+x_log_x round4 A=0.000992 B=0.000931 speedup=1.07
+x_log_x round5 A=0.000942 B=0.000871 speedup=1.08
+
+## perf stat -e instructions (whole calc_limit family)
+### A
+ Performance counter stats for 'env RAYON_NUM_THREADS=1 /tmp/cross_bench_p5c_baseline --only-case calc_limit --tag A':
+
+         485534004      instructions                                                          
+
+       0.040910620 seconds time elapsed
+
+       0.036895000 seconds user
+       0.004099000 seconds sys
+
+
+### B
+ Performance counter stats for 'env RAYON_NUM_THREADS=1 /home/todd/Code/zym/target/release/examples/cross_bench --only-case calc_limit --tag B':
+
+          17899840      instructions                                                          
+
+       0.004393763 seconds time elapsed
+
+       0.004498000 seconds user
+       0.000000000 seconds sys
+
+
+
+## ZYM_STAGE_TRACE=1 (B, whole family)
+== stage trace: tag=B filter=Some(["calc_limit"]) ==
+stage                                            total_ms      calls   us/call     share
+calc_limit                                          0.786         35    22.450      0.0%
+calc_limit_gruntz                                   0.258          7    36.844      0.0%
+calc_limit_series                                   0.154         28     5.507      0.0%
+calc_series_rat                                     0.152         42     3.630      0.0%
+mrv_subst                                           0.096          7    13.690      0.0%
+mrv_inner                                           0.080          7    11.394      0.0%
+calc_limit_series_inf                               0.054         14     3.824      0.0%
+mrv_series                                          0.019          7     2.762      0.0%
+mrv_compare                                         0.007          7     1.046      0.0%
+
+## correctness note
+gruntz_exp_ratio: A returned v0=inert; B returns v0=1.
+The objective's parenthetical says '= 0', but exp(x + exp(-x)) - exp(x) =
+exp(x)(exp(exp(-x)) - 1) -> exp(x)*exp(-x) = 1. SymPy 1.14.0 agrees (=1).
+SPEC_DEFECT: the stated expected value is wrong; the harness records the
+mathematically correct value 1 (verified across SymPy, zym and hand check).
+
+## cargo test -p zym-calculus --release
+running 3 tests
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+running 15 tests
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

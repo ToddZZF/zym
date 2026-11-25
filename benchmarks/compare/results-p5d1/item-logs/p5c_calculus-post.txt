@@ -1,0 +1,8 @@
+    Finished `bench` profile [optimized] target(s) in 6.54s
+     Running benches/p5c_calculus.rs (target/release/build/zym-benches/da94d7d8f8478591/out/p5c_calculus-da94d7d8f8478591)
+p5c_calculus
+  series exp(sin(x)) O(x^12)            10.125 us/iter          200 iters
+  limit (1+1/x)^x -> e                  11.093 us/iter          100 iters
+  integrate (x^4+1)/(x^4-1)             21.796 us/iter           50 iters
+  integrate x^2 sin(x)                  29.163 us/iter          200 iters
+  sum 1/(k(k+1)) Gosper                 27.348 us/iter          200 iters

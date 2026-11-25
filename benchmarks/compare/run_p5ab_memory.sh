@@ -23,6 +23,7 @@ NAMES=(
     audit_rules_leak
     audit_algebra_leak
     audit_calculus_leak
+    audit_groebner_linalg_leak
 )
 
 cd "$ROOT"

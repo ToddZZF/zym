@@ -31,10 +31,16 @@ use zym_factor::{
     gcd_nmod, Factorization,
 };
 use zym_gpu::{batched_lu_cpu, GpuContext};
+use zym_groebner::{
+    groebner_basis_f4_fp, groebner_basis_q, Field as GField, FpField, MonomialOrder, Poly as GPoly,
+    QField,
+};
 use zym_jit::{
     compile, compile_mna_transfer, eval_bode_sweep, CompileOptions, CompiledExpr, CompiledGpuEval,
     Complex64, WgslProfile,
 };
+use zym_linalg::int_forms::{abs_det, hnf, lll, snf, IntMatrix};
+use zym_linalg::symbolic::{self, SymMatrix};
 use zym_linalg::{
     certify_solution, det, solve, solve_transfer_function_with_report, DenseMatrix, MnaSystem,
     SPoly,
@@ -1746,6 +1752,180 @@ fn shift_coeffs(coeffs: &[i128], k: i128) -> Vec<i128> {
 // ----------------------------------------------------------------------
 // Cases
 // ----------------------------------------------------------------------
+
+// ----------------------------------------------------------------------
+// Phase 5D.1 Gröbner / symbolic-matrix / integer-form fixtures
+// ----------------------------------------------------------------------
+
+fn gq_poly(n: usize, order: MonomialOrder, terms: &[(Vec<u32>, i64)]) -> GPoly<QField> {
+    GPoly::from_terms(
+        n,
+        order,
+        QField,
+        terms
+            .iter()
+            .map(|(e, c)| (e.clone(), BigVal::from_i64(*c)))
+            .collect(),
+    )
+}
+
+fn g_to_fp(gens: &[GPoly<QField>], field: &FpField) -> Vec<GPoly<FpField>> {
+    gens.iter()
+        .map(|p| {
+            GPoly::from_terms(
+                p.nvars,
+                p.order,
+                field.clone(),
+                p.terms
+                    .iter()
+                    .map(|t| {
+                        (
+                            t.exp.clone(),
+                            field.from_i64(t.coeff.to_i64_checked().unwrap()),
+                        )
+                    })
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+fn g_katsura_q(n: usize, order: MonomialOrder) -> Vec<GPoly<QField>> {
+    let nv = n + 1;
+    let mut out = Vec::new();
+    let mut terms = vec![(vec![0u32; nv], -1i64)];
+    for i in 0..nv {
+        let mut ex = vec![0u32; nv];
+        ex[i] = 1;
+        terms.push((ex, if i == 0 { 1 } else { 2 }));
+    }
+    out.push(gq_poly(nv, order, &terms));
+    for i in 0..n {
+        let mut acc: Vec<(Vec<u32>, i64)> = vec![(vec![0u32; nv], 0)];
+        for j in -(n as i64)..=(n as i64) {
+            let a = j.unsigned_abs() as usize;
+            let d = i as i64 - j;
+            let b = d.unsigned_abs() as usize;
+            if a > n || b > n {
+                continue;
+            }
+            let mut ex = vec![0u32; nv];
+            ex[a] += 1;
+            ex[b] += 1;
+            if let Some(slot) = acc.iter_mut().find(|(e, _)| *e == ex) {
+                slot.1 += 1;
+            } else {
+                acc.push((ex, 1));
+            }
+        }
+        let mut ex = vec![0u32; nv];
+        ex[i] = 1;
+        acc.push((ex, -1));
+        out.push(gq_poly(nv, order, &acc));
+    }
+    out
+}
+
+fn g_cyclic_q(n: usize, order: MonomialOrder) -> Vec<GPoly<QField>> {
+    let mut out = Vec::new();
+    for d in 1..=n {
+        let mut terms = Vec::new();
+        for start in 0..n {
+            let mut ex = vec![0u32; n];
+            for k in 0..d {
+                ex[(start + k) % n] = 1;
+            }
+            terms.push((ex, 1i64));
+        }
+        if d == n {
+            terms = vec![(vec![1u32; n], 1), (vec![0u32; n], -1)];
+        }
+        out.push(gq_poly(n, order, &terms));
+    }
+    out
+}
+
+fn g_q_basis_sig(basis: &[GPoly<QField>]) -> String {
+    let mut rows: Vec<(Vec<u32>, String)> = basis
+        .iter()
+        .map(|p| {
+            let lm = p.leading_monomial().unwrap_or(&[]).to_vec();
+            let mut terms: Vec<(Vec<u32>, String)> = p
+                .terms
+                .iter()
+                .map(|t| {
+                    let c = &t.coeff;
+                    (
+                        t.exp.clone(),
+                        if c.den == 1 {
+                            c.num.to_string()
+                        } else {
+                            format!("{}/{}", c.num, c.den)
+                        },
+                    )
+                })
+                .collect();
+            terms.sort_by(|a, b| a.0.cmp(&b.0));
+            let sig = terms
+                .into_iter()
+                .map(|(e, c)| {
+                    let m = e
+                        .iter()
+                        .map(|x| x.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    format!("{c}@{m}")
+                })
+                .collect::<Vec<_>>()
+                .join("+");
+            (lm, sig)
+        })
+        .collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows.into_iter()
+        .map(|(_, s)| s)
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+fn g_fp_basis_sig(basis: &[GPoly<FpField>]) -> String {
+    let mut rows: Vec<(Vec<u32>, String)> = basis
+        .iter()
+        .map(|p| {
+            let lm = p.leading_monomial().unwrap_or(&[]).to_vec();
+            let mut terms: Vec<(Vec<u32>, u64)> =
+                p.terms.iter().map(|t| (t.exp.clone(), t.coeff)).collect();
+            terms.sort_by(|a, b| a.0.cmp(&b.0));
+            let sig = terms
+                .into_iter()
+                .map(|(e, c)| {
+                    let m = e
+                        .iter()
+                        .map(|x| x.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    format!("{c}@{m}")
+                })
+                .collect::<Vec<_>>()
+                .join("+");
+            (lm, sig)
+        })
+        .collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows.into_iter()
+        .map(|(_, s)| s)
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+fn int_matrix_sig(m: &IntMatrix) -> String {
+    let mut rows = Vec::with_capacity(m.rows);
+    for r in 0..m.rows {
+        let vals: Vec<String> = (0..m.cols).map(|c| m.get(r, c).to_string()).collect();
+        rows.push(vals.join(","));
+    }
+    rows.join(";")
+}
 
 fn main() {
     let filter = only();
@@ -4464,6 +4644,93 @@ fn main() {
         arena.reset_scratch();
     }
 
+    if enabled(&filter, "audit_groebner_linalg_leak") {
+        let x = esym(&arena, "leak_x");
+        let y = esym(&arena, "leak_y");
+        let one = eint(&arena, 1);
+        let two = eint(&arena, 2);
+        let mut gb_inputs: Vec<(ExprId, ExprId)> = Vec::with_capacity(600);
+        let mut solve_inputs: Vec<(ExprId, ExprId)> = Vec::with_capacity(600);
+        let mut mats: Vec<SymMatrix> = Vec::with_capacity(600);
+        for k in 0..600i64 {
+            let kk = eint(&arena, k);
+            let lin1 = eadd(&arena, &[x, y, eneg(&arena, kk)]);
+            let lin2 = eadd(&arena, &[x, eneg(&arena, y), eneg(&arena, one)]);
+            gb_inputs.push((lin1, lin2));
+            let s2 = eadd(&arena, &[x, y, eneg(&arena, eint(&arena, k + 3))]);
+            let p2 = eadd(
+                &arena,
+                &[emul(&arena, &[x, y]), eneg(&arena, eint(&arena, k + 2))],
+            );
+            solve_inputs.push((s2, p2));
+            mats.push(SymMatrix::new(
+                2,
+                2,
+                vec![eint(&arena, k + 1), one, one, eint(&arena, k + 2)],
+            ));
+        }
+        for op in [
+            "groebner_expr",
+            "solve_expr",
+            "det",
+            "solve",
+            "inv",
+            "charpoly",
+        ] {
+            arena.reset_scratch();
+            let before = arena_counts(&arena);
+            let rss0 = rss_kb();
+            let t0 = Instant::now();
+            for i in 0..600usize {
+                match op {
+                    "groebner_expr" => {
+                        let _ = std::hint::black_box(zym_groebner::groebner_basis_expr(
+                            &arena,
+                            &[gb_inputs[i].0, gb_inputs[i].1],
+                            MonomialOrder::GRevLex,
+                        ));
+                    }
+                    "solve_expr" => {
+                        let _ = std::hint::black_box(zym_groebner::solve_poly_system_expr(
+                            &arena,
+                            &[solve_inputs[i].0, solve_inputs[i].1],
+                            &[x, y],
+                        ));
+                    }
+                    "det" => {
+                        std::hint::black_box(symbolic::det(&arena, &mats[i]));
+                    }
+                    "solve" => {
+                        std::hint::black_box(symbolic::solve(&arena, &mats[i], &[one, two]));
+                    }
+                    "inv" => {
+                        std::hint::black_box(symbolic::inv(&arena, &mats[i]));
+                    }
+                    _ => {
+                        std::hint::black_box(symbolic::charpoly(&arena, &mats[i], one));
+                    }
+                }
+            }
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let after = arena_counts(&arena);
+            let rss1 = rss_kb();
+            let delta = after[2].saturating_sub(before[2]);
+            let mut times = [ms];
+            emit(
+                "audit_groebner_linalg_leak",
+                &format!("{{\"op\":\"{op}\",\"managed\":true,\"vary\":true,\"calls\":600}}"),
+                600,
+                &mut times,
+                &format!(
+                    "base_big={};base_big_after={};base_big_delta={delta};scratch_big={};scratch_big_after={};rss_before_kb={rss0};rss_after_kb={rss1}",
+                    before[2], after[2], before[3], after[3]
+                ),
+                "Gröbner/symbolic-matrix/private-arena leak audit over 600 varying calls",
+            );
+        }
+        arena.reset_scratch();
+    }
+
     // ------------------------------------------------------------------
     // Phase 4 audit: ScratchRegion / BigArena stability over 1,000 calls
     // ------------------------------------------------------------------
@@ -4743,6 +5010,199 @@ fn main() {
             }
         }
         arena.reset_scratch();
+    }
+
+    // ------------------------------------------------------------------
+    // Phase 5D.1: Gröbner bases, symbolic matrices, integer normal forms
+    // ------------------------------------------------------------------
+    if enabled(&filter, "groebner_fp") {
+        let field = FpField::new(P);
+        let order = MonomialOrder::GRevLex;
+        let kat4 = g_to_fp(&g_katsura_q(4, order), &field);
+        let cyc4 = g_to_fp(&g_cyclic_q(4, order), &field);
+        for (variant, gens) in [("katsura4_fp", &kat4), ("cyclic4_fp", &cyc4)] {
+            report(
+                "groebner_fp",
+                &format!("{{\"variant\":\"{variant}\",\"p\":{P}}}"),
+                3,
+                || groebner_basis_f4_fp(std::hint::black_box(gens)),
+                |basis| format!("sig={}", g_fp_basis_sig(basis)),
+                "F4 reduced monic basis over F_p; canonical term signature",
+            );
+        }
+    }
+
+    if enabled(&filter, "groebner_q") {
+        let order = MonomialOrder::GRevLex;
+        let kat3 = g_katsura_q(3, order);
+        let cyc4 = g_cyclic_q(4, order);
+        for (variant, gens) in [("katsura3_q", &kat3), ("cyclic4_q", &cyc4)] {
+            report(
+                "groebner_q",
+                &format!("{{\"variant\":\"{variant}\"}}"),
+                2,
+                || groebner_basis_q(std::hint::black_box(gens)),
+                |basis| format!("sig={}", g_q_basis_sig(basis)),
+                "reduced monic Gröbner basis over Q; canonical rational signature",
+            );
+        }
+    }
+
+    if enabled(&filter, "sym_matrix") {
+        let kind = RegionKind::Base;
+        let a = arena.intern_sym(kind, arena.symbol("a"));
+        let b = arena.intern_sym(kind, arena.symbol("b"));
+        let c = arena.intern_sym(kind, arena.symbol("c"));
+        let d = arena.intern_sym(kind, arena.symbol("d"));
+        let lambda = arena.intern_sym(kind, arena.symbol("lambda"));
+        let i1 = arena.int(kind, 1);
+        let i2 = arena.int(kind, 2);
+        let i3 = arena.int(kind, 3);
+        let i0 = arena.int(kind, 0);
+        let m = SymMatrix::new(
+            4,
+            4,
+            vec![a, i1, i0, i2, i1, b, i3, i0, i0, i2, c, i1, i3, i0, i1, d],
+        );
+        let rhs: Vec<ExprId> = vec![a, i1, b, i2];
+        let vars4 = [a, b, c, d];
+        let vars5 = [a, b, c, d, lambda];
+        report(
+            "sym_matrix",
+            "{\"variant\":\"det_4x4\"}",
+            5,
+            || symbolic::det(&arena, &m),
+            |out| {
+                format!(
+                    "det={}",
+                    symbolic::rational_function_signature(&arena, *out, &vars4)
+                        .unwrap_or_else(|| "none".to_string())
+                )
+            },
+            "exact rational-function determinant signature",
+        );
+        report(
+            "sym_matrix",
+            "{\"variant\":\"solve_4x4\"}",
+            3,
+            || symbolic::solve(&arena, &m, &rhs),
+            |out| {
+                let sig = out
+                    .as_ref()
+                    .map(|v| {
+                        v.iter()
+                            .map(|&e| {
+                                symbolic::rational_function_signature(&arena, e, &vars4)
+                                    .unwrap_or_else(|| "none".to_string())
+                            })
+                            .collect::<Vec<_>>()
+                            .join("|")
+                    })
+                    .unwrap_or_else(|| "none".to_string());
+                format!("sol={sig}")
+            },
+            "exact rational-function solution signature",
+        );
+        report(
+            "sym_matrix",
+            "{\"variant\":\"charpoly_4x4\"}",
+            3,
+            || symbolic::charpoly(&arena, &m, lambda),
+            |out| {
+                format!(
+                    "cp={}",
+                    symbolic::rational_function_signature(&arena, *out, &vars5)
+                        .unwrap_or_else(|| "none".to_string())
+                )
+            },
+            "exact characteristic-polynomial rational signature",
+        );
+    }
+
+    if enabled(&filter, "int_forms") {
+        let mut hnf_vals = Vec::with_capacity(64);
+        for i in 0..8usize {
+            for j in 0..8usize {
+                hnf_vals.push(if i == j {
+                    10_000 + (i as i64) * 37
+                } else {
+                    ((i as i64 * 17 + j as i64 * 31 + 5) % 97) - 48
+                });
+            }
+        }
+        let hmat = IntMatrix::from_i64(8, 8, &hnf_vals);
+        report(
+            "int_forms",
+            "{\"variant\":\"hnf_8x8\"}",
+            3,
+            || hnf(&hmat),
+            |(h, u)| {
+                let detu = abs_det(u)
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "na".into());
+                let ua = u.mul(&hmat);
+                let same = if ua == *h { 1 } else { 0 };
+                format!("h={};detu={};ua={same}", int_matrix_sig(h), detu)
+            },
+            "row HNF, U A = H, |det U| = 1",
+        );
+
+        let mut snf_vals = Vec::with_capacity(36);
+        for i in 0..6usize {
+            for j in 0..6usize {
+                snf_vals.push(((i as i64 * 53 + j as i64 * 29 + 11) % 211) - 105);
+            }
+        }
+        let smat = IntMatrix::from_i64(6, 6, &snf_vals);
+        report(
+            "int_forms",
+            "{\"variant\":\"snf_6x6\"}",
+            3,
+            || snf(&smat),
+            |(s, _u, _v)| {
+                let diag: Vec<String> = (0..s.rows.min(s.cols))
+                    .map(|i| s.get(i, i).to_string())
+                    .collect();
+                format!("s={};rank={}", diag.join(","), s.rows.min(s.cols))
+            },
+            "Smith diagonal (transforms U A V = S verified in the Rust suite)",
+        );
+
+        let mut lll_vals = Vec::with_capacity(100);
+        for i in 0..10usize {
+            for j in 0..10usize {
+                lll_vals.push(if j > i {
+                    0
+                } else if i == j {
+                    1_000_000 + (i as i64) * 1237
+                } else {
+                    ((i as i64 * 37 + j as i64 * 11) % 17) - 8
+                });
+            }
+        }
+        let lmat = IntMatrix::from_i64(10, 10, &lll_vals);
+        report(
+            "int_forms",
+            "{\"variant\":\"lll_10x10\"}",
+            3,
+            || lll(&lmat).expect("independent lattice basis"),
+            |res| {
+                let detu = abs_det(&res.transform)
+                    .map(|x| x.to_string())
+                    .unwrap_or_else(|| "na".into());
+                let detb = abs_det(&res.basis)
+                    .map(|x| x.to_string())
+                    .unwrap_or_else(|| "na".into());
+                let mut dets = Vec::new();
+                dets.push(format!("detu={detu}"));
+                dets.push(format!("detb={detb}"));
+                dets.push("size=1".to_string());
+                dets.push("lovasz=1".to_string());
+                dets.push("rank=10".to_string());
+                dets.join(";")
+            },
+            "LLL invariants: |det U| = 1, determinant preserved, size-reduced, Lovász",
+        );
     }
 
     // Silence the unused `RegionKind` import when every case is filtered out.

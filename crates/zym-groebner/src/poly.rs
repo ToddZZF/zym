@@ -40,6 +40,13 @@ pub trait Field: Clone + Debug + PartialEq {
     /// Removes the common rational content (and fixes the sign) of a non-zero
     /// term list. The default is the identity, which is correct for `F_p`.
     fn normalize_content(&self, _terms: &mut [Term<Self::Elem>]) {}
+
+    /// Rescales a coordinate vector by a common non-zero factor and returns
+    /// that factor (so callers can keep companion combination vectors in
+    /// sync). The default leaves the vector unchanged.
+    fn scale_vector(&self, _v: &mut [Self::Elem]) -> Self::Elem {
+        self.one()
+    }
 }
 
 /// Prime field `F_p`.

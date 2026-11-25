@@ -1,0 +1,10 @@
+{"lib": "ginacsym", "case": "groebner_fp", "params": {"variant": "katsura4_fp", "p": 998244353}, "skipped": "ginacsym has no exact Gr\u00f6bner/symbolic-matrix/integer-normal-form API in this harness"}
+{"lib": "ginacsym", "case": "groebner_fp", "params": {"variant": "cyclic4_fp", "p": 998244353}, "skipped": "ginacsym has no exact Gr\u00f6bner/symbolic-matrix/integer-normal-form API in this harness"}
+{"lib": "ginacsym", "case": "groebner_q", "params": {"variant": "katsura3_q"}, "skipped": "ginacsym has no exact Gr\u00f6bner/symbolic-matrix/integer-normal-form API in this harness"}
+{"lib": "ginacsym", "case": "groebner_q", "params": {"variant": "cyclic4_q"}, "skipped": "ginacsym has no exact Gr\u00f6bner/symbolic-matrix/integer-normal-form API in this harness"}
+{"lib": "ginacsym", "case": "sym_matrix", "params": {"variant": "det_4x4"}, "skipped": "ginacsym has no exact Gr\u00f6bner/symbolic-matrix/integer-normal-form API in this harness"}
+{"lib": "ginacsym", "case": "sym_matrix", "params": {"variant": "solve_4x4"}, "skipped": "ginacsym has no exact Gr\u00f6bner/symbolic-matrix/integer-normal-form API in this harness"}
+{"lib": "ginacsym", "case": "sym_matrix", "params": {"variant": "charpoly_4x4"}, "skipped": "ginacsym has no exact Gr\u00f6bner/symbolic-matrix/integer-normal-form API in this harness"}
+{"lib": "ginacsym", "case": "int_forms", "params": {"variant": "hnf_8x8"}, "skipped": "ginacsym has no exact Gr\u00f6bner/symbolic-matrix/integer-normal-form API in this harness"}
+{"lib": "ginacsym", "case": "int_forms", "params": {"variant": "snf_6x6"}, "skipped": "ginacsym has no exact Gr\u00f6bner/symbolic-matrix/integer-normal-form API in this harness"}
+{"lib": "ginacsym", "case": "int_forms", "params": {"variant": "lll_10x10"}, "skipped": "ginacsym has no exact Gr\u00f6bner/symbolic-matrix/integer-normal-form API in this harness"}

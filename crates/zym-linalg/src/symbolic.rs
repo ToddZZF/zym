@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 
-use zym_core::{private_arena, Arena, Coeff8, ExprId, Op, RegionKind};
+use zym_core::{private_arena, Arena, BigArena, Coeff8, ExprId, Op, RegionKind};
 use zym_poly::ctx::{MPolyCtx, Ordering as PolyOrdering};
 use zym_poly::mpoly::MPoly;
 use zym_poly::{add_polys, mul as mpoly_mul};
@@ -891,7 +891,19 @@ pub fn solve(arena: &Arena, m: &SymMatrix, b: &[ExprId]) -> Option<Vec<ExprId>> 
                 .map(|&e| ratfun_from_expr(priv_arena, e, &gens, &ctx))
                 .collect();
             let rhs = rhs?;
-            let sol = solve_rat(&rm, &rhs, priv_arena)?;
+            let sol = if m.rows == m.cols
+                && rm.data.iter().all(ratfun_is_poly)
+                && rhs.iter().all(ratfun_is_poly)
+            {
+                let a_polys: Vec<MPoly> = rm.data.iter().map(|r| r.num.clone()).collect();
+                let b_polys: Vec<MPoly> = rhs.iter().map(|r| r.num.clone()).collect();
+                match solve_poly_bareiss(&a_polys, &b_polys, m.rows, priv_arena) {
+                    Some(v) => v,
+                    None => solve_rat(&rm, &rhs, priv_arena)?,
+                }
+            } else {
+                solve_rat(&rm, &rhs, priv_arena)?
+            };
             sol.iter()
                 .map(|v| v.to_expr(priv_arena, RegionKind::Base, &gens))
                 .collect::<Vec<_>>()
@@ -1009,6 +1021,153 @@ pub fn nullspace(arena: &Arena, m: &SymMatrix) -> Vec<Vec<ExprId>> {
         .collect()
 }
 
+fn ratfun_is_poly(r: &RatFun) -> bool {
+    is_constant_poly(&r.den) && r.den.coeff_of(0) == Coeff8::ONE
+}
+
+fn poly_neg(p: &MPoly, big: &BigArena) -> MPoly {
+    let mut out = p.clone();
+    for coeff in out.coeffs.iter_mut() {
+        *coeff = coeff.neg(big);
+    }
+    out
+}
+
+fn poly_scale_rat(p: &MPoly, num: i64, den: i64, arena: &Arena) -> MPoly {
+    if p.is_empty() {
+        return MPoly::zero(&p.ctx);
+    }
+    let big = &arena.base_big;
+    let c = Coeff8::from_rat_i128(num as i128, den as i128, big).expect("non-zero rational scale");
+    let mut out = p.clone();
+    for coeff in out.coeffs.iter_mut() {
+        *coeff = coeff.mul(c, big);
+    }
+    out
+}
+
+fn poly_mat_mul(a: &[MPoly], b: &[MPoly], n: usize, arena: &Arena) -> Vec<MPoly> {
+    let ctx = &a[0].ctx;
+    let mut out = vec![MPoly::zero(ctx); n * n];
+    for i in 0..n {
+        for j in 0..n {
+            let mut acc = MPoly::with_capacity(ctx.clone(), 8);
+            let mut exp = vec![0u64; ctx.words_per_exp];
+            let big = &arena.base_big;
+            for k in 0..n {
+                let av = &a[i * n + k];
+                if av.is_empty() {
+                    continue;
+                }
+                let bv = &b[k * n + j];
+                if bv.is_empty() {
+                    continue;
+                }
+                for ta in 0..av.len() {
+                    for tb in 0..bv.len() {
+                        zym_poly::monomial::monomial_add_into(
+                            ctx,
+                            av.exps_of(ta),
+                            bv.exps_of(tb),
+                            &mut exp,
+                        );
+                        let c = av.coeff_of(ta).mul(bv.coeff_of(tb), big);
+                        acc.push_term(&exp, c);
+                    }
+                }
+            }
+            acc.normalize(arena);
+            out[i * n + j] = acc;
+        }
+    }
+    out
+}
+
+fn poly_trace(a: &[MPoly], n: usize, arena: &Arena) -> MPoly {
+    let ctx = &a[0].ctx;
+    let mut acc = MPoly::zero(ctx);
+    for i in 0..n {
+        acc = add_polys(&acc, &a[i * n + i], arena);
+    }
+    acc
+}
+
+fn charpoly_coeffs_poly(a: &[MPoly], n: usize, arena: &Arena) -> Vec<MPoly> {
+    let ctx = &a[0].ctx;
+    let mut mk = vec![MPoly::zero(ctx); n * n];
+    for i in 0..n {
+        mk[i * n + i] = MPoly::one(ctx);
+    }
+    let mut coeffs = Vec::with_capacity(n);
+    for k in 1..=n {
+        let am = poly_mat_mul(a, &mk, n, arena);
+        let tr = poly_trace(&am, n, arena);
+        let ck = poly_scale_rat(&tr, -1, k as i64, arena);
+        let mut next = am;
+        for i in 0..n {
+            next[i * n + i] = add_polys(&next[i * n + i], &ck, arena);
+        }
+        coeffs.push(ck);
+        mk = next;
+    }
+    coeffs
+}
+
+fn solve_poly_bareiss(a: &[MPoly], b: &[MPoly], n: usize, arena: &Arena) -> Option<Vec<RatFun>> {
+    let ctx = &a[0].ctx;
+    let big = &arena.base_big;
+    let cols = n + 1;
+    let mut aug = vec![MPoly::zero(ctx); n * cols];
+    for i in 0..n {
+        for j in 0..n {
+            aug[i * cols + j] = a[i * n + j].clone();
+        }
+        aug[i * cols + n] = b[i].clone();
+    }
+    let mut prev = MPoly::one(ctx);
+    for k in 0..n.saturating_sub(1) {
+        let pivot = aug[k * cols + k].clone();
+        if pivot.is_empty() {
+            return None;
+        }
+        for i in k + 1..n {
+            for j in k + 1..=n {
+                let first = mpoly_mul(&pivot, &aug[i * cols + j], arena);
+                let second = mpoly_mul(&aug[i * cols + k], &aug[k * cols + j], arena);
+                let numer = add_polys(&first, &poly_neg(&second, big), arena);
+                let value = numer.divides(&prev, big)?;
+                aug[i * cols + j] = value;
+            }
+        }
+        prev = pivot;
+    }
+    let one = MPoly::one(ctx);
+    let mut x: Vec<RatFun> = vec![RatFun::zero(ctx); n];
+    for i in (0..n).rev() {
+        let mut acc = RatFun {
+            num: aug[i * cols + n].clone(),
+            den: one.clone(),
+        };
+        for j in i + 1..n {
+            if aug[i * cols + j].is_empty() {
+                continue;
+            }
+            let term = RatFun {
+                num: aug[i * cols + j].clone(),
+                den: one.clone(),
+            }
+            .mul(&x[j], arena);
+            acc = acc.sub(&term, arena);
+        }
+        let pivot = RatFun {
+            num: aug[i * cols + i].clone(),
+            den: one.clone(),
+        };
+        x[i] = acc.div(&pivot, arena)?;
+    }
+    Some(x)
+}
+
 /// Coefficients of the characteristic polynomial in descending order:
 /// `[1, c_1, ..., c_n]` for `var^n + c_1 var^(n-1) + ... + c_n`.
 pub fn charpoly_coeffs(arena: &Arena, m: &SymMatrix) -> Vec<ExprId> {
@@ -1026,11 +1185,19 @@ pub fn charpoly_coeffs(arena: &Arena, m: &SymMatrix) -> Vec<ExprId> {
     let (gens, ctx) = setup_symbolic_ctx(priv_arena, &local);
     let internal: Vec<ExprId> =
         if let Some(rm) = ratmat_from_exprs(priv_arena, n, n, &local, &gens, &ctx) {
-            let coeffs = charpoly_coeffs_rat(&rm, priv_arena);
-            coeffs
-                .iter()
-                .map(|c| c.to_expr(priv_arena, RegionKind::Base, &gens))
-                .collect()
+            if rm.data.iter().all(ratfun_is_poly) {
+                let polys: Vec<MPoly> = rm.data.iter().map(|r| r.num.clone()).collect();
+                charpoly_coeffs_poly(&polys, n, priv_arena)
+                    .iter()
+                    .map(|c| c.to_dag(priv_arena, RegionKind::Base, &gens))
+                    .collect()
+            } else {
+                let coeffs = charpoly_coeffs_rat(&rm, priv_arena);
+                coeffs
+                    .iter()
+                    .map(|c| c.to_expr(priv_arena, RegionKind::Base, &gens))
+                    .collect()
+            }
         } else {
             charpoly_coeffs_expr(priv_arena, RegionKind::Base, n, &local)
         };
@@ -1066,6 +1233,77 @@ pub fn charpoly(arena: &Arena, m: &SymMatrix, var: ExprId) -> ExprId {
         terms.push(arena.mul(RegionKind::Base, &[c, vp]));
     }
     arena.add(RegionKind::Base, &terms)
+}
+
+/// Canonical cross-engine signature of a rational function in `vars`.
+///
+/// The result is `"num/den"` with each polynomial serialized as lexicographically
+/// ordered `coefficient@e0,e1,...` terms joined by `+`. This is the checksum
+/// format used by the cross-library harness.
+pub fn rational_function_signature(arena: &Arena, expr: ExprId, vars: &[ExprId]) -> Option<String> {
+    let pa = private_arena();
+    let priv_arena = pa.arena();
+    let local_expr = copy_in(priv_arena, arena, &[expr])[0];
+    let local_vars = copy_in(priv_arena, arena, vars);
+    if local_vars.iter().any(|&v| priv_arena.op(v) != Op::Sym) {
+        return None;
+    }
+    let n = local_vars.len().max(1);
+    let ctx = MPolyCtx::with_bits(n, PolyOrdering::DegRevLex, 21);
+    let gens = if local_vars.is_empty() {
+        vec![priv_arena.intern_sym(RegionKind::Base, priv_arena.symbol("__sig_dummy"))]
+    } else {
+        local_vars.clone()
+    };
+    let mut rf = ratfun_from_expr(priv_arena, local_expr, &gens, &ctx)?;
+    let big = &priv_arena.base_big;
+    if !rf.num.is_empty() && !rf.den.is_empty() {
+        // Canonicalize the denominator to monic so the signature is unique.
+        let lc = rf.den.coeff_of(0);
+        if !lc.is_one(big) {
+            let inv = Coeff8::ONE.div(lc, big)?;
+            for c in rf.num.coeffs.iter_mut() {
+                *c = c.mul(inv, big);
+            }
+            for c in rf.den.coeffs.iter_mut() {
+                *c = c.mul(inv, big);
+            }
+        }
+    }
+    let num = poly_signature(&rf.num, big);
+    let den = poly_signature(&rf.den, big);
+    Some(format!("{num}/{den}"))
+}
+
+fn poly_signature(p: &MPoly, big: &BigArena) -> String {
+    if p.is_empty() {
+        return "0".to_string();
+    }
+    let mut terms: Vec<(Vec<u32>, String)> = Vec::with_capacity(p.len());
+    let mut vars = vec![0u64; p.ctx.nvars];
+    for i in 0..p.len() {
+        p.ctx.unpack(p.exps_of(i), &mut vars);
+        let c = p.coeff_of(i).to_bigval(big);
+        let cs = if c.den == 1 {
+            c.num.to_string()
+        } else {
+            format!("{}/{}", c.num, c.den)
+        };
+        terms.push((vars.iter().map(|&x| x as u32).collect(), cs));
+    }
+    terms.sort_by(|a, b| a.0.cmp(&b.0));
+    terms
+        .into_iter()
+        .map(|(e, c)| {
+            let mono = e
+                .iter()
+                .map(|x| x.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{c}@{mono}")
+        })
+        .collect::<Vec<_>>()
+        .join("+")
 }
 
 /// Rewrites a rational expression in canonical cancelled form using exact

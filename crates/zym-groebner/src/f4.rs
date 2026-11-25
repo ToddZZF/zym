@@ -177,6 +177,14 @@ impl F4 {
                 }
                 sparse_rows.push(sr);
             }
+            if std::env::var("ZYM_F4_DEBUG").is_ok() {
+                eprintln!(
+                    "F4 batch: pairs={} rows={} cols={}",
+                    batch.len(),
+                    sparse_rows.len(),
+                    nc
+                );
+            }
             let echelon = sparse_echelon_mod(sparse_rows, nc, self.p.p);
             // Rows whose leading monomial is not in the current leading ideal
             // are the new basis elements.
@@ -264,6 +272,13 @@ impl F4 {
 /// F4 Gröbner basis over `F_p`. The reduced output is identical to
 /// [`crate::buchberger::groebner_basis_fp`].
 pub fn groebner_basis_f4_fp(gens: &[Poly<FpField>]) -> Vec<Poly<FpField>> {
+    if let Some(out) = crate::f4_fast::try_f4_fast(gens) {
+        return out;
+    }
+    groebner_basis_f4_fp_generic(gens)
+}
+
+fn groebner_basis_f4_fp_generic(gens: &[Poly<FpField>]) -> Vec<Poly<FpField>> {
     let Some(first) = gens.first() else {
         return Vec::new();
     };

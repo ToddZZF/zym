@@ -4,6 +4,7 @@
 pub mod buchberger;
 pub mod expr;
 pub mod f4;
+mod f4_fast;
 pub mod fglm;
 pub mod monomial;
 pub mod poly;

@@ -17,6 +17,8 @@ import math
 import statistics
 import sys
 import time
+
+import sympy as sp
 from fractions import Fraction
 from typing import Any, Callable
 
@@ -208,6 +210,232 @@ P5_TOGETHER_VARIANTS = ("four_terms",)
 P5_REFINE_VARIANTS = ("pos", "neg_x", "neg_y")
 P5_FACTOR_MPOLY_VARIANTS = ("bivar_deg6", "trivar_lcc")
 P5_RESULTANT_VARIANTS = ("univar_deg8", "bivar_deg5")
+
+
+# ----------------------------------------------------------------------
+# Phase 5D.1 fixtures and canonical signatures
+# ----------------------------------------------------------------------
+
+P51_VARIANTS = {
+    "groebner_fp": ["katsura4_fp", "cyclic4_fp"],
+    "groebner_q": ["katsura3_q", "cyclic4_q"],
+    "sym_matrix": ["det_4x4", "solve_4x4", "charpoly_4x4"],
+    "int_forms": ["hnf_8x8", "snf_6x6", "lll_10x10"],
+}
+
+
+def p51_katsura_q(n: int):
+    nv = n + 1
+    out = []
+    terms = [(tuple([0] * nv), -1)]
+    for i in range(nv):
+        ex = [0] * nv
+        ex[i] = 1
+        terms.append((tuple(ex), 1 if i == 0 else 2))
+    out.append(terms)
+    for i in range(n):
+        acc = {}
+        for j in range(-n, n + 1):
+            a = abs(j)
+            b = abs(i - j)
+            if a > n or b > n:
+                continue
+            ex = [0] * nv
+            ex[a] += 1
+            ex[b] += 1
+            acc[tuple(ex)] = acc.get(tuple(ex), 0) + 1
+        ex = [0] * nv
+        ex[i] = 1
+        acc[tuple(ex)] = acc.get(tuple(ex), 0) - 1
+        out.append(list(acc.items()))
+    return out
+
+
+def p51_cyclic_q(n: int):
+    out = []
+    for d in range(1, n + 1):
+        terms = []
+        for start in range(n):
+            ex = [0] * n
+            for k in range(d):
+                ex[(start + k) % n] = 1
+            terms.append((tuple(ex), 1))
+        if d == n:
+            terms = [(tuple([1] * n), 1), (tuple([0] * n), -1)]
+        out.append(terms)
+    return out
+
+
+def p51_mono(exp) -> str:
+    return ",".join(str(int(x)) for x in exp)
+
+
+def p51_coeff(c) -> str:
+    r = sp.Rational(c)
+    return str(r.p) if r.q == 1 else f"{r.p}/{r.q}"
+
+
+def p51_grevlex_key(exp):
+    return (sum(exp), tuple(-int(e) for e in reversed(exp)))
+
+
+def p51_poly_sig(terms, modulus: int | None = None) -> str:
+    items = []
+    for exp, c in terms:
+        if modulus is None:
+            r = sp.Rational(c)
+            if r == 0:
+                continue
+            cs = p51_coeff(r)
+        else:
+            v = int(c) % modulus
+            if v == 0:
+                continue
+            cs = str(v)
+        items.append((tuple(int(x) for x in exp), cs))
+    items.sort(key=lambda kv: kv[0])
+    return "+".join(f"{c}@{p51_mono(e)}" for e, c in items)
+
+
+def p51_basis_sig(basis, modulus: int | None = None) -> str:
+    rows = []
+    for p in basis:
+        terms = [(e, c) for e, c in zip(p.monoms(), p.coeffs())
+                 if (sp.Rational(c) != 0 if modulus is None else int(c) % modulus != 0)]
+        lm_exp = max((tuple(int(x) for x in e) for e, _ in terms),
+                     key=p51_grevlex_key)
+        lc = next(sp.Rational(c) for e, c in terms
+                  if tuple(int(x) for x in e) == lm_exp)
+        norm = [(e, sp.Rational(c) / lc) for e, c in terms]
+        rows.append((lm_exp, p51_poly_sig(norm, modulus)))
+    rows.sort(key=lambda r: r[0])
+    return "|".join(sig for _, sig in rows)
+
+
+def p51_rational_sig(expr, vars_) -> str:
+    expr = sp.cancel(sp.together(expr))
+    num, den = sp.fraction(expr)
+    if num == 0:
+        pnum = sp.Poly(0, *vars_)
+        pden = sp.Poly(1, *vars_)
+    else:
+        pnum = sp.Poly(num, *vars_)
+        pden = sp.Poly(den, *vars_)
+        lc = pden.LC()
+        pnum = sp.Poly(sp.expand(num / lc), *vars_)
+        pden = sp.Poly(sp.expand(den / lc), *vars_)
+    def sig(poly):
+        items = []
+        for mon, c in zip(poly.monoms(), poly.coeffs()):
+            items.append((tuple(int(x) for x in mon), p51_coeff(c)))
+        items.sort(key=lambda kv: kv[0])
+        return "+".join(f"{c}@{p51_mono(e)}" for e, c in items) or "0"
+    return f"{sig(pnum)}/{sig(pden)}"
+
+
+def p51_row_hnf(a):
+    m = len(a)
+    n = len(a[0]) if m else 0
+    h = [row[:] for row in a]
+    u = [[1 if i == j else 0 for j in range(m)] for i in range(m)]
+    row = 0
+    for col in range(n):
+        if row >= m:
+            break
+        pivot_row = None
+        for i in range(row, m):
+            if h[i][col] != 0:
+                pivot_row = i
+                break
+        if pivot_row is None:
+            continue
+        h[row], h[pivot_row] = h[pivot_row], h[row]
+        u[row], u[pivot_row] = u[pivot_row], u[row]
+        while True:
+            if h[row][col] < 0:
+                h[row] = [-v for v in h[row]]
+                u[row] = [-v for v in u[row]]
+            pivot = h[row][col]
+            restart = False
+            for i in range(row + 1, m):
+                v = h[i][col]
+                if v == 0:
+                    continue
+                q, r = divmod(v, pivot)
+                h[i] = [x - q * y for x, y in zip(h[i], h[row])]
+                u[i] = [x - q * y for x, y in zip(u[i], u[row])]
+                if r != 0:
+                    h[row], h[i] = h[i], h[row]
+                    u[row], u[i] = u[i], u[row]
+                    restart = True
+                    break
+            if restart:
+                continue
+            if h[row][col] < 0:
+                h[row] = [-v for v in h[row]]
+                u[row] = [-v for v in u[row]]
+            pivot = h[row][col]
+            for i in range(row):
+                v = h[i][col]
+                if v == 0:
+                    continue
+                q, _ = divmod(v, pivot)
+                h[i] = [x - q * y for x, y in zip(h[i], h[row])]
+                u[i] = [x - q * y for x, y in zip(u[i], u[row])]
+            break
+        row += 1
+    return h, u
+
+
+def p51_matrix_sig(h) -> str:
+    return ";".join(",".join(str(int(v)) for v in row) for row in h)
+
+
+def p51_lll_invariants(b, bprime):
+    n = b.shape[0]
+    inv = b.inv()
+    u = bprime * inv
+    detu = abs(int(u.det()))
+    detb = abs(int(bprime.det()))
+    # Exact Gram–Schmidt.
+    bs = []
+    mu = [[sp.Rational(0)] * n for _ in range(n)]
+    norms = [sp.Rational(0)] * n
+    for i in range(n):
+        star = [sp.Rational(int(v)) for v in bprime.row(i)]
+        for j in range(i):
+            m = sum(star[k] * bs[j][k] for k in range(n)) / norms[j]
+            mu[i][j] = m
+            star = [star[k] - m * bs[j][k] for k in range(n)]
+        norms[i] = sum(x * x for x in star)
+        bs.append(star)
+    size_ok = all(abs(mu[i][j]) <= sp.Rational(1, 2)
+                  for i in range(n) for j in range(i))
+    delta = sp.Rational(3, 4)
+    lovasz_ok = all(norms[k] >= (delta - mu[k][k - 1] ** 2) * norms[k - 1]
+                    for k in range(1, n))
+    return {
+        "detu": detu,
+        "detb": detb,
+        "size": 1 if size_ok else 0,
+        "lovasz": 1 if lovasz_ok else 0,
+        "rank": n,
+    }
+
+
+def p51_skip_all(lib: str, args, reason: str) -> None:
+    params = {
+        "groebner_fp": [{"variant": v, "p": P} for v in P51_VARIANTS["groebner_fp"]],
+        "groebner_q": [{"variant": v} for v in P51_VARIANTS["groebner_q"]],
+        "sym_matrix": [{"variant": v} for v in P51_VARIANTS["sym_matrix"]],
+        "int_forms": [{"variant": v} for v in P51_VARIANTS["int_forms"]],
+    }
+    if not enabled(args.only, "groebner_fp") and not enabled(args.only, "groebner_q") \
+            and not enabled(args.only, "sym_matrix") and not enabled(args.only, "int_forms"):
+        return
+    for case, plist in params.items():
+        for p in plist:
+            emit_skip(lib, case, p, reason)
 
 
 # ----------------------------------------------------------------------
@@ -1608,6 +1836,117 @@ def run_sympy(args) -> None:
 # SymEngine
 # ----------------------------------------------------------------------
 
+    # ---- Phase 5D.1: Gröbner, symbolic matrices, integer forms ----
+    if enabled(args.only, "groebner_fp"):
+        fields = {
+            "katsura4_fp": (p51_katsura_q(4), sp.symbols("x0:5")),
+            "cyclic4_fp": (p51_cyclic_q(4), sp.symbols("x0:4")),
+        }
+        for variant, (terms, x) in fields.items():
+            polys = [
+                sp.expand(sum(c * sp.prod([x[i] ** e[i] for i in range(len(e))])
+                              for e, c in poly))
+                for poly in terms
+            ]
+            def run_gb(polys=polys, x=x):
+                return sp.groebner(polys, *x, order="grevlex", modulus=P)
+            measure(lib, "groebner_fp", {"variant": variant, "p": P}, 3,
+                    args.reps_scale, run_gb,
+                    lambda G: f"sig={p51_basis_sig(G.polys, modulus=P)}",
+                    "SymPy groebner over GF(p); canonical term signature",
+                    setup=clear_cache)
+
+    if enabled(args.only, "groebner_q"):
+        fields = {
+            "katsura3_q": (p51_katsura_q(3), sp.symbols("x0:4")),
+            "cyclic4_q": (p51_cyclic_q(4), sp.symbols("x0:4")),
+        }
+        for variant, (terms, xs) in fields.items():
+            polys = [
+                sp.expand(sum(c * sp.prod([xs[i] ** e[i] for i in range(len(e))])
+                              for e, c in poly))
+                for poly in terms
+            ]
+            def run_gb(polys=polys, xs=xs):
+                return sp.groebner(polys, *xs, order="grevlex", domain=sp.QQ)
+            measure(lib, "groebner_q", {"variant": variant}, 2,
+                    args.reps_scale, run_gb,
+                    lambda G: f"sig={p51_basis_sig(G.polys)}",
+                    "SymPy groebner over QQ; canonical rational signature",
+                    setup=clear_cache)
+
+    if enabled(args.only, "sym_matrix"):
+        a, b, c, d, lam = sp.symbols("a b c d lambda")
+        M = sp.Matrix([[a, 1, 0, 2], [1, b, 3, 0],
+                       [0, 2, c, 1], [3, 0, 1, d]])
+        rhs_vec = [a, 1, b, 2]
+        vars4 = [a, b, c, d]
+        vars5 = [a, b, c, d, lam]
+        measure(lib, "sym_matrix", {"variant": "det_4x4"}, 5,
+                args.reps_scale, lambda: M.det(),
+                lambda out: f"det={p51_rational_sig(out, vars4)}",
+                "SymPy exact determinant signature", setup=clear_cache)
+        measure(lib, "sym_matrix", {"variant": "solve_4x4"}, 3,
+                args.reps_scale,
+                lambda: list(M.inv() * sp.Matrix(rhs_vec)),
+                lambda out: "sol=" + "|".join(
+                    p51_rational_sig(v, vars4) for v in out),
+                "SymPy exact symbolic solve signature", setup=clear_cache)
+        measure(lib, "sym_matrix", {"variant": "charpoly_4x4"}, 3,
+                args.reps_scale, lambda: M.charpoly(lam).as_expr(),
+                lambda out: f"cp={p51_rational_sig(out, vars5)}",
+                "SymPy exact characteristic polynomial signature",
+                setup=clear_cache)
+
+    if enabled(args.only, "int_forms"):
+        hnf_vals = []
+        for i in range(8):
+            for j in range(8):
+                hnf_vals.append(10000 + i * 37 if i == j
+                                else ((i * 17 + j * 31 + 5) % 97) - 48)
+        A = sp.Matrix(8, 8, hnf_vals)
+        def run_hnf(a=A):
+            return p51_row_hnf([list(a.row(i)) for i in range(a.rows)])
+        def cs_hnf(res):
+            h, u = res
+            detu = abs(sp.Matrix(u).det())
+            ua = 1 if sp.Matrix(u) * A == sp.Matrix(h) else 0
+            return f"h={p51_matrix_sig(h)};detu={detu};ua={ua}"
+        measure(lib, "int_forms", {"variant": "hnf_8x8"}, 3,
+                args.reps_scale, run_hnf, cs_hnf,
+                "row HNF, U A = H, |det U| = 1")
+
+        snf_vals = []
+        for i in range(6):
+            for j in range(6):
+                snf_vals.append(((i * 53 + j * 29 + 11) % 211) - 105)
+        S = sp.Matrix(6, 6, snf_vals)
+        from sympy.matrices.normalforms import smith_normal_form as _snf
+        def run_snf(a=S):
+            return _snf(a)
+        measure(lib, "int_forms", {"variant": "snf_6x6"}, 3,
+                args.reps_scale, run_snf,
+                lambda s: "s=" + ",".join(
+                    str(s[i, i]) for i in range(min(s.rows, s.cols))) +
+                f";rank={min(s.rows, s.cols)}",
+                "SymPy Smith normal form diagonal")
+
+        lll_vals = []
+        for i in range(10):
+            for j in range(10):
+                lll_vals.append(0 if j > i else
+                                (1_000_000 + i * 1237 if i == j
+                                 else ((i * 37 + j * 11) % 17) - 8))
+        B = sp.Matrix(10, 10, lll_vals)
+        def run_lll(b=B):
+            return b.lll(delta=sp.Rational(3, 4))
+        def cs_lll(bp):
+            inv = p51_lll_invariants(B, bp)
+            return ";".join(f"{k}={v}" for k, v in inv.items())
+        measure(lib, "int_forms", {"variant": "lll_10x10"}, 3,
+                args.reps_scale, run_lll, cs_lll,
+                "LLL invariants: determinant preserved, size-reduced, Lovász")
+
 def run_symengine(args) -> None:
     import symengine as se
 
@@ -2849,12 +3188,20 @@ def main() -> int:
                 fn(args)
             except Exception as exc:  # noqa: BLE001
                 emit_skip(name, "*", {}, f"runner failed: {type(exc).__name__}: {exc}")
+            if name != "sympy":
+                p51_skip_all(name, args,
+                             f"{name} has no exact Gröbner/symbolic-matrix/"
+                             "integer-normal-form API in this harness")
     else:
         try:
             runners[args.lib](args)
         except Exception as exc:  # noqa: BLE001
             emit_skip(args.lib, "*", {}, f"runner failed: {type(exc).__name__}: {exc}")
             return 1
+        if args.lib != "sympy":
+            p51_skip_all(args.lib, args,
+                         f"{args.lib} has no exact Gröbner/symbolic-matrix/"
+                         "integer-normal-form API in this harness")
     return 0
 
 

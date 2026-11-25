@@ -1,0 +1,238 @@
+# Phase 5C.1 pre-optimization calculus baseline
+# date: 2026-11-24T14:33:36+08:00
+# commit: 0a813ccfe7ee9a54821573056ecf5978be33b2ab (main)
+# binary sha256: b0c4edf408b2f2381c069e3d51fdcf044043b0dbbe9fba90a8f1a05356da1d51
+# host: AMD Ryzen 7 8845H w/ Radeon 780M Graphics
+# rustc: rustc 1.100.0 (0ef1bc386 2026-11-09)
+# python: Python 3.14.4; sympy 1.14.0; symengine 0.15.0
+
+## 1. zym-1t calculus timings (cross_bench, min of 5)
+calc_series      exp_sin_12                  0.3976 ms  n_terms=11;sig=0:1,1:1,2:1/2,4:-1/8,5:-1/15,6:-1/240,7:1/90,8:31/5760,9:1/5670,10:-2951/3628800,11:-1/3150;lead=0:1;top=11:-1/3150;v0=1.13841181076;v1=0.811833588702;v2=1.43564673173
+calc_series      tan_16                      0.3778 ms  n_terms=8;sig=1:1,3:1/3,5:2/15,7:17/315,9:62/2835,11:1382/155925,13:21844/6081075,15:929569/638512875;lead=1:1;top=15:929569/638512875;v0=0.130737318004;v1=-0.213142444383;v2=0.387863161627
+calc_series      inv_sin_laurent_12          0.2054 ms  n_terms=7;sig=-1:1,1:1/6,3:7/360,5:31/15120,7:127/604800,9:73/3421440,11:1414477/653837184000;lead=-1:1;top=11:1414477/653837184000;v0=7.71401715468;v1=-4.79708567805;v2=2.76536870832
+calc_series      log_cos_12                  0.2141 ms  n_terms=5;sig=2:-1/2,4:-1/12,6:-1/45,8:-17/2520,10:-31/14175;lead=2:-1/2;top=10:-31/14175;v0=-0.00847390864906;v1=-0.022213999294;v2=-0.0700712916668
+calc_series      sqrt_1_plus_sin_10          0.3193 ms  n_terms=10;sig=0:1,1:1/2,2:-1/8,3:-1/48,4:1/384,5:1/3840,6:-1/46080,7:-1/645120,8:1/10321920,9:1/185794560;lead=0:1;top=9:1/185794560;v0=1.06284248251;v1=0.88968539392;v2=1.16688278416
+calc_series      symbolic_param_8            0.3614 ms  n_terms=7;sig=1:9/10,2:153/100,3:1179/1000,4:663/1250,5:142557/1000000,6:153663/10000000,7:-3566473/700000000;lead=1:9/10;top=7:-3566473/700000000;v0=0.145604114559;v1=-0.131471003822;v2=0.613140572571
+calc_limit       sin_over_x                  0.1381 ms  v0=1
+calc_limit       tan_minus_sin               0.6171 ms  v0=0.5
+calc_limit       euler_e                     1.0551 ms  v0=2.71828182846
+calc_limit       gruntz_exp_ratio            3.3646 ms  v0=inert
+calc_limit       x_log_x                     0.0010 ms  v0=0
+calc_integrate   rational_x4                 0.0630 ms  v0=0;v1=0.542515982252;v2=1.06083549945;v3=2.07522438658
+calc_integrate   rational_hermite            0.1340 ms  v0=0;v1=1.15560482228;v2=1.69058082781;v3=2.18527200833
+calc_integrate   ibp_x2_sin                  0.1005 ms  v0=0;v1=0.572980897046;v2=2.8269634301;v3=3.97830690606
+calc_integrate   ibp_exp_cos                 0.1196 ms  v0=0;v1=0.109030854;v2=-4.93170415922;v3=25.3808618544
+calc_integrate   def_improper_atan           0.0197 ms  v0=1.57079632679
+calc_sum         poly_k3                     0.0137 ms  v0=784;v1=14400;v2=189225
+calc_sum         gosper_telescope            0.0339 ms  v0=0.875;v1=0.9375;v2=0.966666666667
+calc_sum         gosper_k_2k                 0.0412 ms  v0=1538;v1=917506;v2=30064771074
+
+## 2. zym-1t ZYM_STAGE_TRACE=1 profile (single pass over the four families)
+== stage trace: tag=zym-1t filter=Some(["calc_series", "calc_limit", "calc_integrate", "calc_sum"]) ==
+stage                                            total_ms      calls   us/call     share
+calc_series_expand                                 54.273        146   371.731  54030.6%
+calc_limit                                         39.836         35  1138.172  39658.4%
+calc_limit_series_inf                              32.768         63   520.128  32621.9%
+calc_limit_gruntz                                  24.954          7  3564.872  24842.8%
+calc_series                                        17.647         48   367.639  17568.0%
+calc_limit_series                                   5.765         28   205.910   5739.8%
+calc_integrate                                      3.396         28   121.295   3381.1%
+calc_sum                                            0.776         21    36.929    772.1%
+calc_integrate_ibp                                  0.571         21    27.179    568.2%
+calc_sum_gosper                                     0.499         14    35.671    497.2%
+calc_definite_integrate                             0.223          7    31.902    222.3%
+calc_series_emit                                    0.178         48     3.717    177.6%
+factor_univariate_z                                 0.149         49     3.048    148.7%
+fz.dense_path                                       0.147         49     3.000    146.3%
+factor_multivariate_z                               0.100         14     7.175    100.0%
+fz.yun                                              0.035         49     0.720     35.1%
+fz.deflate                                          0.023         14     1.609     22.4%
+
+## 3. perf stat -e instructions (whole family, zym-1t)
+### calc_series
+ Performance counter stats for 'env RAYON_NUM_THREADS=1 /tmp/cross_bench_p5c_baseline --only-case calc_series --tag zym-1t':
+
+         222028610      instructions                                                          
+          98438023      cycles                                                                
+
+       0.024230803 seconds time elapsed
+
+       0.020212000 seconds user
+       0.004042000 seconds sys
+
+
+### calc_limit
+ Performance counter stats for 'env RAYON_NUM_THREADS=1 /tmp/cross_bench_p5c_baseline --only-case calc_limit --tag zym-1t':
+
+         484502730      instructions                                                          
+         193375557      cycles                                                                
+
+       0.041880593 seconds time elapsed
+
+       0.037788000 seconds user
+       0.004198000 seconds sys
+
+
+### calc_integrate
+ Performance counter stats for 'env RAYON_NUM_THREADS=1 /tmp/cross_bench_p5c_baseline --only-case calc_integrate --tag zym-1t':
+
+          45774678      instructions                                                          
+          31776911      cycles                                                                
+
+       0.007544623 seconds time elapsed
+
+       0.003847000 seconds user
+       0.003847000 seconds sys
+
+
+### calc_sum
+ Performance counter stats for 'env RAYON_NUM_THREADS=1 /tmp/cross_bench_p5c_baseline --only-case calc_sum --tag zym-1t':
+
+          16866662      instructions                                                          
+          26739303      cycles                                                                
+
+       0.006914451 seconds time elapsed
+
+       0.000000000 seconds user
+       0.007063000 seconds sys
+
+
+
+## 4. perf stat -e instructions per series variant (zym-1t)
+### exp_sin_12
+ Performance counter stats for 'env RAYON_NUM_THREADS=1 /tmp/cross_bench_p5c_baseline --only-case calc_series --only-param {"variant":"exp_sin_12"} --tag zym-1t':
+
+          53281041      instructions                                                          
+
+       0.008803143 seconds time elapsed
+
+       0.000000000 seconds user
+       0.008922000 seconds sys
+
+
+### tan_16
+ Performance counter stats for 'env RAYON_NUM_THREADS=1 /tmp/cross_bench_p5c_baseline --only-case calc_series --only-param {"variant":"tan_16"} --tag zym-1t':
+
+          50669584      instructions                                                          
+
+       0.009153275 seconds time elapsed
+
+       0.003088000 seconds user
+       0.006176000 seconds sys
+
+
+### inv_sin_laurent_12
+ Performance counter stats for 'env RAYON_NUM_THREADS=1 /tmp/cross_bench_p5c_baseline --only-case calc_series --only-param {"variant":"inv_sin_laurent_12"} --tag zym-1t':
+
+          32126554      instructions                                                          
+
+       0.008946520 seconds time elapsed
+
+       0.004544000 seconds user
+       0.004544000 seconds sys
+
+
+### log_cos_12
+ Performance counter stats for 'env RAYON_NUM_THREADS=1 /tmp/cross_bench_p5c_baseline --only-case calc_series --only-param {"variant":"log_cos_12"} --tag zym-1t':
+
+          32938238      instructions                                                          
+
+       0.006313834 seconds time elapsed
+
+       0.006362000 seconds user
+       0.000000000 seconds sys
+
+
+### sqrt_1_plus_sin_10
+ Performance counter stats for 'env RAYON_NUM_THREADS=1 /tmp/cross_bench_p5c_baseline --only-case calc_series --only-param {"variant":"sqrt_1_plus_sin_10"} --tag zym-1t':
+
+          45472727      instructions                                                          
+
+       0.006711596 seconds time elapsed
+
+       0.006826000 seconds user
+       0.000000000 seconds sys
+
+
+### symbolic_param_8
+ Performance counter stats for 'env RAYON_NUM_THREADS=1 /tmp/cross_bench_p5c_baseline --only-case calc_series --only-param {"variant":"symbolic_param_8"} --tag zym-1t':
+
+          50592752      instructions                                                          
+
+       0.006684486 seconds time elapsed
+
+       0.003412000 seconds user
+       0.003412000 seconds sys
+
+
+
+## 5. Symbolica calculus (min of 3; limit/integrate/sum are API-absence skips)
+{"lib":"symbolica","case":"calc_series","params":{"variant":"exp_sin_12"},"reps":3,"min_ms":2.686066,"median_ms":2.815137,"max_ms":3.489872,"checksum":"n_terms=11;sig=0:1,1:1,2:1/2,4:-1/8,5:-1/15,6:-1/240,7:1/90,8:31/5760,9:1/5670,10:-2951/3628800,11:-1/3150;lead=0:1;top=11:-1/3150;v0=1.13841181076;v1=0.811833588702;v2=1.43564673173","note":"Symbolica Atom::series absolute depth order-1; exact coefficients + 3-point evaluations"}
+{"lib":"symbolica","case":"calc_series","params":{"variant":"tan_16"},"reps":3,"min_ms":0.682299,"median_ms":0.737882,"max_ms":0.759422,"checksum":"n_terms=8;sig=1:1,3:1/3,5:2/15,7:17/315,9:62/2835,11:1382/155925,13:21844/6081075,15:929569/638512875;lead=1:1;top=15:929569/638512875;v0=0.130737318004;v1=-0.213142444383;v2=0.387863161627","note":"Symbolica Atom::series absolute depth order-1; exact coefficients + 3-point evaluations"}
+{"lib":"symbolica","case":"calc_series","params":{"variant":"inv_sin_laurent_12"},"reps":3,"min_ms":3.285260,"median_ms":3.395167,"max_ms":4.225239,"checksum":"n_terms=7;sig=-1:1,1:1/6,3:7/360,5:31/15120,7:127/604800,9:73/3421440,11:1414477/653837184000;lead=-1:1;top=11:1414477/653837184000;v0=7.71401715468;v1=-4.79708567805;v2=2.76536870832","note":"Symbolica Atom::series absolute depth order-1; exact coefficients + 3-point evaluations"}
+{"lib":"symbolica","case":"calc_series","params":{"variant":"log_cos_12"},"reps":3,"min_ms":0.329052,"median_ms":0.333290,"max_ms":0.336967,"checksum":"n_terms=5;sig=2:-1/2,4:-1/12,6:-1/45,8:-17/2520,10:-31/14175;lead=2:-1/2;top=10:-31/14175;v0=-0.00847390864906;v1=-0.022213999294;v2=-0.0700712916668","note":"Symbolica Atom::series absolute depth order-1; exact coefficients + 3-point evaluations"}
+{"lib":"symbolica","case":"calc_series","params":{"variant":"sqrt_1_plus_sin_10"},"reps":3,"min_ms":0.265754,"median_ms":0.266887,"max_ms":0.266967,"checksum":"n_terms=10;sig=0:1,1:1/2,2:-1/8,3:-1/48,4:1/384,5:1/3840,6:-1/46080,7:-1/645120,8:1/10321920,9:1/185794560;lead=0:1;top=9:1/185794560;v0=1.06284248251;v1=0.88968539392;v2=1.16688278416","note":"Symbolica Atom::series absolute depth order-1; exact coefficients + 3-point evaluations"}
+{"lib":"symbolica","case":"calc_series","params":{"variant":"symbolic_param_8"},"reps":3,"min_ms":0.078987,"median_ms":0.079388,"max_ms":0.080710,"checksum":"n_terms=7;sig=1:9/10,2:153/100,3:1179/1000,4:663/1250,5:142557/1000000,6:153663/10000000,7:-3566473/700000000;lead=1:9/10;top=7:-3566473/700000000;v0=0.145604114559;v1=-0.131471003822;v2=0.613140572571","note":"Symbolica Atom::series absolute depth order-1; exact coefficients + 3-point evaluations"}
+{"lib":"symbolica","case":"calc_limit","params":{"variant":"sin_over_x"},"skipped":"Symbolica 3.0.2 has no limit/gruntz API"}
+{"lib":"symbolica","case":"calc_limit","params":{"variant":"tan_minus_sin"},"skipped":"Symbolica 3.0.2 has no limit/gruntz API"}
+{"lib":"symbolica","case":"calc_limit","params":{"variant":"euler_e"},"skipped":"Symbolica 3.0.2 has no limit/gruntz API"}
+{"lib":"symbolica","case":"calc_limit","params":{"variant":"gruntz_exp_ratio"},"skipped":"Symbolica 3.0.2 has no limit/gruntz API"}
+{"lib":"symbolica","case":"calc_limit","params":{"variant":"x_log_x"},"skipped":"Symbolica 3.0.2 has no limit/gruntz API"}
+{"lib":"symbolica","case":"calc_integrate","params":{"variant":"rational_x4"},"skipped":"Symbolica 3.0.2 has no symbolic integration API"}
+{"lib":"symbolica","case":"calc_integrate","params":{"variant":"rational_hermite"},"skipped":"Symbolica 3.0.2 has no symbolic integration API"}
+{"lib":"symbolica","case":"calc_integrate","params":{"variant":"ibp_x2_sin"},"skipped":"Symbolica 3.0.2 has no symbolic integration API"}
+{"lib":"symbolica","case":"calc_integrate","params":{"variant":"ibp_exp_cos"},"skipped":"Symbolica 3.0.2 has no symbolic integration API"}
+{"lib":"symbolica","case":"calc_integrate","params":{"variant":"def_improper_atan"},"skipped":"Symbolica 3.0.2 has no symbolic integration API"}
+{"lib":"symbolica","case":"calc_sum","params":{"variant":"poly_k3"},"skipped":"Symbolica 3.0.2 has no Gosper/summation API"}
+{"lib":"symbolica","case":"calc_sum","params":{"variant":"gosper_telescope"},"skipped":"Symbolica 3.0.2 has no Gosper/summation API"}
+{"lib":"symbolica","case":"calc_sum","params":{"variant":"gosper_k_2k"},"skipped":"Symbolica 3.0.2 has no Gosper/summation API"}
+
+## 6. SymEngine calculus (series only)
+{"lib": "symengine", "case": "calc_series", "params": {"variant": "exp_sin_12"}, "reps": 1, "min_ms": 0.013696, "median_ms": 0.013696, "max_ms": 0.013696, "checksum": "n_terms=11;sig=0:1,1:1,2:1/2,4:-1/8,5:-1/15,6:-1/240,7:1/90,8:31/5760,9:1/5670,10:-2951/3628800,11:-1/3150;lead=0:1;top=11:-1/3150;v0=1.13841181076;v1=0.811833588702;v2=1.43564673173", "note": "SymEngine series at order+2; terms below the requested order; exact coefficients and 3-point evaluations"}
+{"lib": "symengine", "case": "calc_series", "params": {"variant": "tan_16"}, "reps": 1, "min_ms": 0.014086, "median_ms": 0.014086, "max_ms": 0.014086, "checksum": "n_terms=8;sig=1:1,3:1/3,5:2/15,7:17/315,9:62/2835,11:1382/155925,13:21844/6081075,15:929569/638512875;lead=1:1;top=15:929569/638512875;v0=0.130737318004;v1=-0.213142444383;v2=0.387863161627", "note": "SymEngine series at order+2; terms below the requested order; exact coefficients and 3-point evaluations"}
+{"lib": "symengine", "case": "calc_series", "params": {"variant": "inv_sin_laurent_12"}, "reps": 1, "min_ms": 0.036789, "median_ms": 0.036789, "max_ms": 0.036789, "checksum": "n_terms=7;sig=-1:1,1:1/6,3:7/360,5:31/15120,7:127/604800,9:73/3421440,11:1414477/653837184000;lead=-1:1;top=11:1414477/653837184000;v0=7.71401715468;v1=-4.79708567805;v2=2.76536870832", "note": "SymEngine series at order+2; terms below the requested order; exact coefficients and 3-point evaluations"}
+{"lib": "symengine", "case": "calc_series", "params": {"variant": "log_cos_12"}, "reps": 1, "min_ms": 0.007754, "median_ms": 0.007754, "max_ms": 0.007754, "checksum": "n_terms=5;sig=2:-1/2,4:-1/12,6:-1/45,8:-17/2520,10:-31/14175;lead=2:-1/2;top=10:-31/14175;v0=-0.00847390864906;v1=-0.022213999294;v2=-0.0700712916668", "note": "SymEngine series at order+2; terms below the requested order; exact coefficients and 3-point evaluations"}
+{"lib": "symengine", "case": "calc_series", "params": {"variant": "sqrt_1_plus_sin_10"}, "reps": 1, "min_ms": 0.020097, "median_ms": 0.020097, "max_ms": 0.020097, "checksum": "n_terms=10;sig=0:1,1:1/2,2:-1/8,3:-1/48,4:1/384,5:1/3840,6:-1/46080,7:-1/645120,8:1/10321920,9:1/185794560;lead=0:1;top=9:1/185794560;v0=1.06284248251;v1=0.88968539392;v2=1.16688278416", "note": "SymEngine series at order+2; terms below the requested order; exact coefficients and 3-point evaluations"}
+{"lib": "symengine", "case": "calc_series", "params": {"variant": "symbolic_param_8"}, "reps": 1, "min_ms": 0.153065, "median_ms": 0.153065, "max_ms": 0.153065, "checksum": "n_terms=7;sig=1:9/10,2:153/100,3:1179/1000,4:663/1250,5:142557/1000000,6:153663/10000000,7:-3566473/700000000;lead=1:9/10;top=7:-3566473/700000000;v0=0.145604114559;v1=-0.131471003822;v2=0.613140572571", "note": "SymEngine series at order+2; terms below the requested order; exact coefficients and 3-point evaluations"}
+{"lib": "symengine", "case": "calc_limit", "params": {"variant": "sin_over_x", "p": 0}, "skipped": "SymEngine Python bindings expose no limit/gruntz API"}
+{"lib": "symengine", "case": "calc_limit", "params": {"variant": "tan_minus_sin", "p": 0}, "skipped": "SymEngine Python bindings expose no limit/gruntz API"}
+{"lib": "symengine", "case": "calc_limit", "params": {"variant": "euler_e", "p": 0}, "skipped": "SymEngine Python bindings expose no limit/gruntz API"}
+{"lib": "symengine", "case": "calc_limit", "params": {"variant": "gruntz_exp_ratio", "p": 0}, "skipped": "SymEngine Python bindings expose no limit/gruntz API"}
+{"lib": "symengine", "case": "calc_limit", "params": {"variant": "x_log_x", "p": 0}, "skipped": "SymEngine Python bindings expose no limit/gruntz API"}
+{"lib": "symengine", "case": "calc_integrate", "params": {"variant": "rational_x4", "p": 0}, "skipped": "SymEngine Python bindings expose no symbolic integrate API"}
+{"lib": "symengine", "case": "calc_integrate", "params": {"variant": "rational_hermite", "p": 0}, "skipped": "SymEngine Python bindings expose no symbolic integrate API"}
+{"lib": "symengine", "case": "calc_integrate", "params": {"variant": "ibp_x2_sin", "p": 0}, "skipped": "SymEngine Python bindings expose no symbolic integrate API"}
+{"lib": "symengine", "case": "calc_integrate", "params": {"variant": "ibp_exp_cos", "p": 0}, "skipped": "SymEngine Python bindings expose no symbolic integrate API"}
+{"lib": "symengine", "case": "calc_integrate", "params": {"variant": "def_improper_atan", "p": 0}, "skipped": "SymEngine Python bindings expose no symbolic integrate API"}
+{"lib": "symengine", "case": "calc_sum", "params": {"variant": "poly_k3", "p": 0}, "skipped": "SymEngine Python bindings expose no summation/Gosper API"}
+{"lib": "symengine", "case": "calc_sum", "params": {"variant": "gosper_telescope", "p": 0}, "skipped": "SymEngine Python bindings expose no summation/Gosper API"}
+{"lib": "symengine", "case": "calc_sum", "params": {"variant": "gosper_k_2k", "p": 0}, "skipped": "SymEngine Python bindings expose no summation/Gosper API"}
+
+## 7. SymPy calculus
+{"lib": "sympy", "case": "calc_series", "params": {"variant": "exp_sin_12"}, "reps": 1, "min_ms": 774.043705, "median_ms": 774.043705, "max_ms": 774.043705, "checksum": "n_terms=11;sig=0:1,1:1,2:1/2,4:-1/8,5:-1/15,6:-1/240,7:1/90,8:31/5760,9:1/5670,10:-2951/3628800,11:-1/3150;lead=0:1;top=11:-1/3150;v0=1.13841181076;v1=0.811833588702;v2=1.43564673173", "note": "SymPy series + removeO; exact coefficients and 3-point evaluations"}
+{"lib": "sympy", "case": "calc_series", "params": {"variant": "tan_16"}, "reps": 1, "min_ms": 16.741322, "median_ms": 16.741322, "max_ms": 16.741322, "checksum": "n_terms=8;sig=1:1,3:1/3,5:2/15,7:17/315,9:62/2835,11:1382/155925,13:21844/6081075,15:929569/638512875;lead=1:1;top=15:929569/638512875;v0=0.130737318004;v1=-0.213142444383;v2=0.387863161627", "note": "SymPy series + removeO; exact coefficients and 3-point evaluations"}
+{"lib": "sympy", "case": "calc_series", "params": {"variant": "inv_sin_laurent_12"}, "reps": 1, "min_ms": 36.241945, "median_ms": 36.241945, "max_ms": 36.241945, "checksum": "n_terms=7;sig=-1:1,1:1/6,3:7/360,5:31/15120,7:127/604800,9:73/3421440,11:1414477/653837184000;lead=-1:1;top=11:1414477/653837184000;v0=7.71401715468;v1=-4.79708567805;v2=2.76536870832", "note": "SymPy series + removeO; exact coefficients and 3-point evaluations"}
+{"lib": "sympy", "case": "calc_series", "params": {"variant": "log_cos_12"}, "reps": 1, "min_ms": 20.278762, "median_ms": 20.278762, "max_ms": 20.278762, "checksum": "n_terms=5;sig=2:-1/2,4:-1/12,6:-1/45,8:-17/2520,10:-31/14175;lead=2:-1/2;top=10:-31/14175;v0=-0.00847390864906;v1=-0.022213999294;v2=-0.0700712916668", "note": "SymPy series + removeO; exact coefficients and 3-point evaluations"}
+{"lib": "sympy", "case": "calc_series", "params": {"variant": "sqrt_1_plus_sin_10"}, "reps": 1, "min_ms": 23.952294, "median_ms": 23.952294, "max_ms": 23.952294, "checksum": "n_terms=10;sig=0:1,1:1/2,2:-1/8,3:-1/48,4:1/384,5:1/3840,6:-1/46080,7:-1/645120,8:1/10321920,9:1/185794560;lead=0:1;top=9:1/185794560;v0=1.06284248251;v1=0.88968539392;v2=1.16688278416", "note": "SymPy series + removeO; exact coefficients and 3-point evaluations"}
+{"lib": "sympy", "case": "calc_series", "params": {"variant": "symbolic_param_8"}, "reps": 1, "min_ms": 66.066381, "median_ms": 66.066381, "max_ms": 66.066381, "checksum": "n_terms=7;sig=1:9/10,2:153/100,3:1179/1000,4:663/1250,5:142557/1000000,6:153663/10000000,7:-3566473/700000000;lead=1:9/10;top=7:-3566473/700000000;v0=0.145604114559;v1=-0.131471003822;v2=0.613140572571", "note": "SymPy series + removeO; exact coefficients and 3-point evaluations"}
+{"lib": "sympy", "case": "calc_limit", "params": {"variant": "sin_over_x"}, "reps": 1, "min_ms": 0.869497, "median_ms": 0.869497, "max_ms": 0.869497, "checksum": "v0=1", "note": "SymPy limit (gruntz); 12-digit value or oo/-oo/inert"}
+{"lib": "sympy", "case": "calc_limit", "params": {"variant": "tan_minus_sin"}, "reps": 1, "min_ms": 20.237645, "median_ms": 20.237645, "max_ms": 20.237645, "checksum": "v0=0.5", "note": "SymPy limit (gruntz); 12-digit value or oo/-oo/inert"}
+{"lib": "sympy", "case": "calc_limit", "params": {"variant": "euler_e"}, "reps": 1, "min_ms": 3.800519, "median_ms": 3.800519, "max_ms": 3.800519, "checksum": "v0=2.71828182846", "note": "SymPy limit (gruntz); 12-digit value or oo/-oo/inert"}
+{"lib": "sympy", "case": "calc_limit", "params": {"variant": "gruntz_exp_ratio"}, "reps": 1, "min_ms": 59.506199, "median_ms": 59.506199, "max_ms": 59.506199, "checksum": "v0=1", "note": "SymPy limit (gruntz); 12-digit value or oo/-oo/inert"}
+{"lib": "sympy", "case": "calc_limit", "params": {"variant": "x_log_x"}, "reps": 1, "min_ms": 9.757228, "median_ms": 9.757228, "max_ms": 9.757228, "checksum": "v0=0", "note": "SymPy limit (gruntz); 12-digit value or oo/-oo/inert"}
+{"lib": "sympy", "case": "calc_integrate", "params": {"variant": "rational_x4"}, "reps": 1, "min_ms": 24.606291, "median_ms": 24.606291, "max_ms": 24.606291, "checksum": "v0=0;v1=0.542515982252;v2=1.06083549945;v3=2.07522438658", "note": "SymPy integrate; F(x_k)-F(x_0) at 4 interior points"}
+{"lib": "sympy", "case": "calc_integrate", "params": {"variant": "rational_hermite"}, "reps": 1, "min_ms": 40.006958, "median_ms": 40.006958, "max_ms": 40.006958, "checksum": "v0=0;v1=1.15560482228;v2=1.69058082781;v3=2.18527200833", "note": "SymPy integrate; F(x_k)-F(x_0) at 4 interior points"}
+{"lib": "sympy", "case": "calc_integrate", "params": {"variant": "ibp_x2_sin"}, "reps": 1, "min_ms": 47.33567, "median_ms": 47.33567, "max_ms": 47.33567, "checksum": "v0=0;v1=0.572980897046;v2=2.8269634301;v3=3.97830690606", "note": "SymPy integrate; F(x_k)-F(x_0) at 4 interior points"}
+{"lib": "sympy", "case": "calc_integrate", "params": {"variant": "ibp_exp_cos"}, "reps": 1, "min_ms": 47.841251, "median_ms": 47.841251, "max_ms": 47.841251, "checksum": "v0=0;v1=0.109030854;v2=-4.93170415922;v3=25.3808618544", "note": "SymPy integrate; F(x_k)-F(x_0) at 4 interior points"}
+{"lib": "sympy", "case": "calc_integrate", "params": {"variant": "def_improper_atan"}, "reps": 1, "min_ms": 7.399032, "median_ms": 7.399032, "max_ms": 7.399032, "checksum": "v0=1.57079632679", "note": "SymPy definite integral 1/(1+x^2) on [0, oo] = pi/2"}
+{"lib": "sympy", "case": "calc_sum", "params": {"variant": "poly_k3"}, "reps": 1, "min_ms": 2.105656, "median_ms": 2.105656, "max_ms": 2.105656, "checksum": "v0=784;v1=14400;v2=189225", "note": "SymPy summation evaluated at n = 7, 15, 29"}
+{"lib": "sympy", "case": "calc_sum", "params": {"variant": "gosper_telescope"}, "reps": 1, "min_ms": 3.712076, "median_ms": 3.712076, "max_ms": 3.712076, "checksum": "v0=0.875;v1=0.9375;v2=0.966666666667", "note": "SymPy summation evaluated at n = 7, 15, 29"}
+{"lib": "sympy", "case": "calc_sum", "params": {"variant": "gosper_k_2k"}, "reps": 1, "min_ms": 13.389397, "median_ms": 13.389397, "max_ms": 13.389397, "checksum": "v0=1538;v1=917506;v2=30064771074", "note": "SymPy summation evaluated at n = 7, 15, 29"}
+
+## 8. p5c_calculus entry-point bench (pre-opt microbenchmark)
+p5c_calculus
+  series exp(sin(x)) O(x^12)           426.801 us/iter          200 iters
+  limit (1+1/x)^x -> e                1195.407 us/iter          100 iters
+  integrate (x^4+1)/(x^4-1)             63.396 us/iter           50 iters
+  integrate x^2 sin(x)                 301.114 us/iter          200 iters
+  sum 1/(k(k+1)) Gosper                 32.910 us/iter          200 iters

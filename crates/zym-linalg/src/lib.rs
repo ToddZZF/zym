@@ -32,5 +32,6 @@ pub use sparse::{
 };
 pub use symbolic::{
     charpoly, charpoly_coeffs, det as sym_det, inv as sym_inv, is_zero_rational_expr, nullspace,
-    rref as sym_rref, simplify_rational_expr, solve as sym_solve, SymMatrix,
+    rational_function_signature, rref as sym_rref, simplify_rational_expr, solve as sym_solve,
+    SymMatrix,
 };

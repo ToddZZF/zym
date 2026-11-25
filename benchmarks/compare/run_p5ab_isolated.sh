@@ -60,7 +60,15 @@ FAMILIES=(
     calc_limit
     calc_integrate
     calc_sum
+    groebner_fp
+    groebner_q
+    sym_matrix
+    int_forms
 )
+
+if [ -n "${P5AB_FAMILIES:-}" ]; then
+    read -r -a FAMILIES <<< "$P5AB_FAMILIES"
+fi
 
 cd "$ROOT"
 export PATH="${HOME}/.cargo/bin:${PATH}"
