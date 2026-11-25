@@ -160,6 +160,12 @@ pub fn groebner_basis_fp(gens: &[Poly<crate::poly::FpField>]) -> Vec<Poly<crate:
 
 /// Gröbner basis over `Q` (output is monic with rational coefficients).
 pub fn groebner_basis_q(gens: &[Poly<crate::poly::QField>]) -> Vec<Poly<crate::poly::QField>> {
+    // Exact primitive-integer fast path. Buchberger's theorem certifies its
+    // untraced output; it declines (None) on an out-of-shape input or a
+    // coefficient it cannot represent, and the generic path below runs.
+    if let Some(out) = crate::f4_q_fast::try_groebner_q_fast(gens) {
+        return out;
+    }
     buchberger(gens)
 }
 

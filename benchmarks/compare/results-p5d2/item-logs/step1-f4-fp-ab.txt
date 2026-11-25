@@ -1,0 +1,36 @@
+# Step 1 A/B: F4 over F_p (crates/zym-groebner/src/f4_fast.rs)
+# Metric: whole-process retired instructions (`perf stat -e instructions`) and
+# interleaved fresh-process min-of-five wall clock. Command:
+#   RAYON_NUM_THREADS=1 ./target/release/examples/cross_bench \
+#     --only-case groebner_fp --only-param '{"variant":"<v>","p":998244353}' --tag zym-1t
+# Instruction rows use --reps-scale 100 (katsura4) / 200 (cyclic4) so the
+# startup constant is amortised; the whole process is measured, so the
+# per-call share is (last - first) / (reps difference).
+#
+# stage                            katsura4_fp            cyclic4_fp
+# baseline (p5d1) instructions      1,664,582,751          233,904,145
+#   wall min (ms)                     0.2938                 0.0223
+# + fast mul (Barrett u64), foldhash, GRevLex packed cmp,
+#   pivot lists + active spans, Shoup row updates
+#   instructions                      1,096,205,148           161,442,279
+#   wall min (ms)                     0.2642                 0.0164
+# + local fast inverses (no __umodti3), skip monic pivot inverses
+#   instructions                        982,264,206           136,290,176
+#   wall min (ms)                     0.2097                 0.0122
+# + in-place sequential division (reduce_excluding)
+#   instructions                        968,864,119           136,697,642
+#   wall min (ms)                     0.1951                 0.0121
+# + SWAR monomial mul/divides (byte-parallel, debug-assert + fuzz test)
+#   instructions                        757,252,482           (unchanged path)
+#   wall min (ms)                     0.1599                 0.0109
+#
+# Final: katsura4_fp 0.160 ms against Symbolica's 0.2111 ms = 0.758x
+# (targets: < 180 us and < 0.95x). cyclic4_fp 0.0109 ms = 0.35x, well under
+# the 21 us ceiling. Reduced-basis checksums (canonical GRevLex signature)
+# are byte-identical to the p5d1 records for both fixtures.
+#
+# Rejected micro-experiments (kept for the ledger):
+# - "smallest-support reducer" selection: raised C-block work (968 -> 1005 M
+#   instructions), reverted to first-divisor.
+# - Sequential per-S-row reduction instead of the matrix C block was not
+#   attempted; the C block is the dominant stage and is already Shoup-bound.

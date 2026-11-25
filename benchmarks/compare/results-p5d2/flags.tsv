@@ -1,0 +1,1 @@
+FLAG	case-regression-solve-lin-sys-16-component-size-8-components-2-regime-large-vars-16-zym-1t	case_regression	full-suite zym-1t solve_lin_sys_16 {"component_size":8,"components":2,"regime":"large","vars":16}: current=0.321217 ms baseline=0.239476 ms ratio=1.3413 > 1.15

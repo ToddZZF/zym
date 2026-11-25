@@ -1,0 +1,42 @@
+# p5d2 baseline: groebner F4 (fp) and Buchberger (q), 2026-11-25T13:00:44+08:00
+# command: RAYON_NUM_THREADS=1 ./target/release/examples/cross_bench --only-case <case> --only-param <params> --tag zym-1t
+
+== groebner_fp {"variant":"katsura4_fp","p":998244353} (reps-scale 100)
+  wall min_ms=0.2938 median=0.3038 reps=3
+          1664582751      instructions                                                          
+
+== groebner_fp {"variant":"cyclic4_fp","p":998244353} (reps-scale 200)
+  wall min_ms=0.0223 median=0.0260 reps=3
+           233904145      instructions                                                          
+
+== groebner_q {"variant":"katsura3_q"} (reps-scale 20)
+  wall min_ms=0.2455 median=0.3041 reps=2
+           133869880      instructions                                                          
+
+== groebner_q {"variant":"cyclic4_q"} (reps-scale 100)
+  wall min_ms=0.0522 median=0.0573 reps=2
+           157088326      instructions                                                          
+
+
+# Stage breakdown, groebner_fp katsura4_fp (p < 2^32, 5 variables).
+# The pre-change binary printed one line per F4 batch:
+#   ZYM_F4F_DEBUG=1 ... --only-case groebner_fp --only-param '{"variant":"katsura4_fp","p":998244353}'
+# baseline (p5d1 tree), one call:
+#   batch srows=4  cols=32 pre=26.169us total_pre_add=63.248us additions=4
+#   batch srows=13 cols=51 pre=19.076us total_pre_add=69.440us additions=3
+#   batch srows=13 cols=64 pre=20.438us total_pre_add=76.833us additions=1
+#   batch srows=9  cols=80 pre=21.099us total_pre_add=87.542us additions=0
+#   batch srows=2  cols=77 pre=14.858us total_pre_add=52.919us additions=0
+#   fast loop 420.893us basis=13
+#   -> symbolic preprocessing ~75us of ~421us (18%); the rest is the matrix
+#      build + A/B/C/D elimination + final interreduction (C/D not separately
+#      instrumented in the p5d1 tree).
+#
+# p5d2 tree (cumulative over 5 calls, batches=25):
+#   spoly=56597ns pre=153665ns build=229489ns C=493197ns D=59933ns add=29463ns
+#   reduce(total run)=1140860ns
+#   per call: spoly 11.3us, pre 30.7us, build 45.9us, C 98.6us, D 12.0us,
+#             add 5.9us, total run 228.2us  (shares: C 43%, build 20%, pre 13%,
+#             D 5%, spoly 5%, pair management + interreduction 10%)
+#   The stage timers call Instant::now around each stage, so the absolute sum
+#   is above the uninstrumented time; the shares are what the profile uses.

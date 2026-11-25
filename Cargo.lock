@@ -1685,6 +1685,8 @@ dependencies = [
 name = "zym-groebner"
 version = "0.1.0"
 dependencies = [
+ "foldhash",
+ "hashbrown 0.15.5",
  "malachite-base",
  "malachite-nz",
  "zym-core",

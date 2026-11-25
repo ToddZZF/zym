@@ -1,0 +1,40 @@
+# Step 2 A/B: exact groebner_q engine (crates/zym-groebner/src/f4_q_fast.rs)
+# Metric: whole-process retired instructions (`perf stat -e instructions`) and
+# interleaved fresh-process min-of-five wall clock.
+# Command:
+#   RAYON_NUM_THREADS=1 ./target/release/examples/cross_bench \
+#     --only-case groebner_q --only-param '{"variant":"<v>"}' --tag zym-1t
+#
+# stage                             katsura3_q              cyclic4_q
+# baseline (p5d1, QField Buchberger)
+#   instructions (scale 20 / 100)     133,869,880             157,088,326
+#   wall min (ms)                       0.2455                 0.0522
+# + packed u64 monomials + primitive-integer engine (i128 -> QInt on overflow)
+#   with the full certificate pass     91,819,894 (scale 20)  26,442,013 (scale 100)
+#   wall min (ms)                       0.1352                 0.0342
+# + Buchberger's theorem used instead of a redundant certificate
+#   (certification is only required when the tracer skips pairs)
+#   instructions                        27,775,798             48,604,637
+#   wall min (ms)                       0.0369                 0.0119
+#
+# One-prime tracer A/B (same scale, same binary):
+#   ZYM_QFAST_TRACER=1 (modular run + skipped pairs + mandatory certificate)
+#     katsura3_q                       111,357,437            (4.0x the untraced path)
+#     cyclic4_q                        160,917,639            (3.3x the untraced path)
+#   wall: katsura3 0.0374 -> 0.0432 ms, cyclic4 0.0142 -> 0.0166 ms.
+# Verdict: tracer implemented and sound (unlucky-prime fallback is covered by
+# tests at p = 2, 3, 5) but a **net loss** on these fixtures: the pairs it
+# skips reduce cheaply, while the mandatory certificate costs more. Default is
+# the untraced exact loop; ZYM_QFAST_TRACER=1 enables the traced path.
+#
+# Unlucky-prime soundness: the traced run certifies every basis (inputs reduce
+# to zero + all S-polynomials reduce to zero) and falls back to the untraced
+# result when the certificate fails, then to the generic QField Buchberger if
+# the exact engine itself declines (overflow/shape). Tests:
+#   f4_q_fast::tests::fast_q_matches_buchberger_on_fixtures   (twisted cubic,
+#     circle-hyperbola, katsura-3, katsura-4, cyclic-4 x {untraced, p=998244353,
+#     p=2,3,5})
+#   f4_q_fast::tests::fast_q_matches_buchberger_on_random_ideals (30 random
+#     3/4-variable ideals x the same six path variants)
+# Reduced bases are byte-identical (monic, canonical order) to the generic
+# Buchberger output, and the cross_bench signatures match the p5d1 records.

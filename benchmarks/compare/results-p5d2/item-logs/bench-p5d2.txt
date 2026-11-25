@@ -1,0 +1,23 @@
+# cargo bench --bench p5d_groebner_linalg (p5d2 tree, 2026-11-25)
+# Command: cargo bench --bench p5d_groebner_linalg
+# Output (best-of runs as printed by the bench harness):
+  groebner_fp Buchberger Katsura-4           2202.445 us/iter         20 iters
+  groebner_fp F4 Katsura-4                    120.536 us/iter         20 iters
+  groebner_fp Buchberger Cyclic-4              41.848 us/iter         20 iters
+  groebner_fp F4 Cyclic-4                       9.791 us/iter         20 iters
+  groebner_q Katsura-3                         31.542 us/iter         20 iters
+  groebner_q Cyclic-4                          11.519 us/iter         20 iters
+  fglm Katsura-3 grevlex->lex                  58.231 us/iter         50 iters
+  fglm Katsura-4 grevlex->lex                 802.371 us/iter         10 iters
+  fglm Cyclic-3 grevlex->lex                    8.785 us/iter        100 iters
+  fglm Cyclic-4 (N/A: positive-dimensional)      0.023 us/iter        100 iters
+  sym_matrix 4x4 det                           44.062 us/iter         20 iters
+  sym_matrix 4x4 solve                         43.209 us/iter         10 iters
+  sym_matrix 4x4 charpoly                      41.441 us/iter         10 iters
+  int_forms 8x8 hnf                            83.492 us/iter         20 iters
+  int_forms 6x6 snf                             8.482 us/iter         5 iters
+  int_forms 10x10 lll                          26.133 us/iter         5 iters
+#
+# p5d1 reference (docs/compare/benchmark-2026-11-24-p5d1.md):
+#   F4 Katsura-4 307.1, F4 Cyclic-4 20.9, groebner_q Katsura-3 230.7,
+#   groebner_q Cyclic-4 44.6, FGLM Katsura-4 900.9, solve 45.2, charpoly 43.7.
