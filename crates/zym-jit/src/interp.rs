@@ -264,9 +264,22 @@ pub(crate) fn eval_unary_complex(op: Opcode, z: Complex64) -> Complex64 {
 // ----------------------------------------------------------------------
 
 /// Evaluates one real point. `scratch.len() >= program.num_slots`.
+///
+/// Programmes with scalar `params` must use [`eval_scalar_with_params`].
 pub fn eval_scalar(
     program: &FlatProgram,
     inputs: &[f64],
+    outputs: &mut [f64],
+    scratch: &mut [f64],
+) -> Result<(), JitError> {
+    eval_scalar_with_params(program, inputs, &[], outputs, scratch)
+}
+
+/// Evaluates one real point with `n_params` per-sweep scalar values.
+pub fn eval_scalar_with_params(
+    program: &FlatProgram,
+    inputs: &[f64],
+    params: &[f64],
     outputs: &mut [f64],
     scratch: &mut [f64],
 ) -> Result<(), JitError> {
@@ -282,6 +295,12 @@ pub fn eval_scalar(
             got: outputs.len(),
         });
     }
+    if params.len() != program.n_params {
+        return Err(JitError::ParamMismatch {
+            expected: program.n_params,
+            got: params.len(),
+        });
+    }
     if scratch.len() < program.scratch_len() {
         return Err(JitError::ScratchTooSmall {
             needed: program.scratch_len(),
@@ -289,7 +308,7 @@ pub fn eval_scalar(
         });
     }
     for ins in &program.instrs {
-        exec_scalar(program, ins, inputs, scratch)?;
+        exec_scalar(program, ins, inputs, params, scratch)?;
     }
     for (o, &slot) in outputs.iter_mut().zip(&program.output_slots) {
         *o = scratch[slot as usize];
@@ -302,6 +321,7 @@ fn exec_scalar(
     program: &FlatProgram,
     ins: &Instr8,
     inputs: &[f64],
+    params: &[f64],
     scratch: &mut [f64],
 ) -> Result<(), JitError> {
     let dst = ins.dst as usize;
@@ -310,6 +330,11 @@ fn exec_scalar(
             scratch[dst] = *inputs
                 .get(ins.src0 as usize)
                 .ok_or(JitError::OutOfRange("input index"))?;
+        }
+        Opcode::LoadParam => {
+            scratch[dst] = *params
+                .get(ins.src0 as usize)
+                .ok_or(JitError::OutOfRange("param index"))?;
         }
         Opcode::LoadConst => {
             scratch[dst] = *program
@@ -354,9 +379,22 @@ fn exec_scalar(
 // ----------------------------------------------------------------------
 
 /// Evaluates one complex point, e.g. `s = jω` for an MNA transfer function.
+///
+/// Programmes with scalar `params` must use [`eval_complex_with_params`].
 pub fn eval_complex(
     program: &FlatProgram,
     inputs: &[Complex64],
+    outputs: &mut [Complex64],
+    scratch: &mut [Complex64],
+) -> Result<(), JitError> {
+    eval_complex_with_params(program, inputs, &[], outputs, scratch)
+}
+
+/// Evaluates one complex point with `n_params` per-sweep scalar parameters.
+pub fn eval_complex_with_params(
+    program: &FlatProgram,
+    inputs: &[Complex64],
+    params: &[Complex64],
     outputs: &mut [Complex64],
     scratch: &mut [Complex64],
 ) -> Result<(), JitError> {
@@ -372,6 +410,12 @@ pub fn eval_complex(
             got: outputs.len(),
         });
     }
+    if params.len() != program.n_params {
+        return Err(JitError::ParamMismatch {
+            expected: program.n_params,
+            got: params.len(),
+        });
+    }
     if scratch.len() < program.scratch_len() {
         return Err(JitError::ScratchTooSmall {
             needed: program.scratch_len(),
@@ -385,6 +429,11 @@ pub fn eval_complex(
                 scratch[dst] = *inputs
                     .get(ins.src0 as usize)
                     .ok_or(JitError::OutOfRange("input index"))?;
+            }
+            Opcode::LoadParam => {
+                scratch[dst] = *params
+                    .get(ins.src0 as usize)
+                    .ok_or(JitError::OutOfRange("param index"))?;
             }
             Opcode::LoadConst => {
                 let v = *program
@@ -581,6 +630,11 @@ pub fn eval_fp30(
             Opcode::Powf => {
                 return Err(JitError::UnsupportedOp {
                     op: "powf is not a field operation",
+                })
+            }
+            Opcode::LoadParam => {
+                return Err(JitError::UnsupportedOp {
+                    op: "scalar param load under Fp30",
                 })
             }
             _ => {

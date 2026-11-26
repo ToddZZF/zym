@@ -131,3 +131,8 @@ opt-level = 1
 name = "p6_circuit_simp"
 path = "benches/p6_circuit_simp.rs"
 harness = false
+
+[[bench]]
+name = "p6c_multi_eval"
+path = "benches/p6c_multi_eval.rs"
+harness = false

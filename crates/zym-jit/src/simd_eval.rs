@@ -16,10 +16,22 @@
 //! Inputs are column-major SoA: `inputs[var][point]`. Transcendental ops fall
 //! back to scalar `f64` libm per lane so results stay bit-identical across
 //! kernels.
+//!
+//! ## Multi-output batches (Phase 6C.1)
+//!
+//! [`eval_multi_real_into`], [`eval_multi_complex_soa_into`] and
+//! [`eval_multi_complex_aos_into`] evaluate every output of a fused
+//! [`FlatProgram`] in one pass. Scalar `params` are broadcast per tile from a
+//! caller-supplied slice, so a component-value sweep reuses one immutable
+//! programme. Points are processed in [`L1_TILE_PTS`]-point tiles (64 points
+//! exactly matches the 32-point AVX2 stride, so full tiles never take the
+//! scalar tail) and large batches are split into cache-line-aligned chunks
+//! ([`MULTI_CHUNK_PTS`], a multiple of 32) dispatched on `zym_core`'s
+//! persistent spin pool.
 
 use std::cell::RefCell;
 
-use rayon::prelude::*;
+use smallvec::SmallVec;
 use wide::{f64x4, CmpEq};
 
 use crate::interp::{hypot2_complex, hypot2_f64, logsumexp2_complex, logsumexp2_f64};
@@ -94,6 +106,7 @@ fn validate_batch(
             op: "complex constant in the real SIMD evaluator",
         });
     }
+    reject_params(program)?;
     let n_pts = inputs
         .iter()
         .map(|c| c.len())
@@ -121,9 +134,13 @@ fn validate_batch(
     Ok(n_pts)
 }
 
-/// Output column pointers shared between Rayon workers.
+/// Inline capacity for the column-pointer tables. A programme with more
+/// columns than this spills to the heap (correct, just not allocation-free).
+pub const INLINE_COLS: usize = 16;
+
+/// Output column pointers shared between the pool workers.
 struct OutCols {
-    ptrs: Vec<*mut f64>,
+    ptrs: SmallVec<[*mut f64; INLINE_COLS]>,
 }
 
 // SAFETY: every worker writes a disjoint point range of every column, and the
@@ -135,6 +152,19 @@ fn collect_cols(outputs: &mut [&mut [f64]]) -> OutCols {
     OutCols {
         ptrs: outputs.iter_mut().map(|o| o.as_mut_ptr()).collect(),
     }
+}
+
+/// Fails when a programme reads scalar `params` but the caller used an
+/// evaluator that cannot supply them (they must use a `*_with_params` or
+/// `eval_multi_*` entry point instead of silently reading garbage).
+fn reject_params(program: &FlatProgram) -> Result<(), JitError> {
+    if program.n_params == 0 {
+        return Ok(());
+    }
+    Err(JitError::ParamMismatch {
+        expected: program.n_params,
+        got: 0,
+    })
 }
 
 /// Evaluates a program over a SoA batch, choosing the 8-lane AVX2 kernel when
@@ -158,13 +188,13 @@ pub fn eval_batch(
             let start = ci * chunk;
             let end = (start + chunk).min(n_pts);
             with_scratch(program.scratch_len(), |scratch| {
-                run_range(program, inputs, &cols, start, end, scratch);
+                run_range(program, inputs, &[], &cols, start, end, scratch);
             });
         });
         return Ok(());
     }
     with_scratch(program.scratch_len(), |scratch| {
-        run_range(program, inputs, &cols, 0, n_pts, scratch);
+        run_range(program, inputs, &[], &cols, 0, n_pts, scratch);
     });
     Ok(())
 }
@@ -172,6 +202,7 @@ pub fn eval_batch(
 fn run_range(
     program: &FlatProgram,
     inputs: &[&[f64]],
+    params: &[f64],
     out: &OutCols,
     start: usize,
     end: usize,
@@ -185,11 +216,11 @@ fn run_range(
         if avx2_fma_available() {
             // SAFETY: the feature check above guarantees the required CPU
             // features and `scratch` has room for stride-8 slots.
-            unsafe { eval_range_avx2(program, inputs, out, start, end, scratch) };
+            unsafe { eval_range_avx2(program, inputs, params, out, start, end, scratch) };
             return;
         }
     }
-    eval_range_wide4(program, inputs, out, start, end, scratch);
+    eval_range_wide4(program, inputs, params, out, start, end, scratch);
 }
 
 // ----------------------------------------------------------------------
@@ -276,6 +307,7 @@ fn lse2_wide4(a: f64x4, b: f64x4) -> f64x4 {
 fn eval_range_wide4(
     program: &FlatProgram,
     inputs: &[&[f64]],
+    params: &[f64],
     out: &OutCols,
     start: usize,
     end: usize,
@@ -284,7 +316,7 @@ fn eval_range_wide4(
     let mut p = start;
     while p + WIDE <= end {
         for ins in &program.instrs {
-            exec_wide4(program, ins, inputs, p, scratch);
+            exec_wide4(program, ins, inputs, params, p, scratch);
         }
         for (o, &slot) in program.output_slots.iter().enumerate() {
             let a = load4(scratch, slot).to_array();
@@ -298,7 +330,7 @@ fn eval_range_wide4(
     if p < end {
         // Remaining 1..3 points: per-point scalar evaluation with stride 4.
         for q in p..end {
-            eval_point_soa(program, inputs, q, out, scratch, WIDE);
+            eval_point_soa(program, inputs, params, q, out, scratch, WIDE);
         }
     }
 }
@@ -307,6 +339,7 @@ fn exec_wide4(
     program: &FlatProgram,
     ins: &Instr8,
     inputs: &[&[f64]],
+    params: &[f64],
     p: usize,
     scratch: &mut [f64],
 ) {
@@ -319,6 +352,9 @@ fn exec_wide4(
                 dst,
                 f64x4::new([col[p], col[p + 1], col[p + 2], col[p + 3]]),
             );
+        }
+        Opcode::LoadParam => {
+            store4(scratch, dst, f64x4::splat(params[ins.src0 as usize]));
         }
         Opcode::LoadConst => {
             let v = program.consts[ins.src0 as usize];
@@ -382,6 +418,7 @@ fn exec_wide4(
 fn eval_point_soa(
     program: &FlatProgram,
     inputs: &[&[f64]],
+    params: &[f64],
     point: usize,
     out: &OutCols,
     scratch: &mut [f64],
@@ -393,6 +430,7 @@ fn eval_point_soa(
         let s1 = ins.src1 as usize * stride;
         match ins.op_kind().expect("validated opcode") {
             Opcode::LoadInput => scratch[dst] = inputs[ins.src0 as usize][point],
+            Opcode::LoadParam => scratch[dst] = params[ins.src0 as usize],
             Opcode::LoadConst => scratch[dst] = program.consts[ins.src0 as usize],
             Opcode::Add => scratch[dst] = scratch[s0] + scratch[s1],
             Opcode::Sub => scratch[dst] = scratch[s0] - scratch[s1],
@@ -461,6 +499,8 @@ const OP_LOAD_INPUT: u8 = Opcode::LoadInput as u8;
 #[cfg(target_arch = "x86_64")]
 const OP_LOAD_CONST: u8 = Opcode::LoadConst as u8;
 #[cfg(target_arch = "x86_64")]
+const OP_LOAD_PARAM: u8 = Opcode::LoadParam as u8;
+#[cfg(target_arch = "x86_64")]
 const OP_ADD: u8 = Opcode::Add as u8;
 #[cfg(target_arch = "x86_64")]
 const OP_SUB: u8 = Opcode::Sub as u8;
@@ -492,7 +532,7 @@ const OP_LOGSUMEXP2: u8 = Opcode::LogSumExp2 as u8;
 /// ~50% branch-misprediction overhead and a small fixed cost.
 #[cfg(target_arch = "x86_64")]
 macro_rules! exec_avx2 {
-    ($ins:expr, $groups:expr, $p0:expr, $base:expr, $in_base:expr, $consts:expr) => {{
+    ($ins:expr, $groups:expr, $p0:expr, $base:expr, $in_base:expr, $consts:expr, $params:expr) => {{
         let ins = $ins;
         let p0: usize = $p0;
         let mut g: usize = 0;
@@ -644,6 +684,11 @@ macro_rules! exec_avx2 {
                         let v = _mm256_set1_pd(*$consts.add(ins.src0 as usize));
                         st4(dst, v, v);
                     }
+                    OP_LOAD_PARAM => {
+                        // Per-tile broadcast of a per-sweep scalar.
+                        let v = _mm256_set1_pd(*$params.add(ins.src0 as usize));
+                        st4(dst, v, v);
+                    }
                     OP_SUB => {
                         let (a0, a1) = ld4(a_ptr);
                         let (b0, b1) = ld4(b_ptr);
@@ -697,6 +742,7 @@ macro_rules! exec_avx2 {
 unsafe fn eval_range_avx2(
     program: &FlatProgram,
     inputs: &[&[f64]],
+    params: &[f64],
     out: &OutCols,
     start: usize,
     end: usize,
@@ -706,26 +752,42 @@ unsafe fn eval_range_avx2(
 
     // Hoist the input base pointers out of the dispatch loop; `LoadInput`
     // then performs one indexed load instead of reading a fat slice.
-    let mut in_ptrs: Vec<*const f64> = Vec::with_capacity(inputs.len());
+    let mut in_ptrs: SmallVec<[*const f64; INLINE_COLS]> = SmallVec::with_capacity(inputs.len());
     in_ptrs.extend(inputs.iter().map(|c| c.as_ptr()));
     let in_base = in_ptrs.as_ptr();
+    let params_base = params.as_ptr();
     let base = scratch.as_mut_ptr();
     let instrs = program.instrs.as_ptr();
     let n_instrs = program.instrs.len();
     let consts = program.consts.as_ptr();
     // Compile-time invariant (checked by `FlatProgram::validate`): every
-    // slot index is below `num_slots`, so the kernel needs no bounds checks.
+    // operand slot is below `num_slots`, so the kernel needs no bounds checks.
+    // The load opcodes address their own tables (`inputs`, `params`,
+    // `consts`) rather than scratch slots.
     debug_assert!(program.instrs.iter().all(|ins| {
-        (ins.dst as usize) < program.num_slots as usize
-            && (ins.src0 as usize) < program.num_slots as usize
-            && (ins.src1 as usize) < program.num_slots as usize
+        let dst_ok = (ins.dst as usize) < program.num_slots as usize;
+        match ins.op_kind() {
+            Some(Opcode::LoadInput) => dst_ok && (ins.src0 as usize) < program.n_inputs,
+            Some(Opcode::LoadParam) => dst_ok && (ins.src0 as usize) < program.n_params,
+            Some(Opcode::LoadConst) => dst_ok && (ins.src0 as usize) < program.consts.len(),
+            Some(Opcode::LoadComplexConst) => {
+                dst_ok && (ins.src0 as usize) < program.complex_consts.len()
+            }
+            Some(Opcode::Powi) => dst_ok && (ins.src0 as usize) < program.num_slots as usize,
+            Some(_) => {
+                dst_ok
+                    && (ins.src0 as usize) < program.num_slots as usize
+                    && (ins.src1 as usize) < program.num_slots as usize
+            }
+            None => false,
+        }
     }));
 
     let mut p = start;
     while p + AVX2_STRIDE <= end {
         for k in 0..n_instrs {
             let ins = *instrs.add(k);
-            exec_avx2!(ins, AVX2_UNROLL, p, base, in_base, consts);
+            exec_avx2!(ins, AVX2_UNROLL, p, base, in_base, consts, params_base);
         }
         for (o, &slot) in program.output_slots.iter().enumerate() {
             let mut g = 0;
@@ -740,7 +802,7 @@ unsafe fn eval_range_avx2(
     while p + AVX2_LANES <= end {
         for k in 0..n_instrs {
             let ins = *instrs.add(k);
-            exec_avx2!(ins, 1, p, base, in_base, consts);
+            exec_avx2!(ins, 1, p, base, in_base, consts, params_base);
         }
         for (o, &slot) in program.output_slots.iter().enumerate() {
             let (lo, hi) = ld4(base.add(slot as usize * AVX2_STRIDE));
@@ -752,7 +814,7 @@ unsafe fn eval_range_avx2(
         // Remaining 1..7 points: per-point scalar evaluation with the same
         // stride, reusing lane 0 of every slot.
         for q in p..end {
-            eval_point_soa(program, inputs, q, out, scratch, AVX2_STRIDE);
+            eval_point_soa(program, inputs, params, q, out, scratch, AVX2_STRIDE);
         }
     }
 }
@@ -814,10 +876,39 @@ fn with_complex_scratch<R>(slots: usize, f: impl FnOnce(&mut [f64], &mut [f64]) 
     })
 }
 
-/// Output column pointers shared between Rayon workers.
+/// Complex scalar parameters as two real planes (`re[j]` / `im[j]`).
+///
+/// One value is read per `LoadParam` instruction and splatted over the whole
+/// evaluation tile. Both planes must have `n_params` entries; sweep callers
+/// with purely real component values pass an all-zero `im` plane.
+#[derive(Clone, Copy)]
+struct ParamPlanes<'a> {
+    re: &'a [f64],
+    im: &'a [f64],
+}
+
+impl<'a> ParamPlanes<'a> {
+    /// Reinterprets a real parameter vector as `re + 0i`.
+    #[inline]
+    fn real(re: &'a [f64]) -> Self {
+        Self { re, im: &[] }
+    }
+
+    /// Imaginary part of parameter `i` (zero when no plane was supplied).
+    #[inline(always)]
+    fn im_at(&self, i: usize) -> f64 {
+        if self.im.len() == self.re.len() {
+            self.im[i]
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Output column pointers shared between the pool workers.
 struct OutComplexCols {
-    re: Vec<*mut f64>,
-    im: Vec<*mut f64>,
+    re: SmallVec<[*mut f64; INLINE_COLS]>,
+    im: SmallVec<[*mut f64; INLINE_COLS]>,
 }
 
 // SAFETY: every worker writes a disjoint point range of every column, and the
@@ -852,6 +943,7 @@ fn validate_complex_batch(
             got: out_re.len().max(out_im.len()),
         });
     }
+    reject_params(program)?;
     let n_pts = in_re
         .iter()
         .map(|c| c.len())
@@ -917,14 +1009,17 @@ pub fn eval_complex_batch_soa(
         return Ok(());
     }
     let cols = collect_complex_cols(out_re, out_im);
+    let pp = ParamPlanes::real(&[]);
     let run_chunk = |start: usize, end: usize| {
         with_complex_scratch(program.scratch_len(), |sre, sim| {
-            run_complex_range(program, in_re, in_im, &cols, start, end, sre, sim);
+            run_complex_range(program, in_re, in_im, pp, &cols, start, end, sre, sim);
         });
     };
     if n_pts >= COMPLEX_PARALLEL_MIN_PTS {
         let chunks = n_pts.div_ceil(PAR_CHUNK);
-        (0..chunks).into_par_iter().for_each(|ci| {
+        // The persistent zym-core pool keeps its workers hot between sweeps;
+        // a cold Rayon wake costs more than a sub-millisecond batch.
+        zym_core::for_each(chunks, |ci| {
             let start = ci * PAR_CHUNK;
             let end = (start + PAR_CHUNK).min(n_pts);
             run_chunk(start, end);
@@ -939,6 +1034,7 @@ fn run_complex_range(
     program: &FlatProgram,
     in_re: &[&[f64]],
     in_im: &[&[f64]],
+    params: ParamPlanes<'_>,
     out: &OutComplexCols,
     start: usize,
     end: usize,
@@ -953,11 +1049,13 @@ fn run_complex_range(
         if avx2_fma_available() {
             // SAFETY: the feature check above guarantees the required CPU
             // features and the planes have room for stride-8 slots.
-            unsafe { eval_complex_range_avx2(program, in_re, in_im, out, start, end, sre, sim) };
+            unsafe {
+                eval_complex_range_avx2(program, in_re, in_im, params, out, start, end, sre, sim)
+            };
             return;
         }
     }
-    eval_complex_range_wide4(program, in_re, in_im, out, start, end, sre, sim);
+    eval_complex_range_wide4(program, in_re, in_im, params, out, start, end, sre, sim);
 }
 
 #[inline(always)]
@@ -1074,6 +1172,7 @@ fn eval_complex_range_wide4(
     program: &FlatProgram,
     in_re: &[&[f64]],
     in_im: &[&[f64]],
+    params: ParamPlanes<'_>,
     out: &OutComplexCols,
     start: usize,
     end: usize,
@@ -1083,7 +1182,7 @@ fn eval_complex_range_wide4(
     let mut p = start;
     while p + 4 <= end {
         for ins in &program.instrs {
-            exec_complex_wide4(program, ins, in_re, in_im, p, sre, sim);
+            exec_complex_wide4(program, ins, in_re, in_im, params, p, sre, sim);
         }
         for (o, &slot) in program.output_slots.iter().enumerate() {
             let re = load_plane4(sre, slot).to_array();
@@ -1098,7 +1197,7 @@ fn eval_complex_range_wide4(
     }
     if p < end {
         for q in p..end {
-            eval_point_complex_soa(program, in_re, in_im, q, out, sre, sim);
+            eval_point_complex_soa(program, in_re, in_im, params, q, out, sre, sim);
         }
     }
 }
@@ -1108,6 +1207,7 @@ fn exec_complex_wide4(
     ins: &Instr8,
     in_re: &[&[f64]],
     in_im: &[&[f64]],
+    params: ParamPlanes<'_>,
     p: usize,
     sre: &mut [f64],
     sim: &mut [f64],
@@ -1119,6 +1219,11 @@ fn exec_complex_wide4(
             let (a, b) = (in_re[col], in_im[col]);
             store_plane4(sre, dst, f64x4::new([a[p], a[p + 1], a[p + 2], a[p + 3]]));
             store_plane4(sim, dst, f64x4::new([b[p], b[p + 1], b[p + 2], b[p + 3]]));
+        }
+        Opcode::LoadParam => {
+            let j = ins.src0 as usize;
+            store_plane4(sre, dst, f64x4::splat(params.re[j]));
+            store_plane4(sim, dst, f64x4::splat(params.im_at(j)));
         }
         Opcode::LoadConst => {
             store_plane4(sre, dst, f64x4::splat(program.consts[ins.src0 as usize]));
@@ -1256,6 +1361,7 @@ fn eval_point_complex_soa(
     program: &FlatProgram,
     in_re: &[&[f64]],
     in_im: &[&[f64]],
+    params: ParamPlanes<'_>,
     point: usize,
     out: &OutComplexCols,
     sre: &mut [f64],
@@ -1269,6 +1375,11 @@ fn eval_point_complex_soa(
             Opcode::LoadInput => {
                 sre[dst] = in_re[ins.src0 as usize][point];
                 sim[dst] = in_im[ins.src0 as usize][point];
+            }
+            Opcode::LoadParam => {
+                let j = ins.src0 as usize;
+                sre[dst] = params.re[j];
+                sim[dst] = params.im_at(j);
             }
             Opcode::LoadConst => {
                 sre[dst] = program.consts[ins.src0 as usize];
@@ -1482,6 +1593,7 @@ unsafe fn eval_complex_range_avx2(
     program: &FlatProgram,
     in_re: &[&[f64]],
     in_im: &[&[f64]],
+    params: ParamPlanes<'_>,
     out: &OutComplexCols,
     start: usize,
     end: usize,
@@ -1514,6 +1626,13 @@ unsafe fn eval_complex_range_avx2(
                 Opcode::LoadConst => {
                     let v = _mm256_set1_pd(*program.consts.get_unchecked(ins.src0 as usize));
                     let z = _mm256_set1_pd(0.0);
+                    st4(dst_re, v, v);
+                    st4(dst_im, z, z);
+                }
+                Opcode::LoadParam => {
+                    let j = ins.src0 as usize;
+                    let v = _mm256_set1_pd(*params.re.get_unchecked(j));
+                    let z = _mm256_set1_pd(params.im_at(j));
                     st4(dst_re, v, v);
                     st4(dst_im, z, z);
                 }
@@ -1714,9 +1833,455 @@ unsafe fn eval_complex_range_avx2(
     if p < end {
         // Remaining 1..7 points: per-point scalar evaluation with stride 8.
         for q in p..end {
-            eval_point_complex_soa(program, in_re, in_im, q, out, sre, sim);
+            eval_point_complex_soa(program, in_re, in_im, params, q, out, sre, sim);
         }
     }
+}
+
+// ----------------------------------------------------------------------
+// Multi-output batches: L1 tiling + persistent spin-pool dispatch
+// ----------------------------------------------------------------------
+
+/// Points per L1-resident tile.
+///
+/// 64 points is exactly two 32-point AVX2 strides for the real kernel and
+/// eight 8-lane groups for the complex kernel, so a full tile never takes the
+/// scalar tail path; inputs are read once and all `K` outputs are written
+/// while the tile is still in L1.
+pub const L1_TILE_PTS: usize = 64;
+
+/// Nominal points per parallel chunk. A multiple of 32 (cache-line aligned)
+/// and of [`L1_TILE_PTS`], so tile boundaries always coincide with chunk
+/// boundaries and results never depend on the chunk split.
+pub const MULTI_CHUNK_PTS: usize = 2048;
+
+/// Work threshold (`n_pts * instrs`) below which multi-output batches stay on
+/// the calling thread with zero dispatch overhead.
+pub const MULTI_WORK_THRESHOLD: usize = 1 << 16;
+
+thread_local! {
+    /// Reused all-zero imaginary parameter plane for real-only sweeps.
+    static ZERO_PARAMS: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Configured pool width.
+///
+/// `RAYON_NUM_THREADS` is honoured (the benchmark's 1-thread leg sets it), so
+/// single-threaded runs stay single-threaded. The value is cached so the
+/// per-call cost is one atomic load and no allocation.
+#[cfg(not(target_arch = "wasm32"))]
+fn worker_width() -> usize {
+    static WIDTH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *WIDTH.get_or_init(|| {
+        if let Ok(v) = std::env::var("RAYON_NUM_THREADS") {
+            if let Ok(n) = v.parse::<usize>() {
+                if n > 0 {
+                    return n;
+                }
+            }
+        }
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    })
+}
+
+/// Points per parallel chunk for a batch of `n` points, or `0` for "keep it
+/// serial".
+///
+/// Large batches are split into [`MULTI_CHUNK_PTS`] chunks; when that would
+/// leave a worker without a chunk the split shrinks to one range per worker.
+/// Every chunk *boundary* is a multiple of [`L1_TILE_PTS`], so the tile grid
+/// never moves and results are independent of the chunk split.
+fn multi_chunk_pts(n: usize, n_instrs: usize) -> usize {
+    #[cfg(target_arch = "wasm32")]
+    {
+        // No threads on `wasm32-unknown-unknown`: one sequential pass.
+        let _ = (n, n_instrs);
+        0
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let width = worker_width();
+        if width <= 1 || n.saturating_mul(n_instrs.max(1)) < MULTI_WORK_THRESHOLD {
+            return 0;
+        }
+        let even = n.div_ceil(width).max(1);
+        let even = even.div_ceil(L1_TILE_PTS) * L1_TILE_PTS;
+        MULTI_CHUNK_PTS.min(even).max(L1_TILE_PTS.min(n))
+    }
+}
+
+/// Runs `f(start, end)` over the aligned chunk partition of `0..n`.
+fn dispatch_multi(n: usize, chunk: usize, f: impl Fn(usize, usize) + Sync) {
+    if chunk == 0 || chunk >= n {
+        f(0, n);
+        return;
+    }
+    let n_tasks = n.div_ceil(chunk);
+    #[cfg(target_arch = "wasm32")]
+    {
+        for ci in 0..n_tasks {
+            let start = ci * chunk;
+            f(start, (start + chunk).min(n));
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        // `zym_core::for_each` is the persistent spin pool: its workers stay
+        // hot between sweeps, matching the p5d4 low-latency dispatch pattern
+        // instead of paying a cold Rayon wake per chunk.
+        zym_core::for_each(n_tasks, |ci| {
+            let start = ci * chunk;
+            f(start, (start + chunk).min(n));
+        });
+    }
+}
+
+/// Shared length check for the multi-output entry points: every column must
+/// have the same number of points.
+fn multi_n_pts(lens: impl Iterator<Item = usize>) -> Result<usize, JitError> {
+    let mut n: Option<usize> = None;
+    for (column, len) in lens.enumerate() {
+        match n {
+            None => n = Some(len),
+            Some(expected) if len != expected => {
+                return Err(JitError::ColumnLength {
+                    column,
+                    expected,
+                    got: len,
+                });
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(n.unwrap_or(0))
+}
+
+fn with_zero_im<R>(n: usize, f: impl FnOnce(&[f64]) -> R) -> R {
+    ZERO_PARAMS.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < n {
+            buf.resize(n, 0.0);
+        }
+        f(&buf[..n])
+    })
+}
+
+fn check_multi_inputs(
+    program: &FlatProgram,
+    n_vars: usize,
+    n_params: usize,
+    n_outs: usize,
+) -> Result<(), JitError> {
+    program.validate()?;
+    if n_vars != program.n_inputs {
+        return Err(JitError::InputMismatch {
+            expected: program.n_inputs,
+            got: n_vars,
+        });
+    }
+    if n_params != program.n_params {
+        return Err(JitError::ParamMismatch {
+            expected: program.n_params,
+            got: n_params,
+        });
+    }
+    let expected = program.output_slots.len();
+    if n_outs != expected {
+        return Err(JitError::OutputMismatch {
+            expected,
+            got: n_outs,
+        });
+    }
+    Ok(())
+}
+
+/// Zero-allocation real multi-output batch evaluation.
+///
+/// `vars[v][p]` are the per-point columns, `params[j]` the per-sweep scalars
+/// and `outs[k][p]` the `K` outputs of a fused programme. Everything runs in
+/// [`L1_TILE_PTS`]-point tiles; batches above [`MULTI_WORK_THRESHOLD`]
+/// instructions-points are spread over the persistent spin pool.
+pub fn eval_multi_real_into(
+    program: &FlatProgram,
+    vars: &[&[f64]],
+    params: &[f64],
+    outs: &mut [&mut [f64]],
+) -> Result<(), JitError> {
+    if !program.complex_consts.is_empty() {
+        return Err(JitError::UnsupportedOp {
+            op: "complex constant in the real multi-output evaluator",
+        });
+    }
+    check_multi_inputs(program, vars.len(), params.len(), outs.len())?;
+    let n = multi_n_pts(
+        vars.iter()
+            .map(|c| c.len())
+            .chain(outs.iter().map(|c| c.len())),
+    )?;
+    if n == 0 {
+        return Ok(());
+    }
+    let cols = collect_cols(outs);
+    let chunk = multi_chunk_pts(n, program.instrs.len());
+    dispatch_multi(n, chunk, |start, end| {
+        with_scratch(program.scratch_len(), |scratch| {
+            let mut s = start;
+            while s < end {
+                let e = (s + L1_TILE_PTS).min(end);
+                run_range(program, vars, params, &cols, s, e, scratch);
+                s = e;
+            }
+        });
+    });
+    Ok(())
+}
+
+/// Zero-allocation complex SoA multi-output batch evaluation.
+///
+/// `vars_re[v][p]` / `vars_im[v][p]` are the per-point planes,
+/// `params_re[j]` / `params_im[j]` the per-sweep scalars and
+/// `outs_re[k][p]` / `outs_im[k][p]` the `K` outputs.
+pub fn eval_multi_complex_soa_into(
+    program: &FlatProgram,
+    vars_re: &[&[f64]],
+    vars_im: &[&[f64]],
+    params_re: &[f64],
+    params_im: &[f64],
+    outs_re: &mut [&mut [f64]],
+    outs_im: &mut [&mut [f64]],
+) -> Result<(), JitError> {
+    check_multi_inputs(program, vars_re.len(), params_re.len(), outs_re.len())?;
+    if vars_im.len() != program.n_inputs {
+        return Err(JitError::InputMismatch {
+            expected: program.n_inputs,
+            got: vars_im.len(),
+        });
+    }
+    if params_im.len() != program.n_params {
+        return Err(JitError::ParamMismatch {
+            expected: program.n_params,
+            got: params_im.len(),
+        });
+    }
+    if outs_im.len() != program.output_slots.len() {
+        return Err(JitError::OutputMismatch {
+            expected: program.output_slots.len(),
+            got: outs_im.len(),
+        });
+    }
+    let n = multi_n_pts(
+        vars_re
+            .iter()
+            .map(|c| c.len())
+            .chain(vars_im.iter().map(|c| c.len()))
+            .chain(outs_re.iter().map(|c| c.len()))
+            .chain(outs_im.iter().map(|c| c.len())),
+    )?;
+    if n == 0 {
+        return Ok(());
+    }
+    let cols = collect_complex_cols(outs_re, outs_im);
+    let pp = ParamPlanes {
+        re: params_re,
+        im: params_im,
+    };
+    let chunk = multi_chunk_pts(n, program.instrs.len());
+    dispatch_multi(n, chunk, |start, end| {
+        with_complex_scratch(program.scratch_len(), |sre, sim| {
+            let mut s = start;
+            while s < end {
+                let e = (s + L1_TILE_PTS).min(end);
+                run_complex_range(program, vars_re, vars_im, pp, &cols, s, e, sre, sim);
+                s = e;
+            }
+        });
+    });
+    Ok(())
+}
+
+/// Complex SoA multi-output batch with *real* per-sweep params.
+///
+/// The imaginary parameter plane is zero, which is the standard case for
+/// physical R/L/C component sweeps.
+pub fn eval_multi_complex_soa_real_params_into(
+    program: &FlatProgram,
+    vars_re: &[&[f64]],
+    vars_im: &[&[f64]],
+    params: &[f64],
+    outs_re: &mut [&mut [f64]],
+    outs_im: &mut [&mut [f64]],
+) -> Result<(), JitError> {
+    with_zero_im(program.n_params, |im| {
+        eval_multi_complex_soa_into(program, vars_re, vars_im, params, im, outs_re, outs_im)
+    })
+}
+
+/// One thread-local AoS -> SoA -> AoS conversion workspace.
+///
+/// Four column-major planes of [`L1_TILE_PTS`] points per column. The buffers
+/// only grow when a programme needs more columns, so steady-state evaluation
+/// performs no heap allocation at all.
+struct AosScratch {
+    in_re: Vec<f64>,
+    in_im: Vec<f64>,
+    out_re: Vec<f64>,
+    out_im: Vec<f64>,
+}
+
+impl AosScratch {
+    const fn new() -> Self {
+        Self {
+            in_re: Vec::new(),
+            in_im: Vec::new(),
+            out_re: Vec::new(),
+            out_im: Vec::new(),
+        }
+    }
+
+    /// Reserves `n_vars` input and `n_outs` output tile planes and returns the
+    /// four disjoint tile-local scratch slices.
+    fn planes(
+        &mut self,
+        n_vars: usize,
+        n_outs: usize,
+    ) -> (&mut [f64], &mut [f64], &mut [f64], &mut [f64]) {
+        let need_in = n_vars * L1_TILE_PTS;
+        let need_out = n_outs * L1_TILE_PTS;
+        if self.in_re.len() < need_in {
+            self.in_re.resize(need_in, 0.0);
+            self.in_im.resize(need_in, 0.0);
+        }
+        if self.out_re.len() < need_out {
+            self.out_re.resize(need_out, 0.0);
+            self.out_im.resize(need_out, 0.0);
+        }
+        (
+            &mut self.in_re[..need_in],
+            &mut self.in_im[..need_in],
+            &mut self.out_re[..need_out],
+            &mut self.out_im[..need_out],
+        )
+    }
+}
+
+thread_local! {
+    static AOS_SCRATCH: RefCell<AosScratch> = const { RefCell::new(AosScratch::new()) };
+}
+
+/// AoS `complex128` column pointers for the multi-output adapter.
+struct AosCols {
+    vars: SmallVec<[*const [f64; 2]; INLINE_COLS]>,
+    outs: SmallVec<[*mut [f64; 2]; INLINE_COLS]>,
+}
+
+// SAFETY: every worker writes a disjoint point range of every output column,
+// and the ranges never overlap because the chunk partition covers `0..n`.
+unsafe impl Send for AosCols {}
+unsafe impl Sync for AosCols {}
+
+/// Deinterleaves one chunk of AoS inputs into the tile planes, runs the same
+/// complex SoA kernel the SoA entry point uses, and interleaves the results.
+fn run_aos_range(
+    program: &FlatProgram,
+    cols: &AosCols,
+    params: ParamPlanes<'_>,
+    start: usize,
+    end: usize,
+) {
+    let n_vars = program.n_inputs;
+    let n_outs = program.output_slots.len();
+    with_complex_scratch(program.scratch_len(), |sre, sim| {
+        AOS_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let (in_re_buf, in_im_buf, out_re_buf, out_im_buf) = scratch.planes(n_vars, n_outs);
+            let mut s = start;
+            while s < end {
+                let e = (s + L1_TILE_PTS).min(end);
+                let len = e - s;
+                // AoS -> SoA, tile local.
+                for v in 0..n_vars {
+                    let base = v * L1_TILE_PTS;
+                    // SAFETY: every column holds `n_pts` entries (validated by
+                    // the caller) and chunks are disjoint point ranges.
+                    let src = unsafe { std::slice::from_raw_parts(cols.vars[v].add(s), len) };
+                    let re = &mut in_re_buf[base..base + len];
+                    let im = &mut in_im_buf[base..base + len];
+                    for j in 0..len {
+                        re[j] = src[j][0];
+                        im[j] = src[j][1];
+                    }
+                }
+                let mut in_re: SmallVec<[&[f64]; INLINE_COLS]> = SmallVec::with_capacity(n_vars);
+                let mut in_im: SmallVec<[&[f64]; INLINE_COLS]> = SmallVec::with_capacity(n_vars);
+                for v in 0..n_vars {
+                    let base = v * L1_TILE_PTS;
+                    in_re.push(&in_re_buf[base..base + len]);
+                    in_im.push(&in_im_buf[base..base + len]);
+                }
+                let mut out_re: SmallVec<[*mut f64; INLINE_COLS]> = SmallVec::with_capacity(n_outs);
+                let mut out_im: SmallVec<[*mut f64; INLINE_COLS]> = SmallVec::with_capacity(n_outs);
+                for o in 0..n_outs {
+                    let base = o * L1_TILE_PTS;
+                    out_re.push(unsafe { out_re_buf.as_mut_ptr().add(base) });
+                    out_im.push(unsafe { out_im_buf.as_mut_ptr().add(base) });
+                }
+                let out_cols = OutComplexCols {
+                    re: out_re,
+                    im: out_im,
+                };
+                // Tile-local indices keep the 8-lane group boundaries aligned
+                // with the SoA path, so the two adapters agree bit for bit.
+                run_complex_range(program, &in_re, &in_im, params, &out_cols, 0, len, sre, sim);
+                // SoA -> AoS, tile local.
+                for o in 0..n_outs {
+                    let base = o * L1_TILE_PTS;
+                    // SAFETY: as above; `s + len <= n_pts`.
+                    let dst = unsafe { std::slice::from_raw_parts_mut(cols.outs[o].add(s), len) };
+                    for j in 0..len {
+                        dst[j] = [out_re_buf[base + j], out_im_buf[base + j]];
+                    }
+                }
+                s = e;
+            }
+        });
+    });
+}
+
+/// Zero-allocation AoS `complex128` multi-output batch evaluation.
+///
+/// `vars[v][p]` and `outs[k][p]` are interleaved `[re, im]` pairs and
+/// `params[j]` are real per-sweep scalars. Each 64-point tile is
+/// deinterleaved into thread-local SoA scratch, evaluated by the standard
+/// complex SoA kernel and interleaved back, with no full-array temporary.
+pub fn eval_multi_complex_aos_into(
+    program: &FlatProgram,
+    vars: &[&[[f64; 2]]],
+    params: &[f64],
+    outs: &mut [&mut [[f64; 2]]],
+) -> Result<(), JitError> {
+    check_multi_inputs(program, vars.len(), params.len(), outs.len())?;
+    let n = multi_n_pts(
+        vars.iter()
+            .map(|c| c.len())
+            .chain(outs.iter().map(|c| c.len())),
+    )?;
+    if n == 0 {
+        return Ok(());
+    }
+    let cols = AosCols {
+        vars: vars.iter().map(|c| c.as_ptr()).collect(),
+        outs: outs.iter_mut().map(|c| c.as_mut_ptr()).collect(),
+    };
+    let chunk = multi_chunk_pts(n, program.instrs.len());
+    with_zero_im(program.n_params, |im| {
+        let pp = ParamPlanes { re: params, im };
+        dispatch_multi(n, chunk, |start, end| {
+            run_aos_range(program, &cols, pp, start, end);
+        });
+    });
+    Ok(())
 }
 
 // ----------------------------------------------------------------------
@@ -1735,7 +2300,7 @@ pub fn eval_batch_wide4(
     }
     let cols = collect_cols(outputs);
     with_scratch(program.scratch_len(), |scratch| {
-        eval_range_wide4(program, inputs, &cols, 0, n_pts, scratch);
+        eval_range_wide4(program, inputs, &[], &cols, 0, n_pts, scratch);
     });
     Ok(())
 }
@@ -1756,7 +2321,7 @@ pub fn eval_batch_8lane(
     }
     let cols = collect_cols(outputs);
     with_scratch(program.scratch_len(), |scratch| {
-        run_range(program, inputs, &cols, 0, n_pts, scratch);
+        run_range(program, inputs, &[], &cols, 0, n_pts, scratch);
     });
     Ok(())
 }
@@ -1859,6 +2424,10 @@ pub fn eval_batch_f32_reference(
     outputs: &mut [&mut [f32]],
 ) -> Result<(), JitError> {
     program.validate()?;
+    // The F32 profile mirrors the WGSL shader, which only models params for
+    // real `f64` programmes; a parameterised programme must use the f64
+    // multi-output kernels instead of silently reading nothing.
+    reject_params(program)?;
     if !program.complex_consts.is_empty() {
         return Err(JitError::UnsupportedOp {
             op: "complex constant in the real f32 evaluator",

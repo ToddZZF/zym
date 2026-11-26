@@ -96,6 +96,15 @@ impl CompiledGpuEval {
         program: &FlatProgram,
         profile: WgslProfile,
     ) -> Result<Self, JitError> {
+        if program.n_params > 0 {
+            // The shader binds `param_vals` at `@binding(3)`; the pipeline below
+            // only declares bindings 0..=2. Scalar sweeps belong to the CPU
+            // multi-output kernels (`eval_multi_*_into`) rather than a silently
+            // wrong GPU evaluation.
+            return Err(JitError::UnsupportedOp {
+                op: "scalar params on the GPU tier",
+            });
+        }
         let shader = emit_wgsl(program, profile)?;
         let (pipeline, bgl) = match ctx.device() {
             Some(device) => {

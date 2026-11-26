@@ -16,7 +16,7 @@ use hashbrown::{HashMap, HashSet};
 
 use zym_core::coeff::{reduce_i64_mod, FourierPrime};
 use zym_core::primes::pow_mod_u64;
-use zym_core::{Arena, Coeff8, ConstId, ExprId, ExtKind, FunKind, Op};
+use zym_core::{Arena, Coeff8, ConstId, ExprId, ExtKind, FunKind, Op, RegionKind, SymbolId};
 
 use crate::cpe::{CpePlan, Operand};
 use crate::{JitError, MAX_SSA};
@@ -120,10 +120,17 @@ pub enum Opcode {
     Hypot2 = 28,
     /// Overflow/underflow-safe `log(exp(a) + exp(b))`.
     LogSumExp2 = 29,
+    /// Load scalar parameter `src0` from the per-sweep parameter slice.
+    ///
+    /// Parameters are broadcast to every point of an evaluation tile, so a
+    /// component-value sweep reuses one immutable [`FlatProgram`] instead of
+    /// recompiling. Programmes without parameters never contain this opcode,
+    /// and existing evaluators keep working unchanged.
+    LoadParam = 30,
 }
 
 impl Opcode {
-    pub const ALL: [Opcode; 30] = [
+    pub const ALL: [Opcode; 31] = [
         Self::LoadInput,
         Self::LoadConst,
         Self::Add,
@@ -154,12 +161,13 @@ impl Opcode {
         Self::LoadComplexConst,
         Self::Hypot2,
         Self::LogSumExp2,
+        Self::LoadParam,
     ];
 
     #[inline(always)]
     pub const fn from_u8(v: u8) -> Option<Self> {
-        if v <= Self::LogSumExp2 as u8 {
-            // SAFETY: the enum is `repr(u8)` and contiguous over 0..=29.
+        if v <= Self::LoadParam as u8 {
+            // SAFETY: the enum is `repr(u8)` and contiguous over 0..=30.
             Some(unsafe { std::mem::transmute::<u8, Opcode>(v) })
         } else {
             None
@@ -211,6 +219,7 @@ impl Opcode {
             Self::LoadComplexConst => "load_complex_const",
             Self::Hypot2 => "hypot2",
             Self::LogSumExp2 => "logsumexp2",
+            Self::LoadParam => "load_param",
         }
     }
 
@@ -295,13 +304,23 @@ impl CompileOptions {
 }
 
 /// A compiled straight-line program in flat SSA form.
+///
+/// The program is fully immutable after lowering (`Send + Sync`), so one
+/// instance can be evaluated concurrently from any number of threads, each
+/// with a different parameter vector.
 #[derive(Clone, Debug, Default)]
 pub struct FlatProgram {
     pub instrs: Vec<Instr8>,
     pub consts: Vec<f64>,
     /// Complex constant pool addressed by [`Opcode::LoadComplexConst`].
     pub complex_consts: Vec<[f64; 2]>,
+    /// Number of per-point vector inputs (`vars`, indexed by
+    /// [`Opcode::LoadInput`]).
     pub n_inputs: usize,
+    /// Number of per-sweep scalar inputs (`params`, indexed by
+    /// [`Opcode::LoadParam`]); `0` for every programme compiled through
+    /// [`Compiler::compile`](crate::Compiler::compile).
+    pub n_params: usize,
     /// Physical scratch slot holding each requested output.
     pub output_slots: Vec<u16>,
     /// Number of physical scratch slots (the evaluator scratch length).
@@ -330,6 +349,30 @@ impl FlatProgram {
         self.instrs.len()
     }
 
+    /// Number of per-point vector inputs (`vars`).
+    #[inline]
+    pub fn n_vars(&self) -> usize {
+        self.n_inputs
+    }
+
+    /// Number of per-sweep scalar inputs (`params`).
+    #[inline]
+    pub fn n_params(&self) -> usize {
+        self.n_params
+    }
+
+    /// Number of requested outputs.
+    #[inline]
+    pub fn n_outputs(&self) -> usize {
+        self.output_slots.len()
+    }
+
+    /// Whether the programme reads at least one scalar parameter.
+    #[inline]
+    pub fn has_params(&self) -> bool {
+        self.n_params > 0
+    }
+
     /// Whether this program is a pure polynomial/rational DAG suitable for
     /// exact modular evaluation.
     #[inline]
@@ -341,6 +384,7 @@ impl FlatProgram {
 #[derive(Clone, Copy, Debug)]
 enum SsaNode {
     LoadInput { input: u16 },
+    LoadParam { param: u16 },
     LoadConst { cidx: u16 },
     LoadComplexConst { cidx: u16 },
     Unary { op: Opcode, a: u32 },
@@ -353,6 +397,7 @@ impl SsaNode {
     fn for_each_source(self, mut f: impl FnMut(u32)) {
         match self {
             SsaNode::LoadInput { .. }
+            | SsaNode::LoadParam { .. }
             | SsaNode::LoadConst { .. }
             | SsaNode::LoadComplexConst { .. } => {}
             SsaNode::Unary { a, .. } => f(a),
@@ -392,7 +437,25 @@ impl Compiler {
         inputs: &[ExprId],
         outputs: &[ExprId],
     ) -> Result<FlatProgram, JitError> {
-        Lowering::new(arena, inputs, outputs, self.opts)?.run()
+        Lowering::new(arena, inputs, &[], outputs, self.opts)?.run()
+    }
+
+    /// Lowers `outputs` over a split `vars` / `params` input list.
+    ///
+    /// `vars` become per-point vector columns (`0..n_vars`) and `params` become
+    /// per-sweep scalars (`0..n_params`, [`Opcode::LoadParam`]). All outputs
+    /// are lowered in one topological pass, so subexpressions shared between
+    /// them are emitted once.
+    pub fn compile_multi(
+        &self,
+        arena: &Arena,
+        outputs: &[ExprId],
+        vars: &[SymbolId],
+        params: &[SymbolId],
+    ) -> Result<FlatProgram, JitError> {
+        let vars = intern_symbols(arena, vars);
+        let params = intern_symbols(arena, params);
+        Lowering::new(arena, &vars, &params, outputs, self.opts)?.run()
     }
 
     /// Convenience wrapper that requests exact modular constant lowering.
@@ -407,7 +470,7 @@ impl Compiler {
             fp30_prime: Some(prime),
             ..self.opts
         };
-        Lowering::new(arena, inputs, outputs, opts)?.run()
+        Lowering::new(arena, inputs, &[], outputs, opts)?.run()
     }
 }
 
@@ -419,6 +482,25 @@ pub fn compile(
     opts: CompileOptions,
 ) -> Result<FlatProgram, JitError> {
     Compiler::new(opts).compile(arena, inputs, outputs)
+}
+
+/// One-shot multi-output compile with `vars` / `params` separation.
+///
+/// Equivalent to `Compiler::new(CompileOptions::default()).compile_multi(..)`.
+pub fn compile_multi(
+    arena: &Arena,
+    outputs: &[ExprId],
+    vars: &[SymbolId],
+    params: &[SymbolId],
+) -> Result<FlatProgram, JitError> {
+    Compiler::default().compile_multi(arena, outputs, vars, params)
+}
+
+/// Resolves `SymbolId`s to their hash-consed `Op::Sym` nodes.
+fn intern_symbols(arena: &Arena, syms: &[SymbolId]) -> Vec<ExprId> {
+    syms.iter()
+        .map(|&s| arena.intern_sym(RegionKind::Base, s))
+        .collect()
 }
 
 // ----------------------------------------------------------------------
@@ -527,10 +609,25 @@ struct StablePlan {
     operands: Vec<ExprId>,
 }
 
+/// How a leaf is bound at evaluation time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Binding {
+    /// Per-point vector column (`LoadInput`).
+    Var(u16),
+    /// Per-sweep scalar (`LoadParam`).
+    Param(u16),
+}
+
 struct Lowering<'a> {
     arena: &'a Arena,
     opts: CompileOptions,
     input_index: HashMap<ExprId, u16>,
+    /// Parameter leaves (`0..n_params`), lowered to [`Opcode::LoadParam`].
+    param_index: HashMap<ExprId, u16>,
+    /// Symbol-identity fallback maps, so a symbol node interned in a different
+    /// region still resolves to the requested binding.
+    var_syms: HashMap<u32, u16>,
+    param_syms: HashMap<u32, u16>,
     /// Materialized values (including folded constants).
     ssa: HashMap<ExprId, u32>,
     /// Compile-time constant values of folded nodes.
@@ -563,29 +660,57 @@ struct Lowering<'a> {
 impl<'a> Lowering<'a> {
     fn new(
         arena: &'a Arena,
-        inputs: &[ExprId],
+        vars: &[ExprId],
+        params: &[ExprId],
         outputs: &[ExprId],
         opts: CompileOptions,
     ) -> Result<Self, JitError> {
-        if inputs.len() > u16::MAX as usize {
+        if vars.len() > u16::MAX as usize {
             return Err(JitError::TooLarge {
                 what: "inputs",
-                count: inputs.len(),
+                count: vars.len(),
+            });
+        }
+        if params.len() > u16::MAX as usize {
+            return Err(JitError::TooLarge {
+                what: "params",
+                count: params.len(),
             });
         }
         if outputs.is_empty() {
             return Err(JitError::NoOutputs);
         }
-        let mut input_index = HashMap::with_capacity(inputs.len());
-        for (i, &id) in inputs.iter().enumerate() {
+        let mut input_index = HashMap::with_capacity(vars.len());
+        for (i, &id) in vars.iter().enumerate() {
             if input_index.insert(id, i as u16).is_some() {
                 return Err(JitError::DuplicateInput(id));
+            }
+        }
+        let mut param_index = HashMap::with_capacity(params.len());
+        for (i, &id) in params.iter().enumerate() {
+            if input_index.contains_key(&id) || param_index.insert(id, i as u16).is_some() {
+                return Err(JitError::DuplicateInput(id));
+            }
+        }
+        let mut var_syms = HashMap::with_capacity(vars.len());
+        for (i, &id) in vars.iter().enumerate() {
+            if arena.op(id) == Op::Sym {
+                var_syms.entry(arena.node(id).payload).or_insert(i as u16);
+            }
+        }
+        let mut param_syms = HashMap::with_capacity(params.len());
+        for (i, &id) in params.iter().enumerate() {
+            if arena.op(id) == Op::Sym {
+                param_syms.entry(arena.node(id).payload).or_insert(i as u16);
             }
         }
         Ok(Self {
             arena,
             opts,
             input_index,
+            param_index,
+            var_syms,
+            param_syms,
             ssa: HashMap::new(),
             folded: HashMap::new(),
             nodes: Vec::new(),
@@ -602,6 +727,35 @@ impl<'a> Lowering<'a> {
             supports_fp30: true,
             outputs: outputs.to_vec(),
         })
+    }
+
+    /// Resolves a leaf to its evaluation-time binding.
+    ///
+    /// The exact `ExprId` match is authoritative; the symbol-identity fallback
+    /// keeps `compile_multi` working when the caller's DAG was interned in a
+    /// region other than `RegionKind::Base`.
+    fn binding_of(&self, id: ExprId) -> Option<Binding> {
+        if let Some(&i) = self.input_index.get(&id) {
+            return Some(Binding::Var(i));
+        }
+        if let Some(&i) = self.param_index.get(&id) {
+            return Some(Binding::Param(i));
+        }
+        let node = self.arena.node(id);
+        if node.op() == Op::Sym {
+            if let Some(&i) = self.var_syms.get(&node.payload) {
+                return Some(Binding::Var(i));
+            }
+            if let Some(&i) = self.param_syms.get(&node.payload) {
+                return Some(Binding::Param(i));
+            }
+        }
+        None
+    }
+
+    /// Whether `id` is an opaque leaf (provided by the caller, never lowered).
+    fn is_bound_leaf(&self, id: ExprId) -> bool {
+        self.binding_of(id).is_some()
     }
 
     fn run(mut self) -> Result<FlatProgram, JitError> {
@@ -665,7 +819,7 @@ impl<'a> Lowering<'a> {
             stack.push((id, true));
             // Inputs are opaque values: their defining subtree is never
             // evaluated, so it must not enter the instruction stream.
-            if self.input_index.contains_key(&id) {
+            if self.is_bound_leaf(id) {
                 continue;
             }
             let children = self.arena.children(id);
@@ -710,7 +864,7 @@ impl<'a> Lowering<'a> {
             return;
         }
         for &root in order {
-            if self.input_index.contains_key(&root) || self.stable.contains_key(&root) {
+            if self.is_bound_leaf(root) || self.stable.contains_key(&root) {
                 continue;
             }
             let Some((op, add, terms, operands)) = self.stable_candidate(root) else {
@@ -718,8 +872,8 @@ impl<'a> Lowering<'a> {
             };
             // Every internal node must have exactly one consumer, otherwise
             // skipping it would leave another consumer without an SSA value.
-            if self.input_index.contains_key(&add)
-                || terms.iter().any(|t| self.input_index.contains_key(t))
+            if self.is_bound_leaf(add)
+                || terms.iter().any(|&t| self.is_bound_leaf(t))
                 || self.use_count.get(&add).copied().unwrap_or(0) != 1
                 || terms
                     .iter()
@@ -1132,6 +1286,21 @@ impl<'a> Lowering<'a> {
         self.push_node(SsaNode::LoadInput { input: index })
     }
 
+    /// Emits the per-tile scalar broadcast of parameter `index`.
+    fn load_param(&mut self, index: u16) -> Result<u32, JitError> {
+        self.push_node(SsaNode::LoadParam { param: index })
+    }
+
+    /// Materializes a bound leaf (`LoadInput` / `LoadParam`).
+    fn materialize_leaf(&mut self, id: ExprId, binding: Binding) -> Result<u32, JitError> {
+        let ssa = match binding {
+            Binding::Var(i) => self.load_input(i)?,
+            Binding::Param(i) => self.load_param(i)?,
+        };
+        self.ssa.insert(id, ssa);
+        Ok(ssa)
+    }
+
     /// Materializes an operand (DAG node or promoted CPE pair).
     fn operand_ssa(&mut self, operand: Operand) -> Result<u32, JitError> {
         match operand {
@@ -1171,10 +1340,8 @@ impl<'a> Lowering<'a> {
         }
         // Inputs may be used directly without appearing in the traversal as
         // symbols (e.g. when an input *is* a composite node).
-        if let Some(&index) = self.input_index.get(&id) {
-            let ssa = self.load_input(index)?;
-            self.ssa.insert(id, ssa);
-            return Ok(ssa);
+        if let Some(binding) = self.binding_of(id) {
+            return self.materialize_leaf(id, binding);
         }
         if self.is_const_expr(id) {
             // `load_const_expr` keeps rationals exact under Fp30.
@@ -1191,9 +1358,8 @@ impl<'a> Lowering<'a> {
 
     fn lower_node(&mut self, id: ExprId) -> Result<(), JitError> {
         // An input may be any subtree; it is supplied by the caller.
-        if let Some(&index) = self.input_index.get(&id) {
-            let ssa = self.load_input(index)?;
-            self.ssa.insert(id, ssa);
+        if let Some(binding) = self.binding_of(id) {
+            self.materialize_leaf(id, binding)?;
             return Ok(());
         }
         let arena = self.arena;
@@ -1210,12 +1376,7 @@ impl<'a> Lowering<'a> {
                 self.folded.insert(id, value);
             }
             Op::Sym => {
-                let index = *self
-                    .input_index
-                    .get(&id)
-                    .ok_or(JitError::MissingInput(id))?;
-                let ssa = self.load_input(index)?;
-                self.ssa.insert(id, ssa);
+                return Err(JitError::MissingInput(id));
             }
             Op::Add => self.lower_add(id)?,
             Op::Mul => self.lower_mul(id)?,
@@ -1594,7 +1755,11 @@ impl<'a> Lowering<'a> {
                 }
             });
         }
-        // Outputs stay live until the end of the program.
+        // Liveness invariant for multi-output programs: every output slot is
+        // pinned through the end of the program, so the instruction stream
+        // that computes output `j` can never overwrite the slot that still
+        // holds output `i` (`i < j`). Without this pin a linear scan would
+        // reuse a finished output's slot for a later temporary.
         for &out in &output_ssa {
             last_use[out as usize] = n;
         }
@@ -1686,6 +1851,7 @@ impl<'a> Lowering<'a> {
             let dst = slot_of[i];
             let instr = match node {
                 SsaNode::LoadInput { input } => Instr8::new(Opcode::LoadInput, dst, input, 0),
+                SsaNode::LoadParam { param } => Instr8::new(Opcode::LoadParam, dst, param, 0),
                 SsaNode::LoadConst { cidx } => Instr8::new(Opcode::LoadConst, dst, cidx, 0),
                 SsaNode::LoadComplexConst { cidx } => {
                     Instr8::new(Opcode::LoadComplexConst, dst, cidx, 0)
@@ -1714,6 +1880,18 @@ impl<'a> Lowering<'a> {
             .iter()
             .map(|&s| slot_of[s as usize])
             .collect::<Vec<_>>();
+        // One slot per distinct output value, and one output value per slot:
+        // the end-of-program pin above makes an alias impossible.
+        debug_assert!({
+            let mut slot_by_ssa: HashMap<u32, u16> = HashMap::new();
+            let mut ssa_by_slot: HashMap<u16, u32> = HashMap::new();
+            let mut ok = true;
+            for (&ssa, &slot) in output_ssa.iter().zip(&output_slots) {
+                ok &= *slot_by_ssa.entry(ssa).or_insert(slot) == slot;
+                ok &= *ssa_by_slot.entry(slot).or_insert(ssa) == ssa;
+            }
+            ok
+        });
 
         Ok(FlatProgram {
             node_count: instrs.len(),
@@ -1721,6 +1899,7 @@ impl<'a> Lowering<'a> {
             consts: self.consts,
             complex_consts: self.complex_consts,
             n_inputs: self.input_index.len(),
+            n_params: self.param_index.len(),
             output_slots,
             num_slots,
             supports_fp30: self.supports_fp30,

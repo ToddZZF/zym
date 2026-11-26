@@ -137,6 +137,15 @@ impl<'a> Emitter<'a> {
             self.ty()
         ));
         self.line("@group(0) @binding(2) var<uniform> params: EvalParams;");
+        if self.program.n_params > 0 {
+            // Per-sweep scalar parameters. Emitted only for parameterised
+            // programmes so every existing single-output shader (and the
+            // `gpu_eval` binding layout) stays byte-for-byte identical.
+            self.line(&format!(
+                "@group(0) @binding(3) var<storage, read> param_vals: array<{}>;",
+                self.ty()
+            ));
+        }
         self.line("");
         if matches!(self.profile, WgslProfile::F64) {
             // naga 0.20's constant evaluator does not fold unary minus on an
@@ -252,6 +261,14 @@ impl<'a> Emitter<'a> {
                 } else {
                     self.line(&format!("  s{d} = inputs[{a}u * n + p];"));
                 }
+            }
+            Opcode::LoadParam => {
+                if fp30 {
+                    return Err(JitError::UnsupportedOp {
+                        op: "scalar param under Fp30",
+                    });
+                }
+                self.line(&format!("  s{d} = param_vals[{a}u];"));
             }
             Opcode::LoadConst => {
                 if fp30 {

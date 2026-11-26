@@ -47,14 +47,18 @@ pub use cpe::{
     eliminate_common_pairs, CpePlan, CpeTemp, Operand, MAX_CPE_CACHE, MAX_CPE_ITERATIONS,
     MAX_CPE_TEMPS,
 };
-pub use interp::{eval_complex, eval_fp30, eval_scalar, Complex64};
+pub use interp::{
+    eval_complex, eval_complex_with_params, eval_fp30, eval_scalar, eval_scalar_with_params,
+    Complex64,
+};
 pub use ir::{
-    coeff_to_f64, coeff_to_fp30, compile, CompileOptions, Compiler, FlatProgram, Instr8, Opcode,
+    coeff_to_f64, coeff_to_fp30, compile, compile_multi, CompileOptions, Compiler, FlatProgram,
+    Instr8, Opcode,
 };
 pub use simd_eval::{
     eval_batch, eval_batch_8lane, eval_batch_f32_reference, eval_batch_wide4,
-    eval_complex_batch_soa, simd_kernel_name, COMPLEX_PARALLEL_MIN_PTS, PARALLEL_MIN_PTS,
-    PAR_CHUNK, SIMD_MIN_PTS,
+    eval_complex_batch_soa, simd_kernel_name, COMPLEX_PARALLEL_MIN_PTS, INLINE_COLS, L1_TILE_PTS,
+    MULTI_CHUNK_PTS, MULTI_WORK_THRESHOLD, PARALLEL_MIN_PTS, PAR_CHUNK, SIMD_MIN_PTS,
 };
 pub use skeleton::{SkeletonCache, DEFAULT_SKELETON_CACHE_ENTRIES};
 
@@ -142,6 +146,11 @@ pub enum JitError {
         expected: usize,
         got: usize,
     },
+    /// Scalar `params` slice length does not match [`FlatProgram::n_params`].
+    ParamMismatch {
+        expected: usize,
+        got: usize,
+    },
     OutputMismatch {
         expected: usize,
         got: usize,
@@ -193,6 +202,9 @@ impl std::fmt::Display for JitError {
             }
             JitError::InputMismatch { expected, got } => {
                 write!(f, "expected {expected} inputs, got {got}")
+            }
+            JitError::ParamMismatch { expected, got } => {
+                write!(f, "expected {expected} params, got {got}")
             }
             JitError::OutputMismatch { expected, got } => {
                 write!(f, "expected {expected} outputs, got {got}")
@@ -249,6 +261,11 @@ impl FlatProgram {
                         return Err(JitError::OutOfRange("input index"));
                     }
                 }
+                Opcode::LoadParam => {
+                    if ins.src0 as usize >= self.n_params {
+                        return Err(JitError::OutOfRange("param index"));
+                    }
+                }
                 Opcode::LoadConst => {
                     if ins.src0 as usize >= self.consts.len() {
                         return Err(JitError::OutOfRange("constant index"));
@@ -294,6 +311,20 @@ impl FlatProgram {
         interp::eval_scalar(self, inputs, outputs, scratch)
     }
 
+    /// Tier-0 single-point evaluation with per-sweep scalar parameters.
+    ///
+    /// `inputs` are the per-point `vars` (`n_vars` values) and `params` the
+    /// scalar `params` (`n_params` values).
+    pub fn eval_scalar_with_params(
+        &self,
+        inputs: &[f64],
+        params: &[f64],
+        outputs: &mut [f64],
+        scratch: &mut [f64],
+    ) -> Result<(), JitError> {
+        interp::eval_scalar_with_params(self, inputs, params, outputs, scratch)
+    }
+
     /// Complex evaluation (`s = jω` frequency response).
     pub fn eval_complex(
         &self,
@@ -302,6 +333,17 @@ impl FlatProgram {
         scratch: &mut [Complex64],
     ) -> Result<(), JitError> {
         interp::eval_complex(self, inputs, outputs, scratch)
+    }
+
+    /// Complex single-point evaluation with per-sweep scalar parameters.
+    pub fn eval_complex_with_params(
+        &self,
+        inputs: &[Complex64],
+        params: &[Complex64],
+        outputs: &mut [Complex64],
+        scratch: &mut [Complex64],
+    ) -> Result<(), JitError> {
+        interp::eval_complex_with_params(self, inputs, params, outputs, scratch)
     }
 
     /// Exact modular evaluation in the Montgomery domain.
@@ -338,6 +380,68 @@ impl FlatProgram {
         out_im: &mut [&mut [f64]],
     ) -> Result<(), JitError> {
         simd_eval::eval_complex_batch_soa(self, in_re, in_im, out_re, out_im)
+    }
+
+    /// Zero-allocation real multi-output batch over `n` points.
+    ///
+    /// `vars[v][p]` are the per-point vector inputs, `params[j]` the per-sweep
+    /// scalars (broadcast to every point of an L1 tile) and `outs[k][p]` the
+    /// `K` outputs. All `K` outputs are produced by one fused pass, so shared
+    /// subexpressions are evaluated once. Every slice must have the same
+    /// length; `n == 0` is a no-op.
+    pub fn eval_multi_real_into(
+        &self,
+        vars: &[&[f64]],
+        params: &[f64],
+        outs: &mut [&mut [f64]],
+    ) -> Result<(), JitError> {
+        simd_eval::eval_multi_real_into(self, vars, params, outs)
+    }
+
+    /// Zero-allocation complex SoA multi-output batch with complex params.
+    pub fn eval_multi_complex_soa_into(
+        &self,
+        vars_re: &[&[f64]],
+        vars_im: &[&[f64]],
+        params_re: &[f64],
+        params_im: &[f64],
+        outs_re: &mut [&mut [f64]],
+        outs_im: &mut [&mut [f64]],
+    ) -> Result<(), JitError> {
+        simd_eval::eval_multi_complex_soa_into(
+            self, vars_re, vars_im, params_re, params_im, outs_re, outs_im,
+        )
+    }
+
+    /// Complex SoA multi-output batch with *real* scalar params (complex part
+    /// zero), the common case for physical R/L/C component sweeps.
+    pub fn eval_multi_complex_soa_real_params_into(
+        &self,
+        vars_re: &[&[f64]],
+        vars_im: &[&[f64]],
+        params: &[f64],
+        outs_re: &mut [&mut [f64]],
+        outs_im: &mut [&mut [f64]],
+    ) -> Result<(), JitError> {
+        simd_eval::eval_multi_complex_soa_real_params_into(
+            self, vars_re, vars_im, params, outs_re, outs_im,
+        )
+    }
+
+    /// Zero-allocation AoS `complex128` multi-output batch.
+    ///
+    /// `vars[v][p]` / `outs[k][p]` are interleaved `[re, im]` pairs. Each
+    /// 64-point L1 tile is deinterleaved into thread-local SoA scratch, handed
+    /// to the same AVX2/`wide` complex SoA kernel and interleaved back, so
+    /// results are bit-identical to [`Self::eval_multi_complex_soa_into`]
+    /// without any full-array temporary.
+    pub fn eval_multi_complex_aos_into(
+        &self,
+        vars: &[&[[f64; 2]]],
+        params: &[f64],
+        outs: &mut [&mut [[f64; 2]]],
+    ) -> Result<(), JitError> {
+        simd_eval::eval_multi_complex_aos_into(self, vars, params, outs)
     }
 }
 
