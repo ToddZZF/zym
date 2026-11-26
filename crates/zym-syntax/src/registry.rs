@@ -284,6 +284,8 @@ pub(crate) enum Structural {
     Order,
     RootOf,
     Complex,
+    /// Circuit parallel operator `parallel(z1, z2, ...)`.
+    Parallel,
     /// Logic connective with the given opcode.
     Logic(LogicOp),
 }
@@ -309,6 +311,7 @@ pub(crate) fn infix_structural(name: &str) -> Option<Structural> {
         "O" => Structural::Order,
         "RootOf" => Structural::RootOf,
         "Complex" => Structural::Complex,
+        "parallel" => Structural::Parallel,
         _ => return None,
     })
 }
@@ -332,6 +335,7 @@ pub(crate) fn latex_structural(name: &str) -> Option<Structural> {
         "Order" => Structural::Order,
         "RootOf" => Structural::RootOf,
         "Complex" => Structural::Complex,
+        "parallel" => Structural::Parallel,
         _ => return None,
     })
 }

@@ -17,6 +17,8 @@ const LOGIC_BP: u8 = 1;
 const REL_BP: u8 = 2;
 const ADD_BP: u8 = 10;
 const SET_BP: u8 = 15;
+/// `\parallel` sits strictly between additive and multiplicative.
+const PARALLEL_BP: u8 = 15;
 const MUL_BP: u8 = 20;
 const UNARY_BP: u8 = 30;
 const POW_BP: u8 = 40;
@@ -345,6 +347,7 @@ enum OpKind {
     Relation(zym_core::RelOp),
     Logic(zym_core::LogicOp),
     Set(SetOp),
+    Parallel,
 }
 
 #[derive(Clone)]
@@ -698,6 +701,8 @@ impl<'a, 'c, 's> Parser<'a, 'c, 's> {
                     make(OpKind::Mul, MUL_BP, false, false)
                 } else if name == "div" {
                     make(OpKind::Div, MUL_BP, false, false)
+                } else if name == "parallel" {
+                    make(OpKind::Parallel, PARALLEL_BP, false, false)
                 } else if let Some(op) = logic_from_name(match name.as_str() {
                     "land" | "wedge" => "and",
                     "lor" | "vee" => "or",
@@ -819,6 +824,7 @@ impl<'a, 'c, 's> Parser<'a, 'c, 's> {
                     OpKind::Set(op) => {
                         build::ext_expr(self.arena, ExtKind::Set, op as u16, 0, 0, &[lhs, rhs])
                     }
+                    OpKind::Parallel => build::parallel_expr(self.arena, &[lhs, rhs]),
                     OpKind::Negate => unreachable!("handled above"),
                 };
                 self.operands.push(value);
@@ -1960,6 +1966,12 @@ impl<'a, 'c, 's> Parser<'a, 'c, 's> {
                 Ok(self.arena.pow(zym_core::RegionKind::Base, args[0], args[1]))
             }
             Structural::Float => unreachable!("handled before argument parsing"),
+            Structural::Parallel => {
+                if args.is_empty() {
+                    return Err(arity_error(0));
+                }
+                Ok(build::parallel_expr(self.arena, &args))
+            }
             Structural::Ext => {
                 if args.len() < 4 {
                     return Err(arity_error(args.len()));

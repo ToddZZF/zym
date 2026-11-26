@@ -9,6 +9,7 @@
 
 pub mod ac_matcher;
 pub mod algebra;
+pub mod circuit;
 pub mod cost;
 pub mod diff;
 pub mod discr_net;
@@ -16,6 +17,7 @@ pub mod engine;
 pub mod fingerprint;
 pub mod refine;
 pub mod rules_table;
+pub mod simp_extra;
 pub mod skeleton;
 pub mod solve;
 pub mod trig;
@@ -28,6 +30,10 @@ pub use ac_matcher::{
 pub use algebra::{
     apart, cancel, collect, collect_symbols, expand, factor_expr, factor_squarefree_expr, together,
     MAX_EXPAND_EXPONENT,
+};
+pub use circuit::{
+    expand_parallel, expand_parallel_cancel, fold_parallel, fold_parallel_with_config,
+    parallel_equivalent, symbol_occurrences, ParallelConfig,
 };
 pub use cost::{best_cost, best_measure, CostKey, Measure, MeasureMode};
 pub use diff::{depends_on, diff, diff_in, free_symbols, jacobian, subs};
@@ -48,6 +54,7 @@ pub use rules_table::{
     apply_table_rule, provably_nonneg_expr, provably_unit_expr, validate_all, validate_rule, Guard,
     Pat, RuleViolation, TableRule, MAX_RULE_WILDS, MAX_TABLE_ARITY, RULES,
 };
+pub use simp_extra::{expand_log, logcombine, nsimplify, powdenest, powsimp, radsimp, sqrtdenest};
 pub use skeleton::{
     alpha_canonicalize, extract_skeleton, ExpressionSkeleton, SKELETON_CONST_SYMBOL,
     SKELETON_VAR_SYMBOL,

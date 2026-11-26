@@ -1061,6 +1061,17 @@ fn exec_complex_wide4(
             store_plane4(sre, dst, re);
             store_plane4(sim, dst, im);
         }
+        Opcode::Recip => {
+            // Vectorized complex reciprocal `conj(z)/|z|^2`, matching the
+            // scalar `crecip`. Parallel impedance nodes emit `Recip`, and
+            // falling back to the scalar per-lane helper would erase the SIMD
+            // advantage.
+            let br = load_plane4(sre, ins.src0);
+            let bi = load_plane4(sim, ins.src0);
+            let den = br.mul_add(br, bi * bi);
+            store_plane4(sre, dst, br / den);
+            store_plane4(sim, dst, -(bi / den));
+        }
         Opcode::FmaAcc => {
             let (ar, ai) = (load_plane4(sre, ins.src0), load_plane4(sim, ins.src0));
             let (br, bi) = (load_plane4(sre, ins.src1), load_plane4(sim, ins.src1));
@@ -1403,6 +1414,22 @@ unsafe fn eval_complex_range_avx2(
                     let (re, im) = cdiv8(ar, ai, br, bi);
                     st4(dst_re, re.0, re.1);
                     st4(dst_im, im.0, im.1);
+                }
+                Opcode::Recip => {
+                    let br = ld4(re_base.add(a_off));
+                    let bi = ld4(im_base.add(a_off));
+                    let den0 = _mm256_fmadd_pd(br.0, br.0, _mm256_mul_pd(bi.0, bi.0));
+                    let den1 = _mm256_fmadd_pd(br.1, br.1, _mm256_mul_pd(bi.1, bi.1));
+                    let neg_bi = (
+                        _mm256_sub_pd(_mm256_setzero_pd(), bi.0),
+                        _mm256_sub_pd(_mm256_setzero_pd(), bi.1),
+                    );
+                    st4(dst_re, _mm256_div_pd(br.0, den0), _mm256_div_pd(br.1, den1));
+                    st4(
+                        dst_im,
+                        _mm256_div_pd(neg_bi.0, den0),
+                        _mm256_div_pd(neg_bi.1, den1),
+                    );
                 }
                 Opcode::FmaAcc => {
                     let ar = ld4(re_base.add(a_off));

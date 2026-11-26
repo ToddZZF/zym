@@ -126,3 +126,8 @@ opt-level = 1
 
 [profile.test.package.zym-syntax]
 opt-level = 1
+
+[[bench]]
+name = "p6_circuit_simp"
+path = "benches/p6_circuit_simp.rs"
+harness = false

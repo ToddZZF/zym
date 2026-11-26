@@ -165,6 +165,38 @@ struct FactorKey {
     orig: ExprId,
 }
 
+/// Coefficient-free body of a parallel branch.
+///
+/// `None` means the branch is a pure numeric leaf; `One` is a single factor;
+/// `Slice` is the canonical `Mul` factor list without its numeric coefficient.
+#[derive(Clone, Copy, Debug)]
+enum ParaBody<'a> {
+    None,
+    One(ExprId),
+    Slice(&'a [ExprId]),
+}
+
+impl ParaBody<'_> {
+    #[inline]
+    fn len(self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::One(_) => 1,
+            Self::Slice(ids) => ids.len(),
+        }
+    }
+
+    #[inline]
+    fn id_at(self, i: usize) -> Option<ExprId> {
+        match self {
+            Self::None => None,
+            Self::One(id) if i == 0 => Some(id),
+            Self::One(_) => None,
+            Self::Slice(ids) => ids.get(i).copied(),
+        }
+    }
+}
+
 impl Arena {
     #[inline]
     fn const_coeff(&self, id: ExprId) -> Option<Coeff8> {
@@ -1045,6 +1077,205 @@ impl Arena {
             }
         } else {
             factors.sort_unstable_by(cmp);
+        }
+    }
+
+    /// Canonical circuit-parallel constructor.
+    ///
+    /// `parallel(z_1, ..., z_k)` denotes `1 / (1/z_1 + ... + 1/z_k)`.
+    ///
+    /// Normalization rules:
+    ///
+    /// * nested `Parallel` children are flattened (`(a || b) || c == a || b || c`);
+    /// * `NaN` absorbs, the open circuits `oo`/`-oo` are the identity
+    ///   (`a || oo == a`), an empty branch list is `oo`, and a short circuit
+    ///   (`0`) absorbs every finite branch;
+    /// * branches are sorted with [`Arena::cmp_canonical`], so the node is
+    ///   independent of interning order;
+    /// * branches that share the same symbolic body and have exact numeric
+    ///   coefficients are folded by the harmonic sum
+    ///   `(1/c_1 + ... + 1/c_k)^-1` (`R || R -> R/2`, `6 || 3 -> 2`); a zero
+    ///   reciprocal sum (`R || -R`) is left unmerged.
+    pub fn parallel(&self, kind: RegionKind, args: &[ExprId]) -> ExprId {
+        with_ids(|stack| {
+            stack.clear();
+            stack.extend(args.iter().rev().copied());
+            let mut has_nan = false;
+            let mut has_zero = false;
+            with_ids(|flat| {
+                flat.clear();
+                while let Some(id) = stack.pop() {
+                    if let Some(ext) = self.ext_of(id) {
+                        if ext.kind == ExtKind::Parallel && ext.aux_u64() == 0 {
+                            for &c in self.children_of(id).iter().rev() {
+                                stack.push(c);
+                            }
+                            continue;
+                        }
+                    }
+                    let cid = self.const_id(id);
+                    if cid == Some(ConstId::NaN) {
+                        has_nan = true;
+                    }
+                    if self.op(id) == Op::Zero {
+                        has_zero = true;
+                    }
+                    if matches!(cid, Some(ConstId::Infinity) | Some(ConstId::NegInfinity)) {
+                        continue;
+                    }
+                    flat.push(id);
+                }
+                if has_nan {
+                    return self.const_in(kind, ConstId::NaN);
+                }
+                if flat.is_empty() {
+                    return self.const_in(kind, ConstId::Infinity);
+                }
+                if has_zero {
+                    return ExprId::ZERO;
+                }
+                if flat.len() == 1 {
+                    return flat[0];
+                }
+                flat.sort_unstable_by(|&a, &b| self.cmp_canonical(a, b));
+
+                with_ids(|out| {
+                    out.clear();
+                    let mut i = 0;
+                    while i < flat.len() {
+                        if flat[i] == ExprId::ZERO {
+                            i += 1;
+                            continue;
+                        }
+                        let (ci, body_i) = self.branch_parts(flat[i]);
+                        // Two scans: the first decides whether the harmonic
+                        // sum is well defined; only then are the consumed
+                        // duplicates tombstoned. A zero sum (`R || -R`) keeps
+                        // every branch.
+                        let mut sum = match self.coeff_recip(kind, ci) {
+                            Some(r) => r,
+                            None => Coeff8::ZERO,
+                        };
+                        for &other in flat.iter().skip(i + 1) {
+                            if other == ExprId::ZERO {
+                                continue;
+                            }
+                            let (cj, body_j) = self.branch_parts(other);
+                            if let Some(r) = self.coeff_recip(kind, cj) {
+                                if self.same_body(&body_i, &body_j) {
+                                    sum = self.coeff_add(kind, sum, r);
+                                }
+                            }
+                        }
+                        if self.coeff_is_zero(kind, sum) {
+                            out.push(flat[i]);
+                            i += 1;
+                            continue;
+                        }
+                        let merged = self.coeff_recip(kind, sum).unwrap_or(Coeff8::ONE);
+                        for j in (i + 1)..flat.len() {
+                            if flat[j] == ExprId::ZERO {
+                                continue;
+                            }
+                            let (_, body_j) = self.branch_parts(flat[j]);
+                            if self.same_body(&body_i, &body_j) {
+                                flat[j] = ExprId::ZERO;
+                            }
+                        }
+                        out.push(self.rebuild_branch(kind, body_i, merged));
+                        i += 1;
+                    }
+                    out.sort_unstable_by(|&a, &b| self.cmp_canonical(a, b));
+                    if out.len() == 1 {
+                        return out[0];
+                    }
+                    self.intern_ext(kind, ExtNode::new(ExtKind::Parallel, 0, 0, 0), out)
+                })
+            })
+        })
+    }
+
+    /// Convenience wrapper interning into the base region.
+    #[inline]
+    pub fn parallel_base(&self, args: &[ExprId]) -> ExprId {
+        self.parallel(RegionKind::Base, args)
+    }
+
+    /// Splits a parallel branch into `(numeric coefficient, symbolic body)`.
+    fn branch_parts(&self, id: ExprId) -> (Coeff8, ParaBody<'_>) {
+        let node = self.node(id);
+        if let Some(c) = self.coeff_of(id) {
+            return (c, ParaBody::None);
+        }
+        if node.op() == Op::Mul {
+            let children = self.children_of(id);
+            if node.flags & NodeFlags::HAS_COEFF != 0 && !children.is_empty() {
+                let coeff = self.coeff_of(children[0]).unwrap_or(Coeff8::ONE);
+                return match &children[1..] {
+                    [only] => (coeff, ParaBody::One(*only)),
+                    rest => (coeff, ParaBody::Slice(rest)),
+                };
+            }
+            return match children {
+                [only] => (Coeff8::ONE, ParaBody::One(*only)),
+                rest => (Coeff8::ONE, ParaBody::Slice(rest)),
+            };
+        }
+        (Coeff8::ONE, ParaBody::One(id))
+    }
+
+    #[inline]
+    fn coeff_recip(&self, kind: RegionKind, c: Coeff8) -> Option<Coeff8> {
+        if self.coeff_is_zero(kind, c) {
+            return None;
+        }
+        self.coeff_div(kind, Coeff8::ONE, c)
+    }
+
+    /// Structural body equality (`R` equals the body of `2*R`).
+    fn same_body(&self, a: &ParaBody<'_>, b: &ParaBody<'_>) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        for i in 0..a.len() {
+            let (Some(x), Some(y)) = (a.id_at(i), b.id_at(i)) else {
+                return false;
+            };
+            if x != y && self.meta(x).hash64 != self.meta(y).hash64 {
+                return false;
+            }
+            if x != y && !self.structural_cmp(x, y).is_eq() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Rebuilds `coeff * body` through the canonical constructors.
+    fn rebuild_branch(&self, kind: RegionKind, body: ParaBody<'_>, coeff: Coeff8) -> ExprId {
+        let is_one = self.coeff_is_one(kind, coeff);
+        match body {
+            ParaBody::None => self.intern_int(kind, coeff),
+            ParaBody::One(id) => {
+                if is_one {
+                    id
+                } else {
+                    let c = self.intern_int(kind, coeff);
+                    self.mul(kind, &[c, id])
+                }
+            }
+            ParaBody::Slice(ids) => {
+                if is_one {
+                    self.mul(kind, ids)
+                } else {
+                    with_ids(|buf| {
+                        buf.clear();
+                        buf.push(self.intern_int(kind, coeff));
+                        buf.extend_from_slice(ids);
+                        self.mul(kind, buf)
+                    })
+                }
+            }
         }
     }
 

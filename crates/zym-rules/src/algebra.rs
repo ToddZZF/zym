@@ -241,7 +241,7 @@ pub fn expand(arena: &Arena, expr: ExprId) -> ExprId {
 }
 
 /// Splits an expression into `(numerator, denominator)` without expanding.
-fn num_den(arena: &Arena, region: RegionKind, root: ExprId) -> (ExprId, ExprId) {
+pub(crate) fn num_den(arena: &Arena, region: RegionKind, root: ExprId) -> (ExprId, ExprId) {
     let mut memo: HashMap<ExprId, (ExprId, ExprId)> = HashMap::new();
     let mut stack: Vec<(ExprId, usize)> = vec![(root, 0)];
     while let Some(&(id, next)) = stack.last() {
@@ -391,7 +391,7 @@ fn num_den_combined(arena: &Arena, region: RegionKind, expr: ExprId) -> (ExprId,
 /// `Pow` of a product is distributed over its children first so `(Q·G)^-1`
 /// exposes `G^-1`. Returns `None` when no exponent actually cancels, so the
 /// caller keeps its existing behaviour for inputs that are not products.
-fn cancel_common_factors(
+pub(crate) fn cancel_common_factors(
     arena: &Arena,
     region: RegionKind,
     expr: ExprId,

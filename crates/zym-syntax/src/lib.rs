@@ -101,6 +101,11 @@ pub struct ParseConfig {
     pub e_as_constant: bool,
     /// Treat `i` and `I` as the imaginary unit instead of a symbol.
     pub i_as_constant: bool,
+    /// Parse `||` as the circuit parallel operator (`ExtKind::Parallel`).
+    ///
+    /// With the default (`false`) `||` is logical Or and the lossless
+    /// function form `parallel(a, b, ...)` is used for parallel nodes.
+    pub circuit_parallel_op: bool,
     /// Maximum expression nesting depth before `DepthExceeded`.
     pub max_depth: usize,
 }
@@ -111,7 +116,21 @@ impl Default for ParseConfig {
             implicit_mul: true,
             e_as_constant: true,
             i_as_constant: true,
+            circuit_parallel_op: false,
             max_depth: 512,
+        }
+    }
+}
+
+impl ParseConfig {
+    /// Circuit preset: `||` is `ExtKind::Parallel` and `i` is a symbol (a
+    /// branch/loop current), while `e` stays Euler's number. Pair it with
+    /// [`FormatConfig::circuit`] for lossless circuit round-trips.
+    pub fn circuit() -> Self {
+        Self {
+            circuit_parallel_op: true,
+            i_as_constant: false,
+            ..Self::default()
         }
     }
 }
@@ -157,6 +176,11 @@ pub struct FormatConfig {
     pub pretty_fractional_roots: bool,
     pub e_as_constant: bool,
     pub i_as_constant: bool,
+    /// Print `ExtKind::Parallel` as `a || b` instead of `parallel(a, b)`.
+    ///
+    /// Default `false`; see [`ParseConfig::circuit_parallel_op`]. LaTeX always
+    /// prints `\parallel`, independent of this flag.
+    pub circuit_parallel_op: bool,
 }
 
 impl Default for FormatConfig {
@@ -166,6 +190,7 @@ impl Default for FormatConfig {
             pretty_fractional_roots: false,
             e_as_constant: true,
             i_as_constant: true,
+            circuit_parallel_op: false,
         }
     }
 }
@@ -175,6 +200,15 @@ impl FormatConfig {
     pub fn canonical() -> Self {
         Self {
             order: DisplayOrder::Canonical,
+            ..Self::default()
+        }
+    }
+
+    /// Circuit preset: parallel nodes print as `a || b` and `i` as a symbol.
+    pub fn circuit() -> Self {
+        Self {
+            circuit_parallel_op: true,
+            i_as_constant: false,
             ..Self::default()
         }
     }

@@ -1866,6 +1866,7 @@ const fn ext_kind_feat(kind: ExtKind) -> u32 {
         ExtKind::Relation => FeatFlags::HAS_RELATION,
         ExtKind::Set => FeatFlags::HAS_SET,
         ExtKind::Special => FeatFlags::HAS_SPECIAL,
+        ExtKind::Parallel => FeatFlags::HAS_PARALLEL,
         _ => 0,
     }
 }

@@ -309,6 +309,27 @@ fn diff_node(
                         d_zero()
                     }
                 }
+                ExtKind::Parallel => {
+                    // P = 1 / sum_i 1/z_i  =>  dP = P^2 * sum_i dz_i / z_i^2.
+                    // Keeping `P` compact avoids expanding the network.
+                    let mut terms: Vec<ExprId> = Vec::new();
+                    for &z in arena.children_of(id) {
+                        let dz = memo.get(z).unwrap_or(ExprId::ZERO);
+                        if dz == ExprId::ZERO {
+                            continue;
+                        }
+                        let inv2 = arena.pow(region, z, const_i(arena, region, -2));
+                        terms.push(arena.mul(region, &[dz, inv2]));
+                    }
+                    if terms.is_empty() {
+                        d_zero()
+                    } else {
+                        let inner = arena.add(region, &terms);
+                        let two = const_i(arena, region, 2);
+                        let p2 = arena.pow(region, id, two);
+                        arena.mul(region, &[p2, inner])
+                    }
+                }
                 _ => {
                     if !depends_on(arena, id, var) {
                         d_zero()

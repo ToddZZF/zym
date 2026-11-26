@@ -79,6 +79,12 @@ pub(crate) fn mul_expr(arena: &Arena, lhs: ExprId, rhs: ExprId) -> ExprId {
     arena.mul(B::Base, &[lhs, rhs])
 }
 
+/// Circuit parallel `lhs || rhs` (canonical `k`-ary flattening).
+#[inline]
+pub(crate) fn parallel_expr(arena: &Arena, args: &[ExprId]) -> ExprId {
+    arena.parallel(B::Base, args)
+}
+
 #[inline]
 pub(crate) fn neg_expr(arena: &Arena, x: ExprId) -> ExprId {
     arena.neg(B::Base, x)

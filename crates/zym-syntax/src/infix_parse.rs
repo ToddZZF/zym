@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use zym_core::{Arena, ExprId, ExtKind, ExtNode, RelOp, SetOp, SpecialId};
+use zym_core::{Arena, ExprId, ExtKind, ExtNode, LogicOp, RelOp, SetOp, SpecialId};
 
 use crate::build::{self, Fault};
 use crate::error::{ParseError, ParseErrorKind};
@@ -10,8 +10,11 @@ use crate::num;
 use crate::registry::{self, const_keyword, infix_structural, Structural, INFIX_SET_KEYWORDS};
 use crate::ParseConfig;
 
+const LOGIC_BP: u8 = 1;
 const REL_BP: u8 = 2;
 const ADD_BP: u8 = 10;
+/// Circuit parallel sits strictly between additive and multiplicative.
+const PARALLEL_BP: u8 = 15;
 const MUL_BP: u8 = 20;
 const UNARY_BP: u8 = 30;
 const POW_BP: u8 = 40;
@@ -37,6 +40,8 @@ enum TokKind {
     Slash,
     Caret,
     DoubleStar,
+    /// `||` (circuit parallel, or logical Or outside circuit mode).
+    DoublePipe,
     EqEq,
     NotEq,
     Lt,
@@ -241,6 +246,21 @@ fn lex(src: &str) -> Result<Vec<Token>, ParseError> {
                     i += 1;
                 }
             }
+            b'|' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'|' {
+                    tokens.push(Token {
+                        kind: TokKind::DoublePipe,
+                        span: start..start + 2,
+                    });
+                    i += 2;
+                } else {
+                    return Err(ParseError::new(
+                        ParseErrorKind::UnexpectedToken,
+                        start..start + 1,
+                        "`|` must be doubled as `||`",
+                    ));
+                }
+            }
             b'/' => {
                 tokens.push(Token {
                     kind: TokKind::Slash,
@@ -337,6 +357,8 @@ enum OpKind {
     Mul,
     Div,
     Pow,
+    Parallel,
+    Logic(LogicOp),
     Relation(RelOp),
 }
 
@@ -603,6 +625,13 @@ impl Parser<'_, '_, '_> {
             TokKind::Star => make(OpKind::Mul, MUL_BP, false, false),
             TokKind::Slash => make(OpKind::Div, MUL_BP, false, false),
             TokKind::Caret | TokKind::DoubleStar => make(OpKind::Pow, POW_BP, true, false),
+            TokKind::DoublePipe => {
+                if self.cfg.circuit_parallel_op {
+                    make(OpKind::Parallel, PARALLEL_BP, false, false)
+                } else {
+                    make(OpKind::Logic(LogicOp::Or), LOGIC_BP, false, false)
+                }
+            }
             TokKind::EqEq => make(OpKind::Relation(RelOp::Eq), REL_BP, false, false),
             TokKind::NotEq => make(OpKind::Relation(RelOp::Ne), REL_BP, false, false),
             TokKind::Lt => make(OpKind::Relation(RelOp::Lt), REL_BP, false, false),
@@ -693,6 +722,10 @@ impl Parser<'_, '_, '_> {
                     }
                     OpKind::Pow => {
                         build::pow_expr(self.arena, lhs, rhs).map_err(|e| fault(e, entry.span))?
+                    }
+                    OpKind::Parallel => build::parallel_expr(self.arena, &[lhs, rhs]),
+                    OpKind::Logic(op) => {
+                        build::ext_expr(self.arena, ExtKind::Logic, op as u16, 0, 0, &[lhs, rhs])
                     }
                     OpKind::Relation(op) => {
                         build::ext_expr(self.arena, ExtKind::Relation, op as u16, 0, 0, &[lhs, rhs])
@@ -1028,6 +1061,12 @@ impl Parser<'_, '_, '_> {
                 Ok(self
                     .arena
                     .intern_ext(zym_core::RegionKind::Base, ext, &args[4..]))
+            }
+            Structural::Parallel => {
+                if args.is_empty() {
+                    return Err(arity_error(0));
+                }
+                Ok(build::parallel_expr(self.arena, &args))
             }
             Structural::Piecewise => Ok(build::ext_expr(
                 self.arena,

@@ -13,6 +13,7 @@ use crate::FormatConfig;
 
 const REL: u8 = 2;
 const ADD: u8 = 10;
+const PARALLEL: u8 = 15;
 const MUL: u8 = 20;
 const POW: u8 = 40;
 const ATOM: u8 = 50;
@@ -123,18 +124,24 @@ fn prec_of(ctx: &Ctx<'_>, id: ExprId) -> u8 {
                 POW
             }
         }
-        Op::Ext => {
-            if ctx
-                .arena
-                .ext_of(id)
-                .map(|e| e.kind == ExtKind::Relation)
-                .unwrap_or(false)
-            {
-                REL
-            } else {
-                ATOM
-            }
-        }
+        Op::Ext => match ctx.arena.ext_of(id).map(|e| e.kind) {
+            Some(ExtKind::Relation) => REL,
+            Some(ExtKind::Parallel) if ctx.cfg.circuit_parallel_op => PARALLEL,
+            _ => ATOM,
+        },
+    }
+}
+
+/// Whether `id` prints with a denominator (so a `||` branch should be
+/// parenthesized for visual clarity).
+fn has_denominator(arena: &Arena, id: ExprId) -> bool {
+    match arena.op(id) {
+        Op::Pow => view::negative_pow_parts(arena, id).is_some(),
+        Op::Mul => arena
+            .children_of(id)
+            .iter()
+            .any(|&c| view::negative_pow_parts(arena, c).is_some()),
+        _ => false,
     }
 }
 
@@ -390,6 +397,38 @@ fn expand_ext(ctx: &Ctx<'_>, id: ExprId, stack: &mut Vec<Task>, out: &mut String
                     push_seq(stack, tasks);
                     return;
                 }
+            }
+            write_generic(ext, children, stack, out);
+        }
+        ExtKind::Parallel => {
+            if ext.aux_u64() == 0 && !children.is_empty() {
+                if ctx.cfg.circuit_parallel_op {
+                    let mut tasks = Vec::with_capacity(children.len() * 2);
+                    for (i, &arg) in children.iter().enumerate() {
+                        if i > 0 {
+                            tasks.push(Task::Lit(" || "));
+                        }
+                        let prec = if has_denominator(arena, arg) {
+                            MUL + 1
+                        } else {
+                            PARALLEL + 1
+                        };
+                        tasks.push(child(arg, prec, false));
+                    }
+                    push_seq(stack, tasks);
+                } else {
+                    out.push_str("parallel(");
+                    let mut tasks = Vec::with_capacity(children.len() * 2 + 1);
+                    for (i, &arg) in children.iter().enumerate() {
+                        if i > 0 {
+                            tasks.push(Task::Lit(", "));
+                        }
+                        tasks.push(child(arg, 0, false));
+                    }
+                    tasks.push(Task::Lit(")"));
+                    push_seq(stack, tasks);
+                }
+                return;
             }
             write_generic(ext, children, stack, out);
         }

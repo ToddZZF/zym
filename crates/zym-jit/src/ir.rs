@@ -852,6 +852,40 @@ impl<'a> Lowering<'a> {
                 let ssa = self.emit_binary(Opcode::Add, re, imi)?;
                 self.ssa.insert(id, ssa);
             }
+            ExtKind::Parallel => {
+                // `z_1 || ... || z_k = 1 / (1/z_1 + ... + 1/z_k)`: `k` recips,
+                // `k - 1` adds and one final recip, with no rational blowup.
+                // The same flat SSA drives the scalar, SIMD, complex SoA and
+                // WGSL backends (and Fp30, where `Recip` is a field inverse).
+                let children = self.arena.children(id).to_vec();
+                if children.is_empty() {
+                    let ssa = if self.opts.fp30_prime.is_some() {
+                        return Err(JitError::UnsupportedOp {
+                            op: "parallel without branches under Fp30",
+                        });
+                    } else {
+                        self.load_const(f64::INFINITY)?
+                    };
+                    self.ssa.insert(id, ssa);
+                    return Ok(());
+                }
+                if children.len() == 1 {
+                    let ssa = self.ssa_of(children[0])?;
+                    self.ssa.insert(id, ssa);
+                    return Ok(());
+                }
+                let mut acc: Option<u32> = None;
+                for &branch in &children {
+                    let z = self.ssa_of(branch)?;
+                    let y = self.emit_unary(Opcode::Recip, z)?;
+                    acc = Some(match acc {
+                        Some(a) => self.emit_binary(Opcode::Add, a, y)?,
+                        None => y,
+                    });
+                }
+                let ssa = self.emit_unary(Opcode::Recip, acc.expect("at least two branches"))?;
+                self.ssa.insert(id, ssa);
+            }
             _ => {
                 return Err(JitError::UnsupportedOp {
                     op: ext.kind.name(),

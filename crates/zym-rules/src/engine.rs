@@ -1176,6 +1176,13 @@ pub fn rebuild_node(arena: &Arena, region: RegionKind, id: ExprId, children: &[E
             },
         },
         Op::Ext => match arena.ext_of(id) {
+            Some(ext)
+                if ext.kind == zym_core::ExtKind::Parallel
+                    && ext.aux_u64() == 0
+                    && children.len() >= 2 =>
+            {
+                arena.parallel(region, children)
+            }
             Some(ext) if children.len() == arena.children_of(id).len() => {
                 arena.intern_ext(region, ext, children)
             }

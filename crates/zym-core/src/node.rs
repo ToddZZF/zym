@@ -143,6 +143,10 @@ pub enum ExtKind {
     Special = 12,
     /// Big-O order term for series work.
     Order = 13,
+    /// Circuit parallel operator `z_1 || z_2 || ... || z_k`, `k >= 2`.
+    ///
+    /// Semantics: `1 / (1/z_1 + 1/z_2 + ... + 1/z_k)`.
+    Parallel = 14,
 }
 
 impl ExtKind {
@@ -163,6 +167,8 @@ impl ExtKind {
             10 => Self::Float,
             11 => Self::Const,
             12 => Self::Special,
+            13 => Self::Order,
+            14 => Self::Parallel,
             _ => Self::Order,
         }
     }
@@ -184,6 +190,7 @@ impl ExtKind {
             Self::Const => "const",
             Self::Special => "special",
             Self::Order => "order",
+            Self::Parallel => "parallel",
         }
     }
 }
@@ -604,6 +611,8 @@ impl FeatFlags {
     pub const HAS_SET: u32 = 1 << 27;
     /// Subtree contains a special function.
     pub const HAS_SPECIAL: u32 = 1 << 28;
+    /// Subtree contains a circuit parallel node (`ExtKind::Parallel`).
+    pub const HAS_PARALLEL: u32 = 1 << 29;
 
     /// Union of all six trig families.
     ///

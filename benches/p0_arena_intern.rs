@@ -58,7 +58,9 @@ fn setup() -> (Arena, zym_core::ExprId, zym_core::ExprId) {
     // Intern the exact benchmark expressions before tracking starts.
     black_box(arena.add(RegionKind::Base, &[x, y]));
     black_box(arena.mul(RegionKind::Base, &[x, y]));
+    black_box(arena.parallel(RegionKind::Base, &[x, y]));
     for _ in 0..1000 {
+        black_box(arena.parallel(RegionKind::Base, &[x, y]));
         black_box(arena.add(RegionKind::Base, &[x, y]));
         black_box(arena.mul(RegionKind::Base, &[sum, x]));
         black_box(arena.add(RegionKind::Base, &[prod, y]));
@@ -94,6 +96,20 @@ fn bench_cache_hits(c: &mut Criterion) {
             TRACKING.store(false, Ordering::SeqCst);
             let n = ALLOCATIONS.load(Ordering::SeqCst);
             assert_eq!(n, 0, "cache-hit mul allocated {n} times");
+            n
+        })
+    });
+
+    group.bench_function("parallel_cache_hit_1m_zero_alloc", |b| {
+        b.iter(|| {
+            ALLOCATIONS.store(0, Ordering::SeqCst);
+            TRACKING.store(true, Ordering::SeqCst);
+            for _ in 0..1_000_000 {
+                black_box(arena.parallel(RegionKind::Base, &[x, y]));
+            }
+            TRACKING.store(false, Ordering::SeqCst);
+            let n = ALLOCATIONS.load(Ordering::SeqCst);
+            assert_eq!(n, 0, "cache-hit parallel allocated {n} times");
             n
         })
     });

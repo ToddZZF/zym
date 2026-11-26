@@ -707,7 +707,7 @@ impl<'a> Gen<'a> {
             }
             _ => {
                 let arg = self.expr(depth - 1);
-                match self.rng.below(8) {
+                match self.rng.below(9) {
                     0 => arena.intern_ext(B, ExtNode::new(ExtKind::Order, 0, 0, 0), &[arg]),
                     1 => {
                         let other = self.leaf();
@@ -742,6 +742,7 @@ impl<'a> Gen<'a> {
                         ExtNode::new(ExtKind::Piecewise, 0, 0, 0),
                         &[arg, self.leaf()],
                     ),
+                    7 => arena.parallel(B, &[arg, self.leaf()]),
                     _ => arena.intern_ext(
                         B,
                         ExtNode::new(ExtKind::Complex, 0, 0, 0),
@@ -1115,6 +1116,10 @@ fn every_ext_kind_round_trips() {
             &[zero, one],
         ));
     }
+    // Circuit parallel (2- and 3-branch canonical forms).
+    nodes.push(arena.parallel(B, &[x, y]));
+    nodes.push(arena.parallel(B, &[x, y, body]));
+
     // Piecewise / Integral / Limit / Sum / Product / RootOf / Complex / Order.
     nodes.push(arena.intern_ext(B, ExtNode::new(ExtKind::Piecewise, 0, 0, 0), &[body, x, y]));
     for args in [vec![body, x], vec![body, x, zero, one]] {

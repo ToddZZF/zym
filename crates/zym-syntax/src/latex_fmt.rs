@@ -14,6 +14,7 @@ use crate::FormatConfig;
 
 const REL: u8 = 2;
 const ADD: u8 = 10;
+const PARALLEL: u8 = 15;
 const MUL: u8 = 20;
 const POW: u8 = 40;
 const ATOM: u8 = 50;
@@ -123,18 +124,11 @@ fn prec_of(ctx: &Ctx<'_>, id: ExprId) -> u8 {
                 POW
             }
         }
-        Op::Ext => {
-            if ctx
-                .arena
-                .ext_of(id)
-                .map(|e| e.kind == ExtKind::Relation)
-                .unwrap_or(false)
-            {
-                REL
-            } else {
-                ATOM
-            }
-        }
+        Op::Ext => match ctx.arena.ext_of(id).map(|e| e.kind) {
+            Some(ExtKind::Relation) => REL,
+            Some(ExtKind::Parallel) => PARALLEL,
+            _ => ATOM,
+        },
     }
 }
 
@@ -594,6 +588,20 @@ fn expand_ext(ctx: &Ctx<'_>, id: ExprId, stack: &mut Vec<Task>, out: &mut String
                     push_opname_args(stack, logic_name(op), children, out);
                     return;
                 }
+            }
+            write_generic(ext, children, stack, out);
+        }
+        ExtKind::Parallel => {
+            if ext.aux_u64() == 0 && !children.is_empty() {
+                let mut tasks = Vec::with_capacity(children.len() * 2);
+                for (i, &arg) in children.iter().enumerate() {
+                    if i > 0 {
+                        tasks.push(Task::Lit(" \\parallel "));
+                    }
+                    tasks.push(child(arg, PARALLEL + 1, false));
+                }
+                push_seq(stack, tasks);
+                return;
             }
             write_generic(ext, children, stack, out);
         }
