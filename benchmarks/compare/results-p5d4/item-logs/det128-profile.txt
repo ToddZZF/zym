@@ -1,0 +1,42 @@
+det_z n=128 profile (p5d4 tree, temporary ZYM_DET_PROFILE instrumentation)
+Host: AMD Ryzen 7 8845H, 8 cores / 16 threads, WSL2.
+Bound: two_bound.significant_bits() = 2421 -> need = 2421/30 + 3 = 83 primes.
+
+Structure:
+  p5d3: n > 96 skipped the single-batch reducer, so the 8 known NTT primes ran
+        through one batch, then the chunked extra-prime path
+        (chunk_size = max(threads*2, 8) = 32 primes per wave) reduced every
+        matrix serially before a per-prime SIMD LU.  60-64 primes, 8 + 2 waves.
+  p5d4: n >= PARALLEL_WAVE_MIN_DIM (100) dispatches thread-aligned waves of
+        `current_num_threads()` primes on the persistent zym-core pool: each
+        worker reduces into its own n x n u32 scratch buffer (reused across
+        waves via a buffer pool) and runs the AVX2 Montgomery LU in place.
+        The CRT keeps the same 100-bit stability certificate.
+
+Measured (3 calls per process: untimed warm-up + 2 timed reps; every line below
+is one call).  "reduce_cpu"/"lu_cpu" are the summed per-task times across all
+workers; "crt" is the serial CRT; "wall" is the whole determinant path.
+
+== 1t
+det-profile n=128 threads=1 waves=60 primes=60 bound_bits=2421 reduce_cpu=2.631ms lu_cpu=20.086ms crt=0.263ms wall=23.014ms stop=stable
+det-profile n=128 threads=1 waves=60 primes=60 bound_bits=2421 reduce_cpu=2.616ms lu_cpu=20.073ms crt=0.162ms wall=22.891ms stop=stable
+det-profile n=128 threads=1 waves=60 primes=60 bound_bits=2421 reduce_cpu=2.439ms lu_cpu=19.867ms crt=0.122ms wall=22.440ms stop=stable
+det-profile n=128 threads=1 waves=60 primes=60 bound_bits=2421 reduce_cpu=3.142ms lu_cpu=23.799ms crt=0.207ms wall=27.167ms stop=stable
+{"lib":"zym","case":"det_z","params":{"n":128},"reps":2,"min_ms":22.753343,"median_ms":27.524137,"max_ms":27.524137,"checksum":"513","note":"exact integer determinant"}
+== 16t
+det-profile n=128 threads=16 waves=4 primes=64 bound_bits=2421 reduce_cpu=3.232ms lu_cpu=30.735ms crt=0.193ms wall=7.344ms stop=stable
+det-profile n=128 threads=16 waves=4 primes=64 bound_bits=2421 reduce_cpu=3.140ms lu_cpu=36.638ms crt=0.112ms wall=4.581ms stop=stable
+det-profile n=128 threads=16 waves=4 primes=64 bound_bits=2421 reduce_cpu=3.774ms lu_cpu=35.068ms crt=0.128ms wall=4.976ms stop=stable
+det-profile n=128 threads=16 waves=4 primes=64 bound_bits=2421 reduce_cpu=3.159ms lu_cpu=33.813ms crt=0.178ms wall=5.330ms stop=stable
+{"lib":"zym","case":"det_z","params":{"n":128},"reps":2,"min_ms":5.365659,"median_ms":5.697708,"max_ms":5.697708,"checksum":"513","note":"exact integer determinant"}
+
+Reps reported by cross_bench (`--only-case det_z --only-param '{"n":128}'`):
+  1t     min 22.753 ms
+  16t    min  5.366 ms  (instrumented build; the clean un-instrumented
+                         isolated runs measure 4.20-4.44 ms)
+
+Interpretation: per-prime LU dominates (20.1 ms of the 22.4 ms single-thread
+wall).  The reduction is now 2.4-3.8 ms of aggregate CPU and fully parallel.
+The 16-thread wall is bounded by the machine's AVX2 throughput under SMT
+(~4x measured on this 8-core host), not by dispatch: 64 primes in 4 waves are
+the only barriers in the path.

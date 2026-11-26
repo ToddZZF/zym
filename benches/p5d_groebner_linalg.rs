@@ -139,14 +139,42 @@ fn add(a: &Arena, xs: &[ExprId]) -> ExprId {
     a.add(RegionKind::Base, xs)
 }
 
+/// FNV-1a digest of an `F_p` basis: every monomial exponent and coefficient,
+/// in the basis order the engine returns. Printed so the 1-thread and
+/// 16-thread runs can be compared byte-for-byte.
+fn fp_basis_digest(basis: &[Poly<FpField>]) -> u64 {
+    let mut hash: u64 = 0xCBF2_9CE4_8422_2325;
+    let mut step = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+    };
+    step(&(basis.len() as u64).to_le_bytes());
+    for poly in basis {
+        step(&(poly.terms.len() as u64).to_le_bytes());
+        for term in &poly.terms {
+            for e in &term.exp {
+                step(&e.to_le_bytes());
+            }
+            step(&term.coeff.to_le_bytes());
+        }
+    }
+    hash
+}
+
 fn main() {
     println!("p5d_groebner_linalg");
 
     let kat3 = katsura(3, MonomialOrder::GRevLex);
     let kat4 = katsura(4, MonomialOrder::GRevLex);
+    let kat5 = katsura(5, MonomialOrder::GRevLex);
+    let kat6 = katsura(6, MonomialOrder::GRevLex);
     let cyc4 = cyclic(4, MonomialOrder::GRevLex);
     let cyc3 = cyclic(3, MonomialOrder::GRevLex);
     let kat4_fp = to_fp(&kat4);
+    let kat5_fp = to_fp(&kat5);
+    let kat6_fp = to_fp(&kat6);
     let cyc4_fp = to_fp(&cyc4);
     let kat3_gb = groebner_basis_q(&kat3);
     let cyc4_gb = groebner_basis_q(&cyc4);
@@ -180,6 +208,35 @@ fn main() {
             std::hint::black_box(groebner_basis_f4_fp(std::hint::black_box(&cyc4_fp)));
         }),
     );
+    report(
+        "groebner_fp Buchberger Katsura-5",
+        3,
+        best_of(3, || {
+            std::hint::black_box(groebner_basis_fp(std::hint::black_box(&kat5_fp)));
+        }),
+    );
+    report(
+        "groebner_fp F4 Katsura-5",
+        20,
+        best_of(20, || {
+            std::hint::black_box(groebner_basis_f4_fp(std::hint::black_box(&kat5_fp)));
+        }),
+    );
+    report(
+        "groebner_fp F4 Katsura-6",
+        5,
+        best_of(5, || {
+            std::hint::black_box(groebner_basis_f4_fp(std::hint::black_box(&kat6_fp)));
+        }),
+    );
+    for (label, gens) in [("Katsura-5", &kat5_fp), ("Katsura-6", &kat6_fp)] {
+        let basis = groebner_basis_f4_fp(gens);
+        println!(
+            "  groebner_fp F4 {label} basis: terms={} digest={:016x}",
+            basis.len(),
+            fp_basis_digest(&basis)
+        );
+    }
     report(
         "groebner_q Katsura-3",
         20,

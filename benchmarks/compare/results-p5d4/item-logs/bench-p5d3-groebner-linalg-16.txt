@@ -1,0 +1,18 @@
+p5d_groebner_linalg
+  groebner_fp Buchberger Katsura-4           2425.993 us/iter         20 iters
+  groebner_fp F4 Katsura-4                    100.229 us/iter         20 iters
+  groebner_fp Buchberger Cyclic-4              42.531 us/iter         20 iters
+  groebner_fp F4 Cyclic-4                       9.078 us/iter         20 iters
+  groebner_q Katsura-3                         33.677 us/iter         20 iters
+  groebner_q Cyclic-4                          12.087 us/iter         20 iters
+  fglm Katsura-3 grevlex->lex                  62.874 us/iter         50 iters
+  fglm Katsura-4 grevlex->lex                 860.769 us/iter         10 iters
+  fglm Cyclic-3 grevlex->lex                    9.322 us/iter        100 iters
+  fglm Cyclic-4 (N/A: positive-dimensional)      0.024 us/iter        100 iters
+  sym_matrix 4x4 det                           19.802 us/iter         20 iters
+  sym_matrix 4x4 solve                         43.712 us/iter         10 iters
+  sym_matrix 4x4 charpoly                      41.891 us/iter         10 iters
+  int_forms 8x8 hnf                            43.421 us/iter         20 iters
+  int_forms 6x6 snf                             2.935 us/iter          5 iters
+  int_forms 10x10 lll                          28.122 us/iter          5 iters
+  lll reduced 10x10: det(U) abs = "1"

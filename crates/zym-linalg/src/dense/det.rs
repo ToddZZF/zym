@@ -486,19 +486,8 @@ fn det_modular_30_single_batch(
     let dets: Vec<u32> = if np > 1 {
         zym_core::map(np, |pi| {
             let p = primes[pi];
-            let mut data = Vec::with_capacity(n * n);
-            match small {
-                Some(vals) => {
-                    let pi64 = p as i64;
-                    data.extend(vals.iter().map(|&v| {
-                        let r = v % pi64;
-                        (if r < 0 { r + pi64 } else { r }) as u32
-                    }));
-                }
-                None => {
-                    data.extend(ints.iter().map(|v| integer_mod_u64(v, p) as u32));
-                }
-            }
+            let mut data = vec![0u32; n * n];
+            reduce_into(ints, small, p, &mut data);
             zym_gpu::simd_lu::det_mod_prime_simd(p as u32, &mut data, n)
         })
     } else {
@@ -514,6 +503,127 @@ fn det_modular_30_single_batch(
         if run.add(p, dets[pi] as u64, two_bound, 30) {
             return Some(run.finish(big));
         }
+    }
+    Some(run.finish(big))
+}
+
+/// Dimension at or above which CRT primes are dispatched in thread-aligned
+/// waves instead of the fixed eight-prime first batch followed by chunked
+/// extra waves.
+pub const PARALLEL_WAVE_MIN_DIM: usize = 100;
+
+/// Upper bound on the number of primes the wave dispatcher will schedule; a
+/// wider Hadamard bound falls back to the chunked extra-prime flow.
+const MAX_WAVE_PRIMES: usize = 256;
+
+/// Cached deterministic 30-bit primes, descending from `2^30` (the eight
+/// fixed NTT primes used by the first batch are a separate, smaller list).
+fn thirty_bit_primes(count: usize) -> &'static [u64] {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Vec<u64>> = OnceLock::new();
+    let all = CACHE.get_or_init(|| primes::descending_primes(1u64 << 30, MAX_WAVE_PRIMES + 8));
+    &all[..count.min(all.len())]
+}
+
+/// Reduces one integer entry modulo `p` (in `0..p`).
+///
+/// The benchmark matrices have `|v| < p`; those entries avoid a hardware
+/// division entirely, which is what makes the reduction phase cheap next to
+/// the modular LU.
+#[inline]
+fn reduce_i64_mod(v: i64, p: u64) -> u32 {
+    let pi = p as i64;
+    if v >= 0 {
+        if v < pi {
+            v as u32
+        } else {
+            (v % pi) as u32
+        }
+    } else if v > -pi {
+        (v + pi) as u32
+    } else {
+        v.rem_euclid(pi) as u32
+    }
+}
+
+/// Fills `buf` with the matrix reduced modulo `p`.
+fn reduce_into(ints: &[Integer], small: Option<&[i64]>, p: u64, buf: &mut [u32]) {
+    match small {
+        Some(vals) => {
+            for (dst, &v) in buf.iter_mut().zip(vals.iter()) {
+                *dst = reduce_i64_mod(v, p);
+            }
+        }
+        None => {
+            for (dst, v) in buf.iter_mut().zip(ints.iter()) {
+                *dst = integer_mod_u64(v, p) as u32;
+            }
+        }
+    }
+}
+
+/// Thread-aligned prime waves for large matrices.
+///
+/// Each wave hands one prime to each available worker: the worker reduces the
+/// matrix into its own `n x n` scratch buffer (reused across waves through the
+/// buffer pool) and runs the AVX2 Montgomery LU in place. The CRT consumes the
+/// wave's determinants in prime order and keeps the exact 100-bit stability
+/// certificate. Returns `None` only when the Hadamard bound needs more primes
+/// than [`MAX_WAVE_PRIMES`].
+fn det_modular_30_waves(
+    ints: &[Integer],
+    small: Option<&[i64]>,
+    two_bound: &Integer,
+    n: usize,
+    big: &BigArena,
+    threads: usize,
+) -> Option<Coeff8> {
+    let bits = two_bound.significant_bits() as usize;
+    let need = bits / 30 + 3;
+    if need > MAX_WAVE_PRIMES {
+        return None;
+    }
+    let mut primes: Vec<u64> = NTT_PRIMES_30.iter().map(|p| p.p as u64).collect();
+    for &p in thirty_bit_primes(need.saturating_sub(primes.len()) + 8) {
+        if !primes.contains(&p) {
+            primes.push(p);
+        }
+        if primes.len() >= need {
+            break;
+        }
+    }
+    if primes.len() < need {
+        return None;
+    }
+    let threads = threads.max(1);
+    let pool: std::sync::Mutex<Vec<Vec<u32>>> =
+        std::sync::Mutex::new((0..threads).map(|_| vec![0u32; n * n]).collect());
+    let mut run = CrtRun::new();
+    let mut start = 0usize;
+    while start < primes.len() {
+        let end = (start + threads).min(primes.len());
+        let wave = &primes[start..end];
+        // The persistent zym-core pool keeps its workers spinning between
+        // waves; a Rayon dispatch per wave pays its park/wake latency on top
+        // of the (short) per-prime kernels.
+        let dets: Vec<u32> = zym_core::map(wave.len(), |i| {
+            let p = wave[i];
+            let mut buf = pool
+                .lock()
+                .expect("wave buffer pool")
+                .pop()
+                .unwrap_or_else(|| vec![0u32; n * n]);
+            reduce_into(ints, small, p, &mut buf);
+            let det = zym_gpu::simd_lu::det_mod_prime_simd(p as u32, &mut buf, n);
+            pool.lock().expect("wave buffer pool").push(buf);
+            det
+        });
+        for (pi, &p) in wave.iter().enumerate() {
+            if run.add(p, dets[pi] as u64, two_bound, 30) {
+                return Some(run.finish(big));
+            }
+        }
+        start = end;
     }
     Some(run.finish(big))
 }
@@ -580,23 +690,26 @@ pub fn det_modular_30(a: &DenseMatrix, big: &BigArena) -> Coeff8 {
             return out;
         }
     }
+    // Large matrices use thread-aligned prime waves: each worker reduces one
+    // prime into a reused scratch buffer and runs the SIMD LU, so neither the
+    // reduction nor a fixed eight-prime first batch leaves cores idle.
+    if n >= PARALLEL_WAVE_MIN_DIM {
+        let threads = rayon::current_num_threads().max(1);
+        if let Some(out) =
+            det_modular_30_waves(&ints, small.as_deref(), &two_bound, n, big, threads)
+        {
+            return out;
+        }
+    }
     let mut flat = vec![0u32; batch.len() * n * n];
     for (pi, prime) in batch.iter().enumerate() {
         let p = prime.p as u64;
-        match &small {
-            Some(vals) => {
-                let pi64 = p as i64;
-                for (idx, &v) in vals.iter().enumerate() {
-                    let r = v % pi64;
-                    flat[pi * n * n + idx] = (if r < 0 { r + pi64 } else { r }) as u32;
-                }
-            }
-            None => {
-                for (idx, v) in ints.iter().enumerate() {
-                    flat[pi * n * n + idx] = integer_mod_u64(v, p) as u32;
-                }
-            }
-        }
+        reduce_into(
+            &ints,
+            small.as_deref(),
+            p,
+            &mut flat[pi * n * n..(pi + 1) * n * n],
+        );
     }
     #[cfg(not(target_arch = "wasm32"))]
     let dets: Vec<u32> = if n >= GPU_LU_MIN_DIM {
@@ -723,18 +836,13 @@ impl CrtRun {
 /// Reduces integer entries to `u32` residues, using the unpacked inline image
 /// when available (no decimal-string conversion).
 fn reduce_u32(ints: &[Integer], small: Option<&[i64]>, p: u64) -> Vec<u32> {
-    match small {
-        Some(vals) => {
-            let pi64 = p as i64;
-            vals.iter()
-                .map(|&v| {
-                    let r = v % pi64;
-                    (if r < 0 { r + pi64 } else { r }) as u32
-                })
-                .collect()
-        }
-        None => ints.iter().map(|v| integer_mod_u64(v, p) as u32).collect(),
-    }
+    let len = match small {
+        Some(vals) => vals.len(),
+        None => ints.len(),
+    };
+    let mut out = vec![0u32; len];
+    reduce_into(ints, small, p, &mut out);
+    out
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1076,6 +1184,133 @@ mod tests {
             for seed in [1u64, 99, 0xabc] {
                 let (a, _) = random_matrix(n, seed, 9);
                 assert!(det_bareiss(&a, &big).content_eq(det_cofactor(&a, &big), &big));
+            }
+        }
+    }
+
+    /// Deterministic diagonal matrix with a known determinant: entry `i+2`
+    /// on the diagonal, small off-diagonal noise that cancels in the
+    /// determinant (strictly upper-triangular noise leaves a triangular
+    /// matrix).
+    fn diagonal_reference(n: usize, seed: u64) -> (DenseMatrix, Integer) {
+        let mut state = seed;
+        let mut vals = vec![0i64; n * n];
+        let mut expected = Integer::from(1u32);
+        for i in 0..n {
+            let d = (i as i64 % 5) + 2;
+            vals[i * n + i] = d;
+            expected *= Integer::from(d as u64);
+            for j in i + 1..n {
+                vals[i * n + j] = (lcg(&mut state) % 7) as i64 - 3;
+            }
+        }
+        (DenseMatrix::from_i64(n, n, &vals), expected)
+    }
+
+    #[test]
+    fn wave_det_matches_reference_on_one_and_many_threads() {
+        let big = BigArena::new();
+        for &n in &[64usize, 96, 128, 160] {
+            let (a, expected) = diagonal_reference(n, 0xA11CE ^ n as u64);
+            let ints = a.to_integer(&big).expect("integer matrix");
+            let small: Vec<i64> = a.data.iter().map(|c| c.as_small_int().unwrap()).collect();
+            let mut max_abs = Integer::from(0u32);
+            for v in &ints {
+                let abs = Integer::from(v.clone().unsigned_abs());
+                if abs > max_abs {
+                    max_abs = abs;
+                }
+            }
+            let bound = det_two_bound(&max_abs, n);
+            let want = Coeff8::demote(BigVal::from_integer(expected.clone()), &big);
+            // Third, independent exact reference: the fraction-free Bareiss
+            // kernel (whose i128 path, big-integer promotion and scalar
+            // fallbacks are themselves differentially tested against a
+            // malachite reference at n <= 16).
+            assert!(
+                det_bareiss(&a, &big).content_eq(want, &big),
+                "n={n} Bareiss reference mismatch"
+            );
+            for &threads in &[1usize, 16] {
+                let got = det_modular_30_waves(&ints, Some(&small), &bound, n, &big, threads)
+                    .expect("wave path");
+                assert!(
+                    got.content_eq(want, &big),
+                    "n={n} threads={threads} diagonal determinant mismatch"
+                );
+                assert!(
+                    det_modular_30(&a, &big).content_eq(want, &big),
+                    "n={n} full dispatch mismatch"
+                );
+            }
+
+            // Singular: copy row 0 into row 1.
+            let mut vals: Vec<i64> = small.clone();
+            for j in 0..n {
+                vals[n + j] = vals[j];
+            }
+            let singular = DenseMatrix::from_i64(n, n, &vals);
+            assert!(det_modular_30_waves(
+                &singular.to_integer(&big).unwrap(),
+                Some(&vals),
+                &bound,
+                n,
+                &big,
+                16,
+            )
+            .unwrap()
+            .content_eq(Coeff8::ZERO, &big));
+
+            // Row swap: columns 0 and 1 carry different diagonal entries, so
+            // swapping rows 0 and 1 flips the sign.
+            let mut swapped = small.clone();
+            for j in 0..n {
+                swapped.swap(j, n + j);
+            }
+            let swapped_m = DenseMatrix::from_i64(n, n, &swapped);
+            let swapped_ints = swapped_m.to_integer(&big).unwrap();
+            let mut swapped_max = Integer::from(0u32);
+            for v in &swapped_ints {
+                let abs = Integer::from(v.clone().unsigned_abs());
+                if abs > swapped_max {
+                    swapped_max = abs;
+                }
+            }
+            let swapped_bound = det_two_bound(&swapped_max, n);
+            let neg = Coeff8::demote(
+                BigVal::from_integer(Integer::from(0u32) - expected.clone()),
+                &big,
+            );
+            let got =
+                det_modular_30_waves(&swapped_ints, Some(&swapped), &swapped_bound, n, &big, 16)
+                    .unwrap();
+            assert!(
+                got.content_eq(neg, &big),
+                "n={n} row-swapped determinant must flip sign"
+            );
+        }
+    }
+
+    #[test]
+    fn fast_reduction_matches_modulo() {
+        for &p in &[998_244_353u64, 1_073_741_824 - 69] {
+            for v in [
+                0i64,
+                1,
+                -1,
+                12_345,
+                -12_345,
+                p as i64 - 1,
+                -(p as i64) + 1,
+                p as i64,
+                -(p as i64),
+                (p as i64) * 3 + 7,
+            ] {
+                assert_eq!(
+                    reduce_i64_mod(v, p),
+                    v.rem_euclid(p as i64) as u32,
+                    "v={v} p={p}"
+                );
             }
         }
     }

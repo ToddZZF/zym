@@ -831,6 +831,329 @@ pub fn simplify_fast_with_config(arena: &Arena, expr: ExprId, config: RewriteCon
     }
 }
 
+/// Minimum batch length for the parallel batch path.
+///
+/// Below it the serial loop already runs in microseconds and a Rayon dispatch
+/// would cost more than the work it distributes.
+pub const BATCH_PARALLEL_MIN_EXPRS: usize = 256;
+
+/// Lowest number of expressions handed to one worker chunk.
+#[cfg(not(target_arch = "wasm32"))]
+const BATCH_MIN_CHUNK: usize = 64;
+
+/// Highest number of expressions handed to one worker chunk.
+#[cfg(not(target_arch = "wasm32"))]
+const BATCH_MAX_CHUNK: usize = 512;
+
+/// Normalizes a batch of independent expressions.
+///
+/// Equivalent to mapping [`simplify_fast`] over `exprs`, but independent
+/// expressions are normalised in parallel when the host has more than one
+/// thread and the batch is large enough. The results come back in input order
+/// and are structurally identical to the sequential path (`Rayon` only
+/// distributes the work; it never changes the rewrite order inside one
+/// expression).
+pub fn simplify_fast_batch(arena: &mut Arena, exprs: &[ExprId]) -> Vec<ExprId> {
+    simplify_fast_batch_with_config(arena, exprs, &RewriteConfig::fast())
+}
+
+/// Batch [`simplify_fast_with_config`] with an explicit configuration.
+///
+/// Small batches and single-thread runs take the plain sequential loop, so a
+/// microsecond-scale call pays no Rayon dispatch at all.
+pub fn simplify_fast_batch_with_config(
+    arena: &mut Arena,
+    exprs: &[ExprId],
+    config: &RewriteConfig,
+) -> Vec<ExprId> {
+    if exprs.len() < BATCH_PARALLEL_MIN_EXPRS {
+        return simplify_fast_serial(arena, exprs, config);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if rayon::current_num_threads() > 1 {
+            if let Some(out) = simplify_fast_parallel(arena, exprs, config) {
+                return out;
+            }
+        }
+    }
+    simplify_fast_serial(arena, exprs, config)
+}
+
+fn simplify_fast_serial(arena: &Arena, exprs: &[ExprId], config: &RewriteConfig) -> Vec<ExprId> {
+    exprs
+        .iter()
+        .map(|&expr| simplify_fast_with_config(arena, expr, *config))
+        .collect()
+}
+
+/// Parallel batch normalization.
+///
+/// Each worker owns a private arena: the input DAG is copied in, rewritten
+/// with the worker's own scratch region (so the caller's `ScratchScope` lock
+/// and shard locks are never touched), and the final expressions are promoted
+/// back into the caller's arena by the caller thread in input order, so the
+/// `ExprId` sequence is deterministic for a given thread count.
+///
+/// Promotion is pipelined: the caller thread starts copying chunk 0 back as
+/// soon as it lands, while the remaining chunks are still being rewritten.
+/// Only published input nodes are read by the workers, so the caller thread is
+/// the only writer to the caller arena.
+///
+/// Both directions use [`PreservingCopy`], not [`Arena::copy_expr_from`]: the
+/// canonical `add`/`mul` constructors flatten nested sums and products, which
+/// would hand the rewriter a different input DAG (and a different no-bloat
+/// baseline) than the serial path receives.
+///
+/// Returns `None` when an expression cannot be reproduced across arenas
+/// (unknown function or malformed extension record); the caller then runs the
+/// whole batch on the serial path.
+#[cfg(not(target_arch = "wasm32"))]
+fn simplify_fast_parallel(
+    arena: &Arena,
+    exprs: &[ExprId],
+    config: &RewriteConfig,
+) -> Option<Vec<ExprId>> {
+    type ChunkResult = (Arena, Vec<Option<ExprId>>, Vec<(u32, u32)>);
+
+    let threads = rayon::current_num_threads().max(1);
+    let chunk_size = (exprs.len() / (threads * 4)).clamp(BATCH_MIN_CHUNK, BATCH_MAX_CHUNK);
+    let chunks: Vec<&[ExprId]> = exprs.chunks(chunk_size).collect();
+    let n_chunks = chunks.len();
+    let mut pending: Vec<Option<ChunkResult>> = (0..n_chunks).map(|_| None).collect();
+    let mut out: Vec<ExprId> = Vec::with_capacity(exprs.len());
+    let mut failed = false;
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, Option<ChunkResult>)>();
+    // `rayon::scope` requires its closure to be `Send`, and an `mpsc::Receiver`
+    // is only `Send` behind a lock. Only the caller thread ever receives.
+    let rx = std::sync::Mutex::new(rx);
+
+    rayon::scope(|scope| {
+        for (index, chunk) in chunks.iter().enumerate() {
+            let tx = tx.clone();
+            let chunk: &[ExprId] = chunk;
+            scope.spawn(move |_| {
+                let _ = tx.send((index, rewrite_chunk(chunk, arena, config)));
+            });
+        }
+        drop(tx);
+        // Promote in chunk order, buffering any chunk that lands early.
+        let mut next = 0usize;
+        while next < n_chunks {
+            let received = rx.lock().expect("batch receiver").recv();
+            let Ok((index, payload)) = received else {
+                break;
+            };
+            pending[index] = payload;
+            while next < n_chunks {
+                let Some(payload) = pending[next].take() else {
+                    break;
+                };
+                if !failed {
+                    failed = promote_chunk(arena, chunks[next], payload, &mut out).is_none();
+                }
+                next += 1;
+            }
+        }
+    });
+
+    if failed || out.len() != exprs.len() {
+        return None;
+    }
+    Some(out)
+}
+
+/// Rewrites one contiguous chunk in a private arena.
+///
+/// `None` marks a result whose canonical content equals the input: the
+/// caller's original id is reused and no DAG is copied back at all.
+#[cfg(not(target_arch = "wasm32"))]
+fn rewrite_chunk(
+    chunk: &[ExprId],
+    shared: &Arena,
+    config: &RewriteConfig,
+) -> Option<(Arena, Vec<Option<ExprId>>, Vec<(u32, u32)>)> {
+    let local = Arena::new(1);
+    let mut copier = PreservingCopy::new(&local, shared);
+    let mut outs: Vec<Option<ExprId>> = Vec::with_capacity(chunk.len());
+    for &expr in chunk {
+        let copy = copier.copy(expr, 0)?;
+        let out = simplify_fast_with_config(&local, copy, *config);
+        if local.meta(out).hash64 == local.meta(copy).hash64 {
+            outs.push(None);
+        } else {
+            outs.push(Some(out));
+        }
+    }
+    let pairs = copier.take_pairs();
+    Some((local, outs, pairs))
+}
+
+/// Copies one chunk's results back into the caller arena, in input order.
+#[cfg(not(target_arch = "wasm32"))]
+fn promote_chunk(
+    arena: &Arena,
+    chunk: &[ExprId],
+    payload: (Arena, Vec<Option<ExprId>>, Vec<(u32, u32)>),
+    out: &mut Vec<ExprId>,
+) -> Option<()> {
+    let (local, ids, pairs) = payload;
+    let mut copier = PreservingCopy::seeded(arena, &local, &pairs);
+    for (k, id) in ids.into_iter().enumerate() {
+        match id {
+            None => out.push(chunk[k]),
+            Some(id) => out.push(copier.copy(id, 0)?),
+        }
+    }
+    Some(())
+}
+
+/// Structure-preserving DAG copy between two arenas.
+///
+/// Composite nodes are interned with the source's precomputed [`NodeMeta`]
+/// (`intern_node_with_meta`), so `Add`/`Mul`/`Pow` keep their exact shape;
+/// only leaves are translated (coefficients across `BigArena`s, symbols by
+/// name). This mirrors `promote_to_base`, which is the one place `zym-core`
+/// copies a DAG without re-canonicalizing it.
+///
+/// Two memo layouts are used. The copy-in direction hashes caller ids, which
+/// are sparse in a large arena, so it uses a `HashMap` and records every
+/// `(private id, caller id)` pair. The copy-out direction seeds a dense
+/// `Vec<u32>` from those pairs (private base ids are `0..node_count`) and thus
+/// returns the caller's existing id for every sub-DAG the rewriter left
+/// untouched, copying only the nodes a rewrite actually produced.
+#[cfg(not(target_arch = "wasm32"))]
+enum CopyMemo {
+    /// Copy-in: caller ids are sparse in a large arena, so they are hashed;
+    /// every new node also records its `(private id, caller id)` pair.
+    Map(HashMap<ExprId, ExprId>, Vec<(u32, u32)>),
+    /// Copy-out: private base ids are dense (`0..node_count`), so the seed is
+    /// a flat `Vec<u32>` and lookups are one array read. Nodes the rewriter
+    /// created are absent and get interned normally.
+    Dense(Vec<u32>),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct PreservingCopy<'a> {
+    dst: &'a Arena,
+    src: &'a Arena,
+    memo: CopyMemo,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<'a> PreservingCopy<'a> {
+    /// Copy-in copier: hash memo plus a record of the id correspondence.
+    fn new(dst: &'a Arena, src: &'a Arena) -> Self {
+        Self {
+            dst,
+            src,
+            memo: CopyMemo::Map(HashMap::new(), Vec::new()),
+        }
+    }
+
+    /// Copy-out copier seeded with the copy-in correspondence.
+    fn seeded(dst: &'a Arena, src: &'a Arena, pairs: &[(u32, u32)]) -> Self {
+        let mut dense = vec![u32::MAX; src.base_node_count()];
+        for &(local, caller) in pairs {
+            if let Some(slot) = dense.get_mut(local as usize) {
+                *slot = caller;
+            }
+        }
+        Self {
+            dst,
+            src,
+            memo: CopyMemo::Dense(dense),
+        }
+    }
+
+    fn take_pairs(&mut self) -> Vec<(u32, u32)> {
+        match &mut self.memo {
+            CopyMemo::Map(_, pairs) => std::mem::take(pairs),
+            CopyMemo::Dense(_) => Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn memo_get(&self, id: ExprId) -> Option<ExprId> {
+        match &self.memo {
+            CopyMemo::Map(map, _) => map.get(&id).copied(),
+            CopyMemo::Dense(dense) => {
+                if id.is_scratch() {
+                    return None;
+                }
+                match dense.get(id.index()) {
+                    Some(&v) if v != u32::MAX => Some(ExprId(v)),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    fn copy(&mut self, id: ExprId, depth: usize) -> Option<ExprId> {
+        if let Some(out) = self.memo_get(id) {
+            return Some(out);
+        }
+        if depth > zym_core::MAX_EXPR_DEPTH as usize {
+            return None;
+        }
+        let node = self.src.node(id);
+        let kind = RegionKind::Base;
+        let out = match self.src.op(id) {
+            Op::Zero => self.dst.intern_int(kind, zym_core::Coeff8::ZERO),
+            Op::Int | Op::Rat => {
+                let c = self.src.coeff_of(id)?;
+                let c = if c.is_big() {
+                    let v = self.src.big_of_coeff(c).get(c.big_id()?).as_ref().clone();
+                    zym_core::Coeff8::demote(v, self.dst.big_for(kind))
+                } else {
+                    c
+                };
+                self.dst.intern_int(kind, c)
+            }
+            Op::Sym => {
+                let data = self.src.symbols.get(SymbolId(node.payload));
+                let sym = self.dst.symbols.intern_with_attrs(&data.name, data.attrs);
+                self.dst.intern_sym(kind, sym)
+            }
+            Op::Ext => {
+                let ext = self.src.ext_of(id)?;
+                let kids = self.copy_children(id, depth)?;
+                self.dst.intern_ext(kind, ext, &kids)
+            }
+            op => {
+                let kids = self.copy_children(id, depth)?;
+                if op == Op::Fun && zym_core::node::is_custom_fun_flags(node.flags) {
+                    let sym = self.src.fun_custom_symbol(id)?;
+                    let data = self.src.symbols.get(sym);
+                    let sym = self.dst.symbols.intern_with_attrs(&data.name, data.attrs);
+                    self.dst.intern_custom_fun(kind, sym, &kids)
+                } else {
+                    self.dst
+                        .intern_node_with_meta(kind, op, node.flags, &kids, self.src.meta(id))
+                }
+            }
+        };
+        if let CopyMemo::Map(map, pairs) = &mut self.memo {
+            map.insert(id, out);
+            // Copy-in direction: `id` is the caller id, `out` the private id.
+            // Only base ids are reusable by the caller after the batch: a
+            // scratch input is reclaimed by its own `ScratchScope`.
+            if !id.is_scratch() {
+                pairs.push((out.0, id.0));
+            }
+        }
+        Some(out)
+    }
+
+    fn copy_children(&mut self, id: ExprId, depth: usize) -> Option<SmallVec<[ExprId; 8]>> {
+        let mut kids = SmallVec::with_capacity(self.src.children_of(id).len());
+        for &c in self.src.children_of(id) {
+            kids.push(self.copy(c, depth + 1)?);
+        }
+        Some(kids)
+    }
+}
+
 /// Rebuilds `id` with `children` using the canonical constructors.
 pub fn rebuild_node(arena: &Arena, region: RegionKind, id: ExprId, children: &[ExprId]) -> ExprId {
     match arena.op(id) {
@@ -1562,5 +1885,126 @@ mod tests {
                 &[arena.intern_sym(RegionKind::Base, arena.symbol("x"))]
             )
         ));
+    }
+
+    /// Deterministic pseudo-random expression corpus for the batch tests.
+    fn batch_corpus(arena: &Arena, n: usize) -> Vec<ExprId> {
+        fn next(state: &mut u64, m: u64) -> u64 {
+            *state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (*state >> 33) % m
+        }
+        fn build(arena: &Arena, syms: &[ExprId], state: &mut u64, depth: u32) -> ExprId {
+            let leaf = |arena: &Arena, state: &mut u64| -> ExprId {
+                match next(state, 12) {
+                    0 => arena.int(RegionKind::Base, (next(state, 9) as i64) - 4),
+                    1 => arena.rat(
+                        RegionKind::Base,
+                        (next(state, 7) as i64) - 3,
+                        (next(state, 5) as i64) + 1,
+                    ),
+                    2 => arena.int(RegionKind::Base, 0),
+                    3 => arena.int(RegionKind::Base, 1),
+                    k => syms[(k as usize) % syms.len()],
+                }
+            };
+            if depth == 0 {
+                return leaf(arena, state);
+            }
+            match next(state, 10) {
+                0 => {
+                    let a = build(arena, syms, state, depth - 1);
+                    let b = build(arena, syms, state, depth - 1);
+                    arena.add(RegionKind::Base, &[a, b])
+                }
+                1 => {
+                    let a = build(arena, syms, state, depth - 1);
+                    let b = build(arena, syms, state, depth - 1);
+                    arena.mul(RegionKind::Base, &[a, b])
+                }
+                2 => {
+                    let b = build(arena, syms, state, depth - 1);
+                    // Positive exponents only: `Pow(0, negative)` is outside
+                    // the canonical invariant, and a random corpus must never
+                    // hand the arena a node its constructors reject.
+                    let e = arena.int(RegionKind::Base, 1 + next(state, 4) as i64);
+                    arena.pow(RegionKind::Base, b, e)
+                }
+                3 => {
+                    let f = [FunKind::Sin, FunKind::Cos, FunKind::Exp, FunKind::Log]
+                        [next(state, 4) as usize];
+                    let a = build(arena, syms, state, depth - 1);
+                    arena.fun(RegionKind::Base, f, &[a])
+                }
+                4 => {
+                    let a = build(arena, syms, state, depth - 1);
+                    arena.neg(RegionKind::Base, a)
+                }
+                _ => leaf(arena, state),
+            }
+        }
+        let syms: Vec<ExprId> = (0..4)
+            .map(|i| arena.intern_sym(RegionKind::Base, arena.symbol(&format!("x{i}"))))
+            .collect();
+        let mut state = 0x1234_5678_9abc_def0u64;
+        (0..n).map(|_| build(arena, &syms, &mut state, 3)).collect()
+    }
+
+    fn tree_nodes(arena: &Arena, id: ExprId) -> usize {
+        1 + arena
+            .children_of(id)
+            .iter()
+            .map(|&c| tree_nodes(arena, c))
+            .sum::<usize>()
+    }
+
+    #[test]
+    fn batch_simplify_is_identical_on_one_and_many_threads() {
+        let mut arena = Arena::new(8);
+        let exprs = batch_corpus(&arena, 1000);
+        let solo = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .expect("solo pool");
+        let quad = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .expect("quad pool");
+        let one = solo.install(|| simplify_fast_batch(&mut arena, &exprs));
+        let many = quad.install(|| simplify_fast_batch(&mut arena, &exprs));
+        assert_eq!(one.len(), exprs.len());
+        assert_eq!(many.len(), exprs.len());
+        let direct: Vec<ExprId> = exprs.iter().map(|&e| simplify_fast(&arena, e)).collect();
+        for i in 0..exprs.len() {
+            for (label, other) in [("1t", one[i]), ("4t", many[i])] {
+                assert_eq!(
+                    arena.meta(direct[i]).hash64,
+                    arena.meta(other).hash64,
+                    "expr {i} diverged on {label}"
+                );
+                assert_eq!(
+                    tree_nodes(&arena, direct[i]),
+                    tree_nodes(&arena, other),
+                    "expr {i} node count diverged on {label}"
+                );
+                assert_eq!(
+                    zym_core::visitor::count_ops(&arena, direct[i]),
+                    zym_core::visitor::count_ops(&arena, other),
+                    "expr {i} op count diverged on {label}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn batch_simplify_small_and_leaf_batches_use_identical_results() {
+        let mut arena = Arena::new(4);
+        let exprs = batch_corpus(&arena, 8);
+        let out = simplify_fast_batch(&mut arena, &exprs);
+        assert_eq!(out.len(), exprs.len());
+        for (i, &expr) in exprs.iter().enumerate() {
+            assert_eq!(out[i], simplify_fast(&arena, expr), "expr {i}");
+        }
     }
 }

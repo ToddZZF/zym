@@ -1,0 +1,44 @@
+   Compiling zym-benches v0.1.0 (/home/todd/Code/zym)
+    Finished `bench` profile [optimized] target(s) in 8.60s
+     Running benches/p0_arena_intern.rs (target/release/build/zym-benches/8fbce0d71efe859a/out/p0_arena_intern-8fbce0d71efe859a)
+Gnuplot not found, using plotters backend
+Benchmarking p0_arena_intern/add_cache_hit_1m_zero_alloc
+Benchmarking p0_arena_intern/add_cache_hit_1m_zero_alloc: Warming up for 3.0000 s
+
+Warning: Unable to complete 100 samples in 5.0s. You may wish to increase target time to 28.2s, or reduce sample count to 10.
+Benchmarking p0_arena_intern/add_cache_hit_1m_zero_alloc: Collecting 100 samples in estimated 28.196 s (100 iterations)
+Benchmarking p0_arena_intern/add_cache_hit_1m_zero_alloc: Analyzing
+p0_arena_intern/add_cache_hit_1m_zero_alloc
+                        time:   [274.76 ms 276.10 ms 277.76 ms]
+                        change: [+21.432% +22.178% +23.051%] (p = 0.00 < 0.05)
+                        Performance has regressed.
+Found 14 outliers among 100 measurements (14.00%)
+  5 (5.00%) high mild
+  9 (9.00%) high severe
+Benchmarking p0_arena_intern/mul_cache_hit_1m_zero_alloc
+Benchmarking p0_arena_intern/mul_cache_hit_1m_zero_alloc: Warming up for 3.0000 s
+
+Warning: Unable to complete 100 samples in 5.0s. You may wish to increase target time to 29.0s, or reduce sample count to 10.
+Benchmarking p0_arena_intern/mul_cache_hit_1m_zero_alloc: Collecting 100 samples in estimated 28.994 s (100 iterations)
+Benchmarking p0_arena_intern/mul_cache_hit_1m_zero_alloc: Analyzing
+p0_arena_intern/mul_cache_hit_1m_zero_alloc
+                        time:   [272.20 ms 273.83 ms 275.74 ms]
+                        change: [+19.143% +19.877% +20.742%] (p = 0.00 < 0.05)
+                        Performance has regressed.
+Found 6 outliers among 100 measurements (6.00%)
+  1 (1.00%) high mild
+  5 (5.00%) high severe
+Benchmarking p0_arena_intern/add_like_terms_1m
+Benchmarking p0_arena_intern/add_like_terms_1m: Warming up for 3.0000 s
+
+Warning: Unable to complete 100 samples in 5.0s. You may wish to increase target time to 64.2s, or reduce sample count to 10.
+Benchmarking p0_arena_intern/add_like_terms_1m: Collecting 100 samples in estimated 64.194 s (100 iterations)
+Benchmarking p0_arena_intern/add_like_terms_1m: Analyzing
+p0_arena_intern/add_like_terms_1m
+                        time:   [632.30 ms 633.86 ms 635.76 ms]
+                        change: [+4.3017% +4.6772% +5.0792%] (p = 0.00 < 0.05)
+                        Performance has regressed.
+Found 8 outliers among 100 measurements (8.00%)
+  6 (6.00%) high mild
+  2 (2.00%) high severe
+

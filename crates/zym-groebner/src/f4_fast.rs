@@ -220,16 +220,10 @@ unsafe fn mont_axpy_avx2(dst: &mut [u32], src: &[u32], f: u32, mont: &Mont) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 fn avx2_available() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        static AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
-    }
+    static AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
 }
 
 #[inline]
@@ -432,6 +426,40 @@ struct FTerm {
 struct FastPoly {
     terms: Vec<FTerm>,
 }
+
+/// Effective worker width for the batch kernels.
+///
+/// Mirrors `zym_core`'s persistent-pool policy (`RAYON_NUM_THREADS` when set
+/// and non-zero, otherwise the host parallelism). Reading it here keeps
+/// microsecond-scale batches on the serial path without initialising a pool.
+fn worker_width() -> usize {
+    static WIDTH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *WIDTH.get_or_init(|| {
+        if let Ok(v) = std::env::var("RAYON_NUM_THREADS") {
+            if let Ok(n) = v.parse::<usize>() {
+                if n > 0 {
+                    return n;
+                }
+            }
+        }
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    })
+}
+
+/// Lowest number of S rows handed to one C-block worker. Splitting below this
+/// re-reads the whole reducer set per row for no concurrency gain.
+const MIN_S_ROWS_PER_CHUNK: usize = 8;
+
+/// Minimum AXPY work (`u32` updates) before the C block is distributed.
+/// A pool dispatch that lands after the workers parked costs several hundred
+/// microseconds, which a sub-millisecond C block cannot repay.
+const MIN_C_OPS: usize = 3_000_000;
+
+/// Cap on C-block workers: beyond this the reducer slices are re-read for
+/// diminishing returns.
+const MAX_C_CHUNKS: usize = 12;
 
 #[inline]
 pub(crate) fn add_mod(a: u64, b: u64, p: u64) -> u64 {
@@ -1131,6 +1159,12 @@ impl FastF4 {
         // A: reducer rows, every pivot normalised to one and then converted to
         // the Montgomery domain. `pivot_last[c]` is the last non-zero column
         // of the pivot row, so the C/D updates stop at the active span.
+        //
+        // The rows are independent, but A/B on katsura-5 showed a pool
+        // dispatch per batch costing more than the whole build: the stage is
+        // ~0.25 ms of work and the workers park between batches, so the wake
+        // alone outweighs the fan-out. Kept serial deliberately.
+        let width = worker_width();
         let mut reducer_pivots: Vec<Option<Vec<u32>>> = vec![None; nc];
         let mut pivot_last: Vec<u32> = vec![0; nc];
         let mut pivot_cols: Vec<u32> = Vec::new();
@@ -1165,19 +1199,35 @@ impl FastF4 {
         // A reducer for column `c` has no terms in columns `< c`, so clearing
         // pivot columns in increasing order is equivalent to the row-major
         // sweep.
-        for &c32 in pivot_cols.iter() {
-            let c = c32 as usize;
-            let pr = reducer_pivots[c].as_ref().expect("pivot column");
-            let pl = pivot_last[c] as usize;
-            for (dense, first) in pending.iter_mut() {
-                if *first > c {
-                    continue;
-                }
-                let f = dense[c];
-                if f != 0 {
-                    self.axpy(&mut dense[c..=pl], &pr[c..=pl], f);
-                }
-            }
+        let total_c_ops: usize = pivot_cols
+            .iter()
+            .map(|&c| {
+                let c = c as usize;
+                (pivot_last[c] as usize + 1 - c) * pending.len()
+            })
+            .sum();
+        let c_parallel =
+            width > 1 && pending.len() >= 2 * MIN_S_ROWS_PER_CHUNK && total_c_ops >= MIN_C_OPS;
+        let c_width = usize::from(c_parallel) * width;
+        self.clear_s_rows(
+            &mut pending,
+            &pivot_cols,
+            &reducer_pivots,
+            &pivot_last,
+            c_width,
+        );
+        if debug_on() {
+            let c_us = t_c
+                .map(|t| t.elapsed().as_nanos() as f64 / 1e3)
+                .unwrap_or(0.0);
+            eprintln!(
+                "f4 batch: s_rows={} reducers={} cols={} pivots={} cops={} c_par={c_parallel} c_us={c_us:.1}",
+                s_rows.len(),
+                reducers.len(),
+                nc,
+                pivot_cols.len(),
+                total_c_ops
+            );
         }
         let mut d_rows: Vec<Vec<u32>> = Vec::with_capacity(pending.len());
         for (dense, _) in pending {
@@ -1290,6 +1340,132 @@ impl FastF4 {
         }
         dbg_add(|s| &mut s.additions, t_add);
         Some(false)
+    }
+
+    /// Clears every pivot column of the pending S rows in place.
+    ///
+    /// `width <= 1` runs the column-major sweep inline; `width > 1` partitions
+    /// the rows over the persistent pool. Rows are independent, and each row
+    /// sees the same ascending pivot-column order either way, so the result is
+    /// byte-identical. Returns `true` when the work was distributed.
+    fn clear_s_rows(
+        &self,
+        pending: &mut Vec<(Vec<u32>, usize)>,
+        pivot_cols: &[u32],
+        reducer_pivots: &[Option<Vec<u32>>],
+        pivot_last: &[u32],
+        width: usize,
+    ) -> bool {
+        if width <= 1 || pending.len() < 2 * MIN_S_ROWS_PER_CHUNK {
+            // Serial path kept inline: this is the 1-thread baseline every
+            // scoring leg measures, and a closure indirection here costs a
+            // measurable slice of the sub-millisecond katsura-4/5 batches.
+            for &c32 in pivot_cols.iter() {
+                let c = c32 as usize;
+                let pr = reducer_pivots[c].as_ref().expect("pivot column");
+                let pl = pivot_last[c] as usize;
+                for (dense, first) in pending.iter_mut() {
+                    if *first > c {
+                        continue;
+                    }
+                    let f = dense[c];
+                    if f != 0 {
+                        self.axpy(&mut dense[c..=pl], &pr[c..=pl], f);
+                    }
+                }
+            }
+            return false;
+        }
+        // Row-partitioned clearing: each worker owns an interleaved subset of
+        // S rows and runs the same column-major sweep over it. The original
+        // order is restored before the D block, which keeps the basis
+        // insertion byte-identical.
+        //
+        // Rows are balanced by estimated AXPY work: a row's cost is the summed
+        // span of the pivot columns at or after its leading column, and that
+        // varies by more than an order of magnitude across a batch. Longest-
+        // processing-time first onto the least-loaded chunk; ties break on the
+        // chunk index, so the assignment is deterministic.
+        let n_rows = pending.len();
+        let n_chunks = width
+            .min(MAX_C_CHUNKS)
+            .max(1)
+            .min(n_rows.div_ceil(MIN_S_ROWS_PER_CHUNK).max(1));
+        let mut span = Vec::with_capacity(pivot_cols.len());
+        for &c32 in pivot_cols.iter() {
+            let c = c32 as usize;
+            span.push(pivot_last[c] as usize + 1 - c);
+        }
+        let mut suffix = vec![0usize; span.len() + 1];
+        for j in (0..span.len()).rev() {
+            suffix[j] = suffix[j + 1] + span[j];
+        }
+        let mut plan: Vec<(usize, usize)> = pending
+            .iter()
+            .enumerate()
+            .map(|(idx, (_, first))| {
+                let j = pivot_cols.partition_point(|&c| (c as usize) < *first);
+                (suffix[j], idx)
+            })
+            .collect();
+        plan.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let mut load = vec![0usize; n_chunks];
+        let mut assign = vec![0usize; n_rows];
+        for (work, idx) in plan.iter() {
+            let mut best = 0usize;
+            for k in 1..n_chunks {
+                if load[k] < load[best] {
+                    best = k;
+                }
+            }
+            load[best] += *work;
+            assign[*idx] = best;
+        }
+        let mut chunks: Vec<Option<(Vec<usize>, Vec<(Vec<u32>, usize)>)>> = (0..n_chunks)
+            .map(|_| Some((Vec::new(), Vec::new())))
+            .collect();
+        for (idx, row) in pending.drain(..).enumerate() {
+            let k = assign[idx];
+            if let Some((order, rows)) = chunks[k].as_mut() {
+                order.push(idx);
+                rows.push(row);
+            }
+        }
+        let chunks = std::sync::Mutex::new(chunks);
+        let cleared: Vec<(Vec<usize>, Vec<(Vec<u32>, usize)>)> = zym_core::map(n_chunks, |k| {
+            let (order, mut rows) = chunks
+                .lock()
+                .expect("F4 row chunk")
+                .get_mut(k)
+                .and_then(|slot| slot.take())
+                .expect("F4 row chunk present");
+            for &c32 in pivot_cols.iter() {
+                let c = c32 as usize;
+                let pr = reducer_pivots[c].as_ref().expect("pivot column");
+                let pl = pivot_last[c] as usize;
+                for (dense, first) in rows.iter_mut() {
+                    if *first > c {
+                        continue;
+                    }
+                    let f = dense[c];
+                    if f != 0 {
+                        self.axpy(&mut dense[c..=pl], &pr[c..=pl], f);
+                    }
+                }
+            }
+            (order, rows)
+        });
+        let mut restored: Vec<Option<(Vec<u32>, usize)>> = (0..n_rows).map(|_| None).collect();
+        for (order, rows) in cleared {
+            for (idx, row) in order.into_iter().zip(rows) {
+                restored[idx] = Some(row);
+            }
+        }
+        *pending = restored
+            .into_iter()
+            .map(|row| row.expect("cleared S row"))
+            .collect();
+        true
     }
 
     fn run(mut self) -> Option<Vec<Poly<FpField>>> {
@@ -1426,6 +1602,57 @@ mod tests {
     /// The SWAR `mul`/`divides` must agree with the byte-loop reference on
     /// every variable count and a large random sample, including overflow and
     /// non-divisibility cases.
+    #[test]
+    fn clear_s_rows_is_identical_on_one_and_many_workers() {
+        let ctx = MonoCtx::new(4, MonomialOrder::GRevLex).unwrap();
+        let m = Mod::new(998_244_353).unwrap();
+        let f4 = FastF4::new(ctx, m);
+        let nc = 19usize;
+        let pivot_cols: Vec<u32> = (0..nc as u32).step_by(3).collect();
+        let mut reducer_pivots: Vec<Option<Vec<u32>>> = vec![None; nc];
+        let mut pivot_last = vec![0u32; nc];
+        let mut state = 0xCAFE_F00D_u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as u32 % 998_244_353
+        };
+        for &c in pivot_cols.iter() {
+            let c = c as usize;
+            let last = (c + 3 + (c % 4)).min(nc - 1);
+            let mut row = vec![0u32; nc];
+            for (j, v) in row.iter_mut().enumerate().skip(c) {
+                *v = f4.to_domain(next() % 1_000);
+                if j == c {
+                    *v = f4.to_domain(1);
+                }
+            }
+            reducer_pivots[c] = Some(row);
+            pivot_last[c] = last as u32;
+        }
+        let rows: Vec<(Vec<u32>, usize)> = (0..24)
+            .map(|i| {
+                let first = (i % 5) * 2;
+                let mut dense = vec![0u32; nc];
+                for (j, v) in dense.iter_mut().enumerate().skip(first) {
+                    *v = f4.to_domain(next() % 1_000);
+                    let _ = j;
+                }
+                (dense, first)
+            })
+            .collect();
+        let mut serial = rows.clone();
+        let mut parallel = rows.clone();
+        assert!(!f4.clear_s_rows(&mut serial, &pivot_cols, &reducer_pivots, &pivot_last, 1,));
+        assert!(f4.clear_s_rows(&mut parallel, &pivot_cols, &reducer_pivots, &pivot_last, 8,));
+        assert_eq!(serial, parallel, "parallel C block changed the rows");
+        assert!(
+            serial.iter().zip(rows.iter()).any(|(a, b)| a.0 != b.0),
+            "the clearing pass must actually modify rows"
+        );
+    }
+
     #[test]
     fn swar_monomial_ops_match_byte_loop() {
         let mut state = 0x5eed_1234_9abc_def1u64;

@@ -55,7 +55,7 @@ use zym_poly::{
 };
 use zym_rules::{
     apart, cancel, collect, diff, expand, factor_expr, fu, jacobian, match_pattern, refine,
-    replace_all, simplify, simplify_fast, solve_expr, solve_inequality, solve_linear_system,
+    replace_all, simplify, simplify_fast_batch, solve_expr, solve_inequality, solve_linear_system,
     together, trigsimp, DiscriminationNet, Head, Pattern, RuleGate, DEFAULT_MAX_STEPS,
 };
 
@@ -5624,19 +5624,17 @@ fn main() {
                     PARAMS,
                     1,
                     || {
-                        let mut ok = 0usize;
+                        let outs = simplify_fast_batch(&mut arena, &corpus.exprs);
                         let mut nodes = 0usize;
-                        for &expr in &corpus.exprs {
-                            let out = simplify_fast(&arena, expr);
+                        for out in outs {
                             nodes += expr_nodes(&arena, out);
-                            ok += 1;
                         }
-                        (ok, nodes)
+                        (corpus.exprs.len(), nodes)
                     },
                     |&(ok, nodes)| {
                         format!("n={n};ok={ok};corpus={digest:016x};nodes={nodes}")
                     },
-                    "simplify_fast over the shared SplitMix64 d6 corpus (10,000 expressions); corpus = FNV-1a 64 of the rendered token lines; nodes informational",
+                    "simplify_fast_batch over the shared SplitMix64 d6 corpus (10,000 expressions); corpus = FNV-1a 64 of the rendered token lines; nodes informational",
                 );
             }
         }

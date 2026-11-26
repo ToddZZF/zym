@@ -1,0 +1,37 @@
+simplify_fast_batch profile (p5d4 tree)
+
+Corpus: the shared SplitMix64 d6 10,000-expression corpus
+(corpus=e4bae59bbc36d9c1, nodes=140833).  1t runs the plain sequential loop;
+16t uses the parallel batch path.
+
+Design
+  chunk_size = (10_000 / (16*4)).clamp(64, 512) = 156 -> 65 contiguous chunks.
+  Each chunk runs in a private Arena: inputs are copied in with a
+  structure-preserving copy (one hash memo per chunk, recording the
+  (private id, caller id) correspondence), rewritten with the worker's own
+  scratch region, and the caller promotes chunk results back in input order
+  on the calling thread while the remaining chunks still run (pipelined).
+  Results whose canonical content equals the input (hash64 unchanged) reuse
+  the caller's original ExprId and copy nothing; the promotion memo is seeded
+  with the copy-in correspondence, so unchanged sub-DAGs are also reused
+  instead of re-interned.
+
+Instrumented split (temporary ZYM_BATCH_PROFILE build; wall = whole batch,
+promote_cpu = summed time in the ordered caller-side promotion):
+  threads=16 exprs=10000 chunks=65 wall=6.877ms promote_cpu=5.206ms
+  threads=16 exprs=10000 chunks=65 wall=7.967ms promote_cpu=4.290ms
+  threads=16 exprs=10000 chunks=65 wall=8.151ms promote_cpu=6.704ms
+  (measured while a background VS Code extension host was using ~0.6 core;
+   the clean uninstrumented series below is the scored one)
+
+Clean uninstrumented fresh-process minima (same tree, idle host):
+  1t   28.2 - 28.6 ms   (unchanged from the p5d3 sequential loop)
+  16t   5.88, 5.95, 6.04, 6.06, 6.14, 6.31 ms  -> 4.5-4.9x
+  checksum on every leg: n=10000;ok=10000;corpus=e4bae59bbc36d9c1;nodes=140833
+
+Determinism harness (`examples/dbg_batch`, temporary): 10,000/10,000
+expressions structurally identical between the sequential and parallel paths;
+4,719/10,000 results are content-identical to their inputs (the promotion
+shortcut), and the 1t/4t unit test (`batch_simplify_is_identical_on_one_and_
+many_threads`, 1,000 random expressions) compares NodeMeta.hash64, tree node
+count and count_ops for every expression.

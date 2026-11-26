@@ -1748,6 +1748,7 @@ dependencies = [
  "hashbrown 0.15.5",
  "malachite-base",
  "malachite-nz",
+ "rayon",
  "smallvec",
  "zym-core",
  "zym-factor",

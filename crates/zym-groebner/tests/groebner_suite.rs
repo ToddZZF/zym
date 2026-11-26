@@ -729,6 +729,38 @@ fn f4_matches_buchberger_on_katsura5() {
     f4_matches_buchberger_on_katsura(5);
 }
 
+/// Katsura-6 (7 variables, the largest ideal that still fits the packed
+/// `MonoCtx` fast path) has no Buchberger reference locally: the S-polynomial
+/// zero-reduction check is the Gröbner certificate, and the second run pins
+/// the deterministic result (the C block distributes over the pool whenever
+/// the batch is large enough).
+#[test]
+fn f4_katsura6_is_a_reduced_groebner_basis() {
+    let field = FpField::new(P);
+    let gens: Vec<_> = katsura(6, MonomialOrder::GRevLex)
+        .iter()
+        .map(|p| {
+            Poly::from_terms(
+                p.nvars,
+                p.order,
+                field.clone(),
+                p.terms
+                    .iter()
+                    .map(|t| {
+                        (
+                            t.exp.clone(),
+                            field.from_i64(t.coeff.to_i64_checked().unwrap()),
+                        )
+                    })
+                    .collect(),
+            )
+        })
+        .collect();
+    let f4 = groebner_basis_f4_fp(&gens);
+    assert_reduced_basis(&f4);
+    assert_eq!(f4, groebner_basis_f4_fp(&gens));
+}
+
 #[test]
 fn monomial_orders_differ_as_expected() {
     use std::cmp::Ordering;

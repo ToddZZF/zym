@@ -8,7 +8,7 @@
 #   3. cargo fmt --all --check
 #   4. cargo check --target wasm32-unknown-unknown -p zym-core -p zym-poly \
 #        -p zym-factor -p zym-linalg -p zym-jit -p zym-rules -p zym-calculus \
-#        --no-default-features
+#        -p zym-groebner --no-default-features
 #   5. cargo bench --bench p0_arena_intern              (zero-allocation proof)
 #   6. kernel integrity: re-hash crates/**/*.rs and *.wgsl against
 #      results-p5ab/kernel-hashes-before.txt
@@ -156,7 +156,7 @@ echo "== gate: wasm32 no-default-features check =="
 rc=0
 cargo check --target wasm32-unknown-unknown \
     -p zym-core -p zym-poly -p zym-factor -p zym-linalg -p zym-jit -p zym-rules \
-    -p zym-calculus --no-default-features \
+    -p zym-calculus -p zym-groebner --no-default-features \
     >"$LOG" 2>&1 || rc=$?
 [ "$rc" -eq 0 ] || FAILED=1
 {

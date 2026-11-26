@@ -34,9 +34,10 @@ pub use diff::{depends_on, diff, diff_in, free_symbols, jacobian, subs};
 pub use discr_net::{DiscriminationNet, Head, NodeKinds, RuleGate};
 pub use engine::{
     engine_rule_db, fold_ground_exact, ground_table, is_closed, monotonic_trs, rebuild_node,
-    simplify_fast, simplify_fast_with_config, simplify_ground, simplify_local, EngineRuleIds,
-    GroundCache, RewriteConfig, Rewriter, Rule, RuleCtx, RuleDb, RuleId, Strategy,
-    DEFAULT_MAX_ITERATIONS, DEFAULT_MAX_REWRITES,
+    simplify_fast, simplify_fast_batch, simplify_fast_batch_with_config, simplify_fast_with_config,
+    simplify_ground, simplify_local, EngineRuleIds, GroundCache, RewriteConfig, Rewriter, Rule,
+    RuleCtx, RuleDb, RuleId, Strategy, BATCH_PARALLEL_MIN_EXPRS, DEFAULT_MAX_ITERATIONS,
+    DEFAULT_MAX_REWRITES,
 };
 pub use fingerprint::{
     definitely_different, is_definitely_nonzero, probably_equal, probably_zero, sample_points, K,
