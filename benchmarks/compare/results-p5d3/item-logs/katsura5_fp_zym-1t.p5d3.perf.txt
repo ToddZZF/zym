@@ -1,0 +1,11 @@
+
+ Performance counter stats for '/home/todd/Code/zym/target/release/examples/cross_bench --only-case groebner_fp --only-param {"variant":"katsura5_fp","p":998244353} --tag zym-1t':
+
+          52500196      instructions                                                          
+
+       0.005264562 seconds time elapsed
+
+       0.000000000 seconds user
+       0.005381000 seconds sys
+
+

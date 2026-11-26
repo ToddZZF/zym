@@ -1,0 +1,11 @@
+
+ Performance counter stats for '/tmp/zym-baseline/target/release/examples/cross_bench --only-case sym_matrix --only-param {"variant":"solve_4x4"} --tag zym-1t':
+
+          31347125      instructions                                                          
+
+       0.004286973 seconds time elapsed
+
+       0.000000000 seconds user
+       0.004429000 seconds sys
+
+

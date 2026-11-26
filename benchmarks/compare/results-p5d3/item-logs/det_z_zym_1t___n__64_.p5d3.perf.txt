@@ -1,0 +1,11 @@
+
+ Performance counter stats for '/home/todd/Code/zym/target/release/examples/cross_bench --only-case det_z --only-param {"n":64} --tag zym-1t':
+
+         138141210      instructions                                                          
+
+       0.011800188 seconds time elapsed
+
+       0.007855000 seconds user
+       0.003927000 seconds sys
+
+

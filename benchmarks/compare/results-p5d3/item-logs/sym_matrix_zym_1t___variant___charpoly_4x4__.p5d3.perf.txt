@@ -1,0 +1,11 @@
+
+ Performance counter stats for '/home/todd/Code/zym/target/release/examples/cross_bench --only-case sym_matrix --only-param {"variant":"charpoly_4x4"} --tag zym-1t':
+
+           7207556      instructions                                                          
+
+       0.001888973 seconds time elapsed
+
+       0.000000000 seconds user
+       0.001780000 seconds sys
+
+

@@ -905,8 +905,13 @@ pub(crate) fn tr14_rule(ctx: &RuleCtx<'_>, id: ExprId) -> Option<ExprId> {
     })
 }
 
-pub(crate) fn trmorrie_rule(ctx: &RuleCtx<'_>, id: ExprId) -> Option<ExprId> {
-    let arena = ctx.arena;
+/// TRmorrie rewrite at a single `Mul` node.
+///
+/// `cos(x) cos(2x) ... cos(2^(n-1) x) = sin(2^n x) / (2^n sin x)`.
+/// Exposed separately so the `trigsimp` front end can apply the exact same
+/// closed form directly to a top-level Morrie product, skipping the Fu
+/// strategy sweep (`trigsimp` p5d3 fast path).
+pub(crate) fn morrie_rewrite(arena: &Arena, region: RegionKind, id: ExprId) -> Option<ExprId> {
     if arena.op(id) != Op::Mul {
         return None;
     }
@@ -923,14 +928,14 @@ pub(crate) fn trmorrie_rule(ctx: &RuleCtx<'_>, id: ExprId) -> Option<ExprId> {
         args.push(arg);
     }
     let n = args.len();
-    let two = arena.int(ctx.region, 2);
+    let two = arena.int(region, 2);
     // Try each factor as the base of the doubling chain x, 2x, 4x, ...
     let mut base = None;
     for &cand in &args {
         let mut cur = cand;
         let mut hit = 1usize;
         for _ in 1..n {
-            cur = arena.mul(ctx.region, &[two, cur]);
+            cur = arena.mul(region, &[two, cur]);
             if !args.iter().any(|&a| expr_eq(arena, a, cur)) {
                 break;
             }
@@ -944,21 +949,55 @@ pub(crate) fn trmorrie_rule(ctx: &RuleCtx<'_>, id: ExprId) -> Option<ExprId> {
     let base = base?;
     let mut top = base;
     for _ in 0..n {
-        top = arena.mul(ctx.region, &[two, top]);
+        top = arena.mul(region, &[two, top]);
     }
-    let s_top = call(ctx, FunKind::Sin, top);
-    let s_base = call(ctx, FunKind::Sin, base);
+    let s_top = arena.intern_fun(region, FunKind::Sin, &[top]);
+    let s_base = arena.intern_fun(region, FunKind::Sin, &[base]);
     let scale: i64 = 1i64.checked_shl(n as u32).unwrap_or(i64::MAX);
-    let inv_scale = arena.rat(ctx.region, 1, scale.max(1));
+    let inv_scale = arena.rat(region, 1, scale.max(1));
     let mut factors_out = vec![
         s_top,
         inv_scale,
-        arena.pow(ctx.region, s_base, arena.int(ctx.region, -1)),
+        arena.pow(region, s_base, arena.int(region, -1)),
     ];
     if let Some(c) = coeff {
         factors_out.push(c);
     }
-    Some(arena.mul(ctx.region, &factors_out))
+    Some(arena.mul(region, &factors_out))
+}
+
+pub(crate) fn trmorrie_rule(ctx: &RuleCtx<'_>, id: ExprId) -> Option<ExprId> {
+    morrie_rewrite(ctx.arena, ctx.region, id)
+}
+
+/// The candidate Fu keeps for a top-level Morrie product with at least four
+/// chain factors.
+///
+/// The pipeline rewrites the product with TRmorrie (CTR3) and then applies
+/// CTR2's TR11 stage once, splitting `sin(2^n x)` into
+/// `2 sin(2^(n-1)x) cos(2^(n-1)x)`. That candidate has three trig atoms
+/// regardless of `n`, while the input product has `n` and the other RL2
+/// branches only add trig atoms, so for `n >= 4` it wins the
+/// `(n_trig, n_ops)` measure comparison unconditionally. Reproducing those
+/// two rewrites directly is byte-identical and skips the ~50-pass sweep
+/// (`trigsimp` p5d3 fast path).
+pub(crate) fn morrie_fast_candidate(arena: &Arena, expr: ExprId) -> Option<ExprId> {
+    if arena.op(expr) != Op::Mul {
+        return None;
+    }
+    let (_, factors) = split_coeff(arena, expr);
+    if factors.len() < 4 {
+        return None;
+    }
+    let closed = morrie_rewrite(arena, RegionKind::Scratch, expr)?;
+    // CTR2's TR11 pass runs bottom-up once; the freshly produced
+    // `sin(2^(n-1)x)`/`cos(2^(n-1)x)` nodes are not revisited in the same
+    // pass, exactly like the strategy engine.
+    let db = RuleDb::new();
+    let mut rw = Rewriter::new(arena, &db);
+    Some(rw.bottom_up(closed, |ctx, id| {
+        tr11_rule(ctx, id).filter(|&out| out != id)
+    }))
 }
 
 // ----------------------------------------------------------------------

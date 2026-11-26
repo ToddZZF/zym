@@ -1,0 +1,11 @@
+
+ Performance counter stats for '/tmp/zym-baseline/target/release/examples/cross_bench --only-case trig_morrie --only-param {"func":"trigsimp"} --tag zym-1t':
+
+          52140186      instructions                                                          
+
+       0.007467569 seconds time elapsed
+
+       0.007582000 seconds user
+       0.000000000 seconds sys
+
+

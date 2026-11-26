@@ -1,0 +1,46 @@
+trig_morrie/trigsimp profile (session-start tree, before the p5d3 edits)
+
+The stage timers used for this diagnosis were temporary `ZYM_TRIG_DEBUG`
+eprintln probes around `fast_pass`, the two `fu` calls and the Fu stages. They
+were removed after the diagnosis; the final binary has no debug overhead in
+this path.
+
+Command:
+  ZYM_TRIG_DEBUG=1 RAYON_NUM_THREADS=1 \
+    target/release/examples/cross_bench --only-case trig_morrie --tag zym-1t
+
+Input: cos(x) cos(2x) cos(4x) cos(8x)
+
+BEFORE (steady state, one trigsimp call):
+  fast_pass loop     ~ 6-7 us   (1 pass; second pass is a no-op)
+  fu(original expr)  ~205 us
+  fu(fast-pass expr) ~205 us
+  total              ~343 us   (three-call minimum 343.456 us in the landscape)
+
+Inside one fu (ZYM_TRIG_DEBUG + per-rule counters):
+  tr1/tr4/tr14 early stages   ~2.5 us
+  RL2 greedy                  ~150 us
+    - rule bodies measured by the per-rule ledger: TR11 10-28 us, TRmorrie
+      10-14 us, TR4 5-12 us, the rest <=2 us each; the remaining RL2 time is
+      the repeated whole-tree `bottom_up` passes and Measure calls;
+  morrie after RL2            ~0.5 us
+  tr8                         ~0.4 us
+  tr0                         ~17 us
+  tr14 / tr2i                 ~1 us
+  total                       ~175-205 us
+
+Inside RL2, `tr0` (expand + cancel) was called 9-10 times per fu; each call
+was ~15-20 us (expand ~6-10 us, cancel ~8-13 us) and 8 of the 10 calls landed
+on one of only three distinct ExprIds. RL2 branches 1/2 (the TR11 multi-angle
+passes) produced trig=7/ops=23 forms and lost the measure comparison; the
+winning branch was CTR3 -> TRmorrie, then CTR2's TR11 split.
+
+AFTER (final p5d3 build):
+  trig_morrie/trigsimp isolated min  6.592 us (p5d2 343.456 us, 52.1x)
+  instructions per call              3,763,217 Ir (p5d2 52,140,186 Ir)
+  checksum                           v0=-6.140044239429e-2;v1=-6.185265350767e-2;ops=10;terms=1
+                                     (byte-identical to p5d2)
+
+The fast path reproduces exactly the two rewrites the Fu measure comparison
+selects (TRmorrie followed by one TR11 split) for a top-level >=4-factor
+doubling-chain cosine product; all other expressions keep the generic path.

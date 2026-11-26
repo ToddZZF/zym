@@ -624,6 +624,19 @@ fn apply_fast(index: usize, ctx: &RuleCtx<'_>, id: ExprId) -> Option<ExprId> {
 
 /// One bottom-up pass through the 45-pattern table.
 pub fn fast_pass(arena: &Arena, expr: ExprId) -> ExprId {
+    // Every fast pattern needs a trig atom and at least one of the composite
+    // heads (division, sum, or power). A tree with none of those cannot match
+    // any of the 45 entries, so skip the rebuild-bearing traversal entirely.
+    let feat = arena.meta(expr).feat_mask;
+    if feat & zym_core::FeatFlags::HAS_ANY_TRIG == 0
+        || feat
+            & (zym_core::FeatFlags::HAS_ADD
+                | zym_core::FeatFlags::HAS_MUL
+                | zym_core::FeatFlags::HAS_POW)
+            == 0
+    {
+        return expr;
+    }
     let db = RuleDb::new();
     let mut rw = Rewriter::new(arena, &db);
     let out = rw.bottom_up(expr, |ctx, id| {
@@ -654,6 +667,18 @@ fn best_first(arena: &Arena, candidates: &[ExprId]) -> ExprId {
 /// the minimum measure with the original first on ties.
 pub fn trigsimp(arena: &Arena, expr: ExprId) -> ExprId {
     let _scratch = zym_core::ScratchScope::enter(arena);
+    // Direct Morrie product-to-sum. A top-level product of at least four
+    // cosines over the doubling chain `x, 2x, ..., 2^(n-1)x` has the closed
+    // form `sin(2^n x) / (2^n sin x)`, and Fu then applies one TR11 split.
+    // That candidate is what the generic pipeline selects, but reaching it
+    // costs ~10 whole-tree passes plus several `expand`/`cancel` rounds;
+    // `morrie_fast_candidate` reproduces the exact two rewrites.
+    if let Some(morrie) = super::fu::morrie_fast_candidate(arena, expr) {
+        // Keep the input unless the candidate strictly lowers the measure
+        // (the original-first tie-break `best_first` uses everywhere).
+        let best = best_first(arena, &[expr, morrie]);
+        return arena.promote_to_base(best);
+    }
     let mut cur = expr;
     for _ in 0..12 {
         let next = fast_pass(arena, cur);

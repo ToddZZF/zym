@@ -1,0 +1,60 @@
+katsura5_fp F4 stage profile (ZYM_F4F_DEBUG=1, RAYON_NUM_THREADS=1)
+
+Command:
+  ZYM_F4F_DEBUG=1 RAYON_NUM_THREADS=1 \
+    target/release/examples/cross_bench --only-case groebner_fp \
+      --only-param '{"variant":"katsura5_fp","p":998244353}' --tag zym-1t
+
+The stage counters are the FastF4 timers in crates/zym-groebner/src/f4_fast.rs
+(spoly, symbolic preprocessing, row build, C-block clearing, D-block
+echelonisation, additions, total). They are cumulative over the call; the
+numbers below are one call (7 Macaulay batches).
+
+BEFORE (session-start tree = p5d2 sources + the full-landscape harness, measured
+with the same instrumentation before any p5d3 edit; the timed call, i.e. the
+21-batch dump minus the 14-batch dump):
+
+  batches=7
+  spoly  =   62.3 us
+  pre    =  146.0 us
+  build  =  418.5 us
+  C      = 1888.8 us
+  D      =   79.5 us
+  add    =   20.7 us
+  sum    = 2615.8 us   (cross_bench min 2.45 ms, one timed call)
+
+Density counters from the same tree:
+  C: span=884,000 nz=256,000 elements per call (29% density)
+  batch sizes: s_rows 5/20/36/38/28/9/1, reducers 23/61/123/191/245/246/170,
+               columns 53/97/158/223/276/277/201
+
+AFTER (final p5d3 build; three consecutive runs):
+
+  batches=7 spoly=72936ns pre=104355ns build=311229ns C=572203ns D=65313ns add=22812ns total=1234416ns
+  batches=7 spoly=127497ns pre=114843ns build=270774ns C=587654ns D=52097ns add=22342ns total=1261026ns
+  batches=7 spoly=68156ns pre=104355ns build=257058ns C=599164ns D=52879ns total=1187649ns
+
+  spoly  ~ 68-127 us
+  pre    ~ 104-115 us
+  build  ~ 257-311 us
+  C      ~ 572-599 us
+  D      ~  52-65 us
+  add    ~  22-23 us
+  sum    ~ 1.19-1.26 ms  (instrumented; the uninstrumented wall minimum is
+                          1.006 ms single-case and 1.083 ms in the isolated
+                          family process)
+
+Interpretation: the C block fell from 1.89 ms to ~0.58 ms (3.2x) after the
+u32 Montgomery rows + branchless AVX2 AXPY + column-major sweep; the build fell
+from 419 us to ~280 us after the direct-domain dense build, the packed-monomial
+column index and the keyed GRevLex sort; preprocessing fell from 146 us to
+~108 us thanks to the same column set being grown without a second sparse-row
+materialisation. No single stage now dominates (C 47%, build 23%, pre 9%,
+spoly 6%, D 5%).
+
+Rejected variants (measured, not kept):
+  - custom flat MonoSet for the preprocessing column set: 1.098 ms vs 0.999 ms
+    for hashbrown (single-case interleaved A/B);
+  - caching basis coefficients and multiplied monomials per batch: median
+    1.081 ms vs 1.040 ms (interleaved A/B), slower because the larger flat
+    buffers add memory traffic.

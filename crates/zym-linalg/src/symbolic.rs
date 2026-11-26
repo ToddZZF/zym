@@ -334,18 +334,31 @@ fn expr_exponent(arena: &Arena, id: ExprId) -> Option<i64> {
     c.to_i64(arena.big_of_coeff(c))
 }
 
+fn gen_index_of(arena: &Arena, gens: &[ExprId]) -> HashMap<u32, usize> {
+    let mut gen_index: HashMap<u32, usize> = HashMap::with_capacity(gens.len());
+    for (i, &g) in gens.iter().enumerate() {
+        if arena.op(g) == Op::Sym {
+            gen_index.insert(arena.node(g).payload, i);
+        }
+    }
+    gen_index
+}
+
 fn ratfun_from_expr(
     arena: &Arena,
     root: ExprId,
     gens: &[ExprId],
     ctx: &MPolyCtx,
 ) -> Option<RatFun> {
-    let mut gen_index: HashMap<u32, usize> = HashMap::new();
-    for (i, &g) in gens.iter().enumerate() {
-        if arena.op(g) == Op::Sym {
-            gen_index.insert(arena.node(g).payload, i);
-        }
-    }
+    ratfun_from_expr_indexed(arena, root, ctx, &gen_index_of(arena, gens))
+}
+
+fn ratfun_from_expr_indexed(
+    arena: &Arena,
+    root: ExprId,
+    ctx: &MPolyCtx,
+    gen_index: &HashMap<u32, usize>,
+) -> Option<RatFun> {
     let mut memo: HashMap<ExprId, RatFun> = HashMap::new();
     for item in arena.post_order(root) {
         let (id, _) = item.ok()?;
@@ -413,9 +426,10 @@ fn ratmat_from_exprs(
     gens: &[ExprId],
     ctx: &MPolyCtx,
 ) -> Option<RatMat> {
+    let gen_index = gen_index_of(arena, gens);
     let mut data = Vec::with_capacity(entries.len());
     for &e in entries {
-        data.push(ratfun_from_expr(arena, e, gens, ctx)?);
+        data.push(ratfun_from_expr_indexed(arena, e, ctx, &gen_index)?);
     }
     Some(RatMat { rows, cols, data })
 }
@@ -486,6 +500,51 @@ fn det_rat(m: &RatMat, arena: &Arena) -> RatFun {
         prev = pivot;
     }
     sign.mul(a.get(n - 1, n - 1), arena)
+}
+
+/// Fraction-free Bareiss determinant for a polynomial matrix.
+///
+/// All entries are already polynomials, so running the elimination directly
+/// on [`MPoly`] avoids the rational-function normalisation (and its polynomial
+/// GCDs) that [`det_rat`] performs at every step. Exact division by the
+/// previous pivot is guaranteed by Bareiss; `None` if it ever fails so the
+/// caller can fall back.
+fn det_poly_bareiss(m: &[MPoly], n: usize, arena: &Arena) -> Option<MPoly> {
+    let ctx = &m[0].ctx;
+    let big = &arena.base_big;
+    let mut a = m.to_vec();
+    let mut sign = false;
+    let mut prev = MPoly::one(ctx);
+    for k in 0..n - 1 {
+        if a[k * n + k].is_empty() {
+            let mut found = None;
+            for i in k + 1..n {
+                if !a[i * n + k].is_empty() {
+                    found = Some(i);
+                    break;
+                }
+            }
+            let Some(i) = found else {
+                return Some(MPoly::zero(ctx));
+            };
+            for c in 0..n {
+                a.swap(k * n + c, i * n + c);
+            }
+            sign = !sign;
+        }
+        let pivot = a[k * n + k].clone();
+        for i in k + 1..n {
+            for j in k + 1..n {
+                let first = mpoly_mul(&pivot, &a[i * n + j], arena);
+                let second = mpoly_mul(&a[i * n + k], &a[k * n + j], arena);
+                let numer = add_polys(&first, &poly_neg(&second, big), arena);
+                a[i * n + j] = numer.divides(&prev, big)?;
+            }
+        }
+        prev = pivot;
+    }
+    let det = a[n * n - 1].clone();
+    Some(if sign { poly_neg(&det, big) } else { det })
 }
 
 fn rref_rat(m: &RatMat, arena: &Arena) -> (RatMat, Vec<usize>) {
@@ -823,7 +882,19 @@ pub fn det(arena: &Arena, m: &SymMatrix) -> ExprId {
     let local = copy_in(priv_arena, arena, &m.entries);
     let (gens, ctx) = setup_symbolic_ctx(priv_arena, &local);
     let out = if let Some(rm) = ratmat_from_exprs(priv_arena, m.rows, m.cols, &local, &gens, &ctx) {
-        det_rat(&rm, priv_arena).to_expr(priv_arena, RegionKind::Base, &gens)
+        // Polynomial matrices take the fraction-free path directly; the
+        // rational fallback covers denominators and the `n <= 3` closed forms.
+        let poly_det = if m.rows >= 4 && rm.data.iter().all(ratfun_is_poly) {
+            let polys: Vec<MPoly> = rm.data.iter().map(|r| r.num.clone()).collect();
+            det_poly_bareiss(&polys, m.rows, priv_arena)
+                .map(|d| d.to_dag(priv_arena, RegionKind::Base, &gens))
+        } else {
+            None
+        };
+        match poly_det {
+            Some(d) => d,
+            None => det_rat(&rm, priv_arena).to_expr(priv_arena, RegionKind::Base, &gens),
+        }
     } else if m.rows == 0 {
         ExprId::ONE
     } else {
@@ -1141,29 +1212,42 @@ fn solve_poly_bareiss(a: &[MPoly], b: &[MPoly], n: usize, arena: &Arena) -> Opti
         }
         prev = pivot;
     }
-    let one = MPoly::one(ctx);
-    let mut x: Vec<RatFun> = vec![RatFun::zero(ctx); n];
-    for i in (0..n).rev() {
-        let mut acc = RatFun {
-            num: aug[i * cols + n].clone(),
-            den: one.clone(),
-        };
+    // Bareiss leaves `aug[n-1][n-1]` equal to `det(A)`, and every solution
+    // component shares that denominator (Cramer). Back-substitute in the
+    // polynomial domain, keeping `N_i = x_i * D` with `D = det(A)`:
+    //
+    //   N_{n-1} = aug[n-1][n]
+    //   M_i     = aug[i][n] * D - sum_{j>i} aug[i][j] * N_j
+    //   N_i     = M_i / aug[i][i]        (exact: aug[i][i] is a minor of D)
+    //
+    // This replaces a chain of rational cross-multiplications (each with its
+    // own polynomial-GCD cancellation) with plain `MPoly` products, one exact
+    // division and one cancellation per component.
+    let det = aug[(n - 1) * cols + (n - 1)].clone();
+    if det.is_empty() {
+        return None;
+    }
+    let mut nums: Vec<MPoly> = vec![MPoly::zero(ctx); n];
+    nums[n - 1] = aug[(n - 1) * cols + n].clone();
+    for i in (0..n.saturating_sub(1)).rev() {
+        let mut acc = mpoly_mul(&aug[i * cols + n], &det, arena);
         for j in i + 1..n {
             if aug[i * cols + j].is_empty() {
                 continue;
             }
-            let term = RatFun {
-                num: aug[i * cols + j].clone(),
-                den: one.clone(),
-            }
-            .mul(&x[j], arena);
-            acc = acc.sub(&term, arena);
+            let term = mpoly_mul(&aug[i * cols + j], &nums[j], arena);
+            acc = add_polys(&acc, &poly_neg(&term, big), arena);
         }
-        let pivot = RatFun {
-            num: aug[i * cols + i].clone(),
-            den: one.clone(),
+        nums[i] = acc.divides(&aug[i * cols + i], big)?;
+    }
+    let mut x: Vec<RatFun> = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut sol = RatFun {
+            num: nums[i].clone(),
+            den: det.clone(),
         };
-        x[i] = acc.div(&pivot, arena)?;
+        sol.normalize(arena);
+        x.push(sol);
     }
     Some(x)
 }

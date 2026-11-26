@@ -23,6 +23,9 @@ catalog:
 
 Keys outside those categories have no declared tolerance and are compared as
 exact strings.  Key *presence* is always gated for every key, listed or not.
+The leak-audit arena counters (`base_big`/`base_big_after` and
+`scratch_big`/`scratch_big_after`) are cumulative process readings, so each
+pair is compared by its per-case delta -- the quantity the leak gate scores.
 
 A key present on one side and absent on the other is a mismatch.  A skipped
 record is not a mismatch; it is listed in the skip table.  A group with no
@@ -52,6 +55,13 @@ INFO_KEYS = {
     "terms", "nodes", "ngroups", "n_terms", "maxres",
     "ops", "instrs", "slots", "primes", "inputs", "outputs", "backend",
 }
+
+# The leak-audit records report cumulative arena sizes before and after 1,000
+# calls. The absolute reading depends on everything the process ran earlier
+# (a 16-thread and a 1-thread leg can take different algorithmic paths), while
+# the quantity the audit gates is the *delta* over the audited calls. Compare
+# the delta pair, exactly as score_p5ab.py's leak gate does.
+ARENA_DELTA_PAIRS = (("base_big", "base_big_after"), ("scratch_big", "scratch_big_after"))
 
 ABS_1E6_RE = re.compile(r"^(?:m|b)\d+$")
 ABS_1E12_RE = re.compile(r"^r\d+$")
@@ -138,6 +148,15 @@ def parse_float(text: str) -> float | None:
         return None
 
 
+def arena_delta(checksum: dict[str, str], before_key: str, after_key: str) -> int | None:
+    """Per-case change of a cumulative arena counter."""
+    before = parse_int(checksum.get(before_key, ""))
+    after = parse_int(checksum.get(after_key, ""))
+    if before is None or after is None:
+        return None
+    return after - before
+
+
 def floats_equal(a: float, b: float, tol: float, relative: bool) -> bool:
     if math.isnan(a) or math.isnan(b):
         return math.isnan(a) and math.isnan(b)
@@ -152,6 +171,24 @@ def floats_equal(a: float, b: float, tol: float, relative: bool) -> bool:
 def compare_checksums(base: dict[str, str], ref: dict[str, str]) -> list[str]:
     """Return human-readable differences for one group/leg comparison."""
     failures: list[str] = []
+    arena_keys: set[str] = set()
+    # Cumulative arena counters: compare the per-audit delta, not the absolute
+    # reading left behind by earlier cases in the same process.
+    for before_key, after_key in ARENA_DELTA_PAIRS:
+        if not {before_key, after_key} <= set(base) | set(ref):
+            continue
+        if {before_key, after_key} <= set(base) and {before_key, after_key} <= set(ref):
+            arena_keys.update((before_key, after_key))
+            da = arena_delta(base, before_key, after_key)
+            db = arena_delta(ref, before_key, after_key)
+            if da is None or db is None:
+                failures.append(
+                    f"{before_key}_delta: non-integer "
+                    f"{base.get(before_key)!r}/{base.get(after_key)!r} vs "
+                    f"{ref.get(before_key)!r}/{ref.get(after_key)!r}"
+                )
+            elif da != db:
+                failures.append(f"{before_key}_delta: {da} != {db}")
     for key in sorted(set(base) - set(ref)):
         if key_kind(key) == "info":
             continue
@@ -162,6 +199,9 @@ def compare_checksums(base: dict[str, str], ref: dict[str, str]) -> list[str]:
         failures.append(f"{key}: missing from zym")
 
     for key in sorted(set(base) & set(ref)):
+        if key in arena_keys:
+            # Compared above as a delta pair.
+            continue
         kind = key_kind(key)
         if kind == "info":
             # Informational only (maxres is gated separately below).

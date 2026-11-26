@@ -367,6 +367,29 @@ impl GroundCache {
     }
 }
 
+/// Whether a rule head can occur anywhere in `root`'s subtree.
+///
+/// Uses the `O(1)` bottom-up `feat_mask` aggregate. Heads without a dedicated
+/// feature bit (integers, zero, extensions) always pass, so the gate is
+/// conservative: it can only skip passes that are provably inert.
+#[inline]
+fn head_present(arena: &Arena, root: ExprId, head: Head) -> bool {
+    let feat = arena.meta(root).feat_mask;
+    let bit = match head.op {
+        Op::Fun => match head.fun {
+            None => FeatFlags::HAS_FUN,
+            Some(kind) => kind.feat_bit(),
+        },
+        Op::Mul => FeatFlags::HAS_MUL,
+        Op::Add => FeatFlags::HAS_ADD,
+        Op::Pow => FeatFlags::HAS_POW,
+        Op::Sym => FeatFlags::HAS_SYM,
+        Op::Rat => FeatFlags::HAS_RAT,
+        _ => return true,
+    };
+    feat & bit != 0
+}
+
 /// Bottom-up rewriter with a settled memo.
 pub struct Rewriter<'a> {
     pub arena: &'a Arena,
@@ -440,7 +463,19 @@ impl<'a> Rewriter<'a> {
     }
 
     /// Runs a single rule bottom-up with the settled memo.
+    ///
+    /// A rule whose exact head (operator and, for `Fun`, function kind) is
+    /// absent from the whole tree cannot fire anywhere, so the pass returns
+    /// the input without rebuilding the DAG. The feature mask is an
+    /// `O(1)` bottom-up aggregate, which is what makes the repeated
+    /// full-tree passes in the Fu strategy cheap when they are provably
+    /// inert (p5d3 trigsimp gating).
     pub fn run_rule(&mut self, rule: RuleId, root: ExprId) -> ExprId {
+        if let Some(head) = self.db.get(rule).head {
+            if !head_present(self.arena, root, head) {
+                return root;
+            }
+        }
         let db = self.db;
         self.bottom_up(root, |ctx, id| {
             db.apply_rule(ctx, rule, id, true).filter(|&out| out != id)

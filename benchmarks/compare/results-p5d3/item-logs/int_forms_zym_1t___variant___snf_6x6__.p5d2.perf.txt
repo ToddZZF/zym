@@ -1,0 +1,11 @@
+
+ Performance counter stats for '/tmp/zym-baseline/target/release/examples/cross_bench --only-case int_forms --only-param {"variant":"snf_6x6"} --tag zym-1t':
+
+           3063239      instructions                                                          
+
+       0.001429338 seconds time elapsed
+
+       0.001551000 seconds user
+       0.000000000 seconds sys
+
+

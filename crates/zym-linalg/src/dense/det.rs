@@ -291,8 +291,11 @@ const PARALLEL_PRIME_MIN_DIM: usize = 48;
 /// Upper end of the Dixon-divisor window: for `n` in
 /// `[DET_DIVISOR_MIN_DIM, DET_DIVISOR_MAX_DIM)` the divisor path (whose Dixon
 /// solve now lands on the zero-allocation 59-bit lifter) beats the 30-bit
-/// multi-modular AVX2 pipeline; from 72 on, multi-mod wins on both the 16t and
-/// 1t legs (r6 A/B at n = 48, 64, 96, 128).
+/// multi-modular AVX2 pipeline on a single thread; from 72 on, multi-mod wins
+/// on both legs (r6 A/B at n = 48, 64, 96, 128). With a real pool the divisor
+/// path is skipped entirely: it cannot parallelise across primes, and the
+/// 30-bit batch is what turns the n = 64 anomaly (2.27 ms) into 0.68 ms on
+/// 16t (p5d3 A/B).
 pub const DET_DIVISOR_MAX_DIM: usize = 72;
 
 /// Multi-modular determinant dispatcher.
@@ -304,7 +307,12 @@ pub const DET_DIVISOR_MAX_DIM: usize = 72;
 pub fn det_modular(a: &DenseMatrix, big: &BigArena) -> Coeff8 {
     assert!(a.is_square(), "determinant requires a square matrix");
     let n = a.rows;
-    let divisor_window = (DET_DIVISOR_MIN_DIM..DET_DIVISOR_MAX_DIM).contains(&n);
+    // The divisor path is a low-instruction-count scalar algorithm: it wins on
+    // a single thread (A/B at n = 64: 2.39 ms vs 3.06 ms) but cannot use the
+    // per-prime batch, which is what makes the 30-bit path scale on a real
+    // pool (16t: 0.68 ms vs 2.27 ms). Route by available parallelism.
+    let parallel_pool = rayon::current_num_threads() >= 8;
+    let divisor_window = !parallel_pool && (DET_DIVISOR_MIN_DIM..DET_DIVISOR_MAX_DIM).contains(&n);
     if n >= SIMD_LU_MIN_DIM && !divisor_window {
         return det_modular_30(a, big);
     }

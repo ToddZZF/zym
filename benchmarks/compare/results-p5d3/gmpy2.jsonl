@@ -1,0 +1,86 @@
+{"lib": "gmpy2", "case": "bigint_mul", "params": {"bits": 1024}, "reps": 20, "min_ms": 0.00019, "median_ms": 0.00021, "max_ms": 0.005561, "checksum": "2047", "note": "GMP mpz multiply"}
+{"lib": "gmpy2", "case": "bigint_mul", "params": {"bits": 16384}, "reps": 10, "min_ms": 0.01092, "median_ms": 0.010976, "max_ms": 0.011771, "checksum": "32767", "note": "GMP mpz multiply"}
+{"lib": "gmpy2", "case": "bigint_mul", "params": {"bits": 131072}, "reps": 5, "min_ms": 0.202166, "median_ms": 0.216273, "max_ms": 0.226101, "checksum": "262143", "note": "GMP mpz multiply"}
+{"lib": "gmpy2", "case": "bigint_gcd", "params": {"bits": 1024}, "reps": 20, "min_ms": 0.000591, "median_ms": 0.000611, "max_ms": 0.001964, "checksum": "1", "note": "GMP gcd"}
+{"lib": "gmpy2", "case": "bigint_gcd", "params": {"bits": 16384}, "reps": 10, "min_ms": 0.003116, "median_ms": 0.003166, "max_ms": 0.003456, "checksum": "1", "note": "GMP gcd"}
+{"lib": "gmpy2", "case": "bigint_gcd", "params": {"bits": 65536}, "reps": 5, "min_ms": 0.01114, "median_ms": 0.011311, "max_ms": 0.012423, "checksum": "3", "note": "GMP gcd"}
+{"lib": "gmpy2", "case": "univar_mul_z", "params": {"len": 100}, "reps": 10, "min_ms": 0.67178, "median_ms": 0.715456, "max_ms": 0.769422, "checksum": "199", "note": "GMP mpz dense coefficient convolution (same LCG stream as cross_bench.rs)"}
+{"lib": "gmpy2", "case": "univar_mul_z", "params": {"len": 500}, "reps": 5, "min_ms": 19.547096, "median_ms": 20.008684, "max_ms": 22.282675, "checksum": "999", "note": "GMP mpz dense coefficient convolution (same LCG stream as cross_bench.rs)"}
+{"lib": "gmpy2", "case": "univar_mul_z", "params": {"len": 2000}, "reps": 1, "min_ms": 348.172097, "median_ms": 348.172097, "max_ms": 348.172097, "checksum": "3999", "note": "GMP mpz dense coefficient convolution (same LCG stream as cross_bench.rs)"}
+{"lib": "gmpy2", "case": "fateman_z", "params": {"d": 8, "in_terms": 495}, "reps": 3, "min_ms": 34.025311, "median_ms": 36.026294, "max_ms": 38.322656, "checksum": "4845", "note": "GMP mpz coefficient convolution, (1+x+y+z)^d times f+1"}
+{"lib": "gmpy2", "case": "fateman_z", "params": {"d": 10, "in_terms": 1001}, "reps": 2, "min_ms": 149.655634, "median_ms": 150.395014, "max_ms": 151.134393, "checksum": "10626", "note": "GMP mpz coefficient convolution, (1+x+y+z)^d times f+1"}
+{"lib": "gmpy2", "case": "fateman_z", "params": {"d": 12, "in_terms": 1820}, "reps": 1, "min_ms": 489.700881, "median_ms": 489.700881, "max_ms": 489.700881, "checksum": "20475", "note": "GMP mpz coefficient convolution, (1+x+y+z)^d times f+1"}
+{"lib": "gmpy2", "case": "fateman_z", "params": {"d": 14, "in_terms": 3060}, "reps": 1, "min_ms": 1527.960378, "median_ms": 1527.960378, "max_ms": 1527.960378, "checksum": "35960", "note": "GMP mpz coefficient convolution, (1+x+y+z)^d times f+1"}
+{"lib": "gmpy2", "case": "fateman_zp", "params": {"d": 10, "p": 998244353, "in_terms": 1001}, "reps": 2, "min_ms": 140.958984, "median_ms": 141.221808, "max_ms": 141.484632, "checksum": "10626", "note": "GMP mpz coefficient convolution over F_p, (1+x+y+z)^d times f+1"}
+{"lib": "gmpy2", "case": "fateman_zp", "params": {"d": 15, "p": 998244353, "in_terms": 3876}, "reps": 1, "min_ms": 2570.411184, "median_ms": 2570.411184, "max_ms": 2570.411184, "checksum": "46376", "note": "GMP mpz coefficient convolution over F_p, (1+x+y+z)^d times f+1"}
+{"lib": "gmpy2", "case": "fateman_zp", "params": {"d": 20, "p": 998244353, "in_terms": 10626}, "reps": 1, "min_ms": 22883.476548, "median_ms": 22883.476548, "max_ms": 22883.476548, "checksum": "135751", "note": "GMP mpz coefficient convolution over F_p, (1+x+y+z)^d times f+1"}
+{"lib": "gmpy2", "case": "sparse_mul_zp", "params": {"vars": 3, "terms": 1000, "p": 998244353}, "reps": 2, "min_ms": 601.264784, "median_ms": 617.402579, "max_ms": 633.540373, "checksum": "982338", "note": "GMP mpz coefficient sparse convolution over F_p"}
+{"lib": "gmpy2", "case": "sparse_mul_zp", "params": {"vars": 3, "terms": 4000, "p": 998244353}, "reps": 1, "min_ms": 23712.648182, "median_ms": 23712.648182, "max_ms": 23712.648182, "checksum": "12341353", "note": "GMP mpz coefficient sparse convolution over F_p"}
+{"lib": "gmpy2", "case": "factor_fp", "params": {"variant": "deg20_p998244353", "p": 998244353}, "skipped": "gmpy2 is bignum-only: no polynomial factorisation over GF(p)"}
+{"lib": "gmpy2", "case": "factor_fp", "params": {"variant": "deg40_p998244353", "p": 998244353}, "skipped": "gmpy2 is bignum-only: no polynomial factorisation over GF(p)"}
+{"lib": "gmpy2", "case": "factor_fp", "params": {"variant": "deg20_p65537", "p": 65537}, "skipped": "gmpy2 is bignum-only: no polynomial factorisation over GF(p)"}
+{"lib": "gmpy2", "case": "factor_fp", "params": {"variant": "deg40_p65537", "p": 65537}, "skipped": "gmpy2 is bignum-only: no polynomial factorisation over GF(p)"}
+{"lib": "gmpy2", "case": "factor_z", "params": {"variant": "cyclotomic_24", "p": 0}, "skipped": "gmpy2 is bignum-only: no polynomial factorisation over Z"}
+{"lib": "gmpy2", "case": "factor_z", "params": {"variant": "non_monic_prod", "p": 0}, "skipped": "gmpy2 is bignum-only: no polynomial factorisation over Z"}
+{"lib": "gmpy2", "case": "factor_z", "params": {"variant": "swinnerton_dyer_s3", "p": 0}, "skipped": "gmpy2 is bignum-only: no polynomial factorisation over Z"}
+{"lib": "gmpy2", "case": "factor_z", "params": {"variant": "swinnerton_dyer_s4", "p": 0}, "skipped": "gmpy2 is bignum-only: no polynomial factorisation over Z"}
+{"lib": "gmpy2", "case": "factor_mpoly", "params": {"variant": "bivar_deg6", "p": 0}, "skipped": "gmpy2 is bignum-only: no multivariate polynomial factorisation"}
+{"lib": "gmpy2", "case": "factor_mpoly", "params": {"variant": "trivar_lcc", "p": 0}, "skipped": "gmpy2 is bignum-only: no multivariate polynomial factorisation"}
+{"lib": "gmpy2", "case": "resultant_z", "params": {"variant": "univar_deg8", "p": 0}, "skipped": "gmpy2 is bignum-only: no polynomial resultant (an exact Sylvester determinant would be hand-written linear algebra, not a gmpy2 operation)"}
+{"lib": "gmpy2", "case": "resultant_z", "params": {"variant": "bivar_deg5", "p": 0}, "skipped": "gmpy2 is bignum-only: no polynomial resultant (an exact Sylvester determinant would be hand-written linear algebra, not a gmpy2 operation)"}
+{"lib": "gmpy2", "case": "discriminant_z", "params": {"variant": "deg6", "p": 0}, "skipped": "gmpy2 is bignum-only: no polynomial discriminant"}
+{"lib": "gmpy2", "case": "discriminant_z", "params": {"variant": "deg8", "p": 0}, "skipped": "gmpy2 is bignum-only: no polynomial discriminant"}
+{"lib": "gmpy2", "case": "isolate_real_roots", "params": {"variant": "wilkinson_8", "p": 0}, "skipped": "gmpy2 is bignum-only: no real-root isolation"}
+{"lib": "gmpy2", "case": "isolate_real_roots", "params": {"variant": "quintic", "p": 0}, "skipped": "gmpy2 is bignum-only: no real-root isolation"}
+{"lib": "gmpy2", "case": "isolate_real_roots", "params": {"variant": "deg12_mixed", "p": 0}, "skipped": "gmpy2 is bignum-only: no real-root isolation"}
+{"lib": "gmpy2", "case": "numerical_roots", "params": {"variant": "deg10", "p": 0}, "skipped": "gmpy2 is bignum-only: no numerical root finder"}
+{"lib": "gmpy2", "case": "numerical_roots", "params": {"variant": "deg20", "p": 0}, "skipped": "gmpy2 is bignum-only: no numerical root finder"}
+{"lib": "gmpy2", "case": "solve_poly_higher", "params": {"variant": "cubic", "p": 0}, "skipped": "gmpy2 is bignum-only: no symbolic root solver"}
+{"lib": "gmpy2", "case": "solve_poly_higher", "params": {"variant": "quartic_factorable", "p": 0}, "skipped": "gmpy2 is bignum-only: no symbolic root solver"}
+{"lib": "gmpy2", "case": "solve_poly_higher", "params": {"variant": "quartic_irreducible", "p": 0}, "skipped": "gmpy2 is bignum-only: no symbolic root solver"}
+{"lib": "gmpy2", "case": "solve_inequality", "params": {"variant": "quad_x2_lt_4", "p": 0}, "skipped": "gmpy2 is bignum-only: no inequality solver"}
+{"lib": "gmpy2", "case": "solve_inequality", "params": {"variant": "product", "p": 0}, "skipped": "gmpy2 is bignum-only: no inequality solver"}
+{"lib": "gmpy2", "case": "solve_inequality", "params": {"variant": "quintic", "p": 0}, "skipped": "gmpy2 is bignum-only: no inequality solver"}
+{"lib": "gmpy2", "case": "rules_factor_expr", "params": {"variant": "x12_minus_1", "p": 0}, "skipped": "gmpy2 is bignum-only: no expression factor()"}
+{"lib": "gmpy2", "case": "rules_factor_expr", "params": {"variant": "xy_squared_diff", "p": 0}, "skipped": "gmpy2 is bignum-only: no expression factor()"}
+{"lib": "gmpy2", "case": "rules_apart", "params": {"variant": "a1", "p": 0}, "skipped": "gmpy2 is bignum-only: no partial fractions"}
+{"lib": "gmpy2", "case": "rules_apart", "params": {"variant": "a2", "p": 0}, "skipped": "gmpy2 is bignum-only: no partial fractions"}
+{"lib": "gmpy2", "case": "rules_collect", "params": {"variant": "three_var_50", "p": 0}, "skipped": "gmpy2 is bignum-only: no expression collector"}
+{"lib": "gmpy2", "case": "rules_together", "params": {"variant": "four_terms", "p": 0}, "skipped": "gmpy2 is bignum-only: no rational-function rewriting"}
+{"lib": "gmpy2", "case": "rules_refine", "params": {"variant": "pos", "p": 0}, "skipped": "gmpy2 is bignum-only: no assumptions/refine layer"}
+{"lib": "gmpy2", "case": "rules_refine", "params": {"variant": "neg_x", "p": 0}, "skipped": "gmpy2 is bignum-only: no assumptions/refine layer"}
+{"lib": "gmpy2", "case": "rules_refine", "params": {"variant": "neg_y", "p": 0}, "skipped": "gmpy2 is bignum-only: no assumptions/refine layer"}
+{"lib": "gmpy2", "case": "solve_poly_system", "params": {"variant": "katsura3"}, "skipped": "gmpy2 is bignum-only: no polynomial-system solver"}
+{"lib": "gmpy2", "case": "solve_poly_system", "params": {"variant": "circle_hyperbola"}, "skipped": "gmpy2 is bignum-only: no polynomial-system solver"}
+{"lib": "gmpy2", "case": "simplify_fast_10k", "params": {"variant": "splitmix64_d6"}, "skipped": "gmpy2 is bignum-only: no expression simplifier"}
+{"lib": "gmpy2", "case": "calc_series", "params": {"variant": "exp_sin_12"}, "skipped": "gmpy2 is bignum-only: no symbolic calculus API"}
+{"lib": "gmpy2", "case": "calc_series", "params": {"variant": "tan_16"}, "skipped": "gmpy2 is bignum-only: no symbolic calculus API"}
+{"lib": "gmpy2", "case": "calc_series", "params": {"variant": "inv_sin_laurent_12"}, "skipped": "gmpy2 is bignum-only: no symbolic calculus API"}
+{"lib": "gmpy2", "case": "calc_series", "params": {"variant": "log_cos_12"}, "skipped": "gmpy2 is bignum-only: no symbolic calculus API"}
+{"lib": "gmpy2", "case": "calc_series", "params": {"variant": "sqrt_1_plus_sin_10"}, "skipped": "gmpy2 is bignum-only: no symbolic calculus API"}
+{"lib": "gmpy2", "case": "calc_series", "params": {"variant": "symbolic_param_8"}, "skipped": "gmpy2 is bignum-only: no symbolic calculus API"}
+{"lib": "gmpy2", "case": "calc_limit", "params": {"variant": "sin_over_x"}, "skipped": "gmpy2 is bignum-only: no symbolic calculus API"}
+{"lib": "gmpy2", "case": "calc_limit", "params": {"variant": "tan_minus_sin"}, "skipped": "gmpy2 is bignum-only: no symbolic calculus API"}
+{"lib": "gmpy2", "case": "calc_limit", "params": {"variant": "euler_e"}, "skipped": "gmpy2 is bignum-only: no symbolic calculus API"}
+{"lib": "gmpy2", "case": "calc_limit", "params": {"variant": "gruntz_exp_ratio"}, "skipped": "gmpy2 is bignum-only: no symbolic calculus API"}
+{"lib": "gmpy2", "case": "calc_limit", "params": {"variant": "x_log_x"}, "skipped": "gmpy2 is bignum-only: no symbolic calculus API"}
+{"lib": "gmpy2", "case": "calc_integrate", "params": {"variant": "rational_x4"}, "skipped": "gmpy2 is bignum-only: no symbolic calculus API"}
+{"lib": "gmpy2", "case": "calc_integrate", "params": {"variant": "rational_hermite"}, "skipped": "gmpy2 is bignum-only: no symbolic calculus API"}
+{"lib": "gmpy2", "case": "calc_integrate", "params": {"variant": "ibp_x2_sin"}, "skipped": "gmpy2 is bignum-only: no symbolic calculus API"}
+{"lib": "gmpy2", "case": "calc_integrate", "params": {"variant": "ibp_exp_cos"}, "skipped": "gmpy2 is bignum-only: no symbolic calculus API"}
+{"lib": "gmpy2", "case": "calc_integrate", "params": {"variant": "def_improper_atan"}, "skipped": "gmpy2 is bignum-only: no symbolic calculus API"}
+{"lib": "gmpy2", "case": "calc_sum", "params": {"variant": "poly_k3"}, "skipped": "gmpy2 is bignum-only: no symbolic calculus API"}
+{"lib": "gmpy2", "case": "calc_sum", "params": {"variant": "gosper_telescope"}, "skipped": "gmpy2 is bignum-only: no symbolic calculus API"}
+{"lib": "gmpy2", "case": "calc_sum", "params": {"variant": "gosper_k_2k"}, "skipped": "gmpy2 is bignum-only: no symbolic calculus API"}
+{"lib": "gmpy2", "case": "groebner_fp", "params": {"variant": "katsura4_fp", "p": 998244353}, "skipped": "gmpy2 has no exact Gr\u00f6bner/symbolic-matrix/integer-normal-form API in this harness"}
+{"lib": "gmpy2", "case": "groebner_fp", "params": {"variant": "cyclic4_fp", "p": 998244353}, "skipped": "gmpy2 has no exact Gr\u00f6bner/symbolic-matrix/integer-normal-form API in this harness"}
+{"lib": "gmpy2", "case": "groebner_fp", "params": {"variant": "katsura5_fp", "p": 998244353}, "skipped": "gmpy2 has no exact Gr\u00f6bner/symbolic-matrix/integer-normal-form API in this harness"}
+{"lib": "gmpy2", "case": "groebner_q", "params": {"variant": "katsura3_q"}, "skipped": "gmpy2 has no exact Gr\u00f6bner/symbolic-matrix/integer-normal-form API in this harness"}
+{"lib": "gmpy2", "case": "groebner_q", "params": {"variant": "cyclic4_q"}, "skipped": "gmpy2 has no exact Gr\u00f6bner/symbolic-matrix/integer-normal-form API in this harness"}
+{"lib": "gmpy2", "case": "groebner_q", "params": {"variant": "katsura4_q"}, "skipped": "gmpy2 has no exact Gr\u00f6bner/symbolic-matrix/integer-normal-form API in this harness"}
+{"lib": "gmpy2", "case": "sym_matrix", "params": {"variant": "det_4x4"}, "skipped": "gmpy2 has no exact Gr\u00f6bner/symbolic-matrix/integer-normal-form API in this harness"}
+{"lib": "gmpy2", "case": "sym_matrix", "params": {"variant": "solve_4x4"}, "skipped": "gmpy2 has no exact Gr\u00f6bner/symbolic-matrix/integer-normal-form API in this harness"}
+{"lib": "gmpy2", "case": "sym_matrix", "params": {"variant": "charpoly_4x4"}, "skipped": "gmpy2 has no exact Gr\u00f6bner/symbolic-matrix/integer-normal-form API in this harness"}
+{"lib": "gmpy2", "case": "int_forms", "params": {"variant": "hnf_8x8"}, "skipped": "gmpy2 has no exact Gr\u00f6bner/symbolic-matrix/integer-normal-form API in this harness"}
+{"lib": "gmpy2", "case": "int_forms", "params": {"variant": "snf_6x6"}, "skipped": "gmpy2 has no exact Gr\u00f6bner/symbolic-matrix/integer-normal-form API in this harness"}
+{"lib": "gmpy2", "case": "int_forms", "params": {"variant": "lll_10x10"}, "skipped": "gmpy2 has no exact Gr\u00f6bner/symbolic-matrix/integer-normal-form API in this harness"}

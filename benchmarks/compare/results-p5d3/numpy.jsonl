@@ -1,0 +1,74 @@
+{"lib": "numpy", "case": "jit_eval_medium", "params": {"phase": "compile", "tier": "cpu"}, "reps": 5, "min_ms": 6.080212, "median_ms": 7.343662, "max_ms": 14.864965, "checksum": "instrs=na;slots=na;backend=sympy-lambdify-numpy", "note": "SymPy lambdify(modules='numpy') + NumPy"}
+{"lib": "numpy", "case": "jit_eval_medium", "params": {"phase": "eval", "n_pts": 1024, "tier": "cpu"}, "reps": 20, "min_ms": 0.106418, "median_ms": 0.117153, "max_ms": 0.91386, "checksum": "s=1.682834098755e+04;v0=1.308610096114e+01;vlast=1.658757990122e+01", "note": "NumPy vectorized lambdify evaluation"}
+{"lib": "numpy", "case": "jit_eval_medium", "params": {"phase": "eval", "n_pts": 65536, "tier": "cpu"}, "reps": 10, "min_ms": 4.855012, "median_ms": 5.169608, "max_ms": 6.220362, "checksum": "s=1.082855915118e+06;v0=1.308610096114e+01;vlast=1.649099809897e+01", "note": "NumPy vectorized lambdify evaluation"}
+{"lib": "numpy", "case": "jit_eval_medium", "params": {"phase": "eval", "n_pts": 1000000, "tier": "cpu"}, "reps": 3, "min_ms": 109.826244, "median_ms": 113.453644, "max_ms": 122.536189, "checksum": "s=1.652434704709e+07;v0=1.308610096114e+01;vlast=1.697486552499e+01", "note": "NumPy vectorized lambdify evaluation"}
+{"lib": "numpy", "case": "jit_eval_large_dag", "params": {"phase": "compile", "variant": "default"}, "reps": 3, "min_ms": 23.601909, "median_ms": 27.134247, "max_ms": 27.605849, "checksum": "instrs=na;slots=na;backend=sympy-lambdify-numpy", "note": "SymPy lambdify(modules='numpy') of the shared-pair DAG"}
+{"lib": "numpy", "case": "jit_eval_large_dag", "params": {"phase": "eval", "n_pts": 65536, "tier": "cpu"}, "reps": 5, "min_ms": 64.783617, "median_ms": 65.54993, "max_ms": 69.334231, "checksum": "s=1.503026712991e+09;v0=1.608679487000e+04;vlast=2.226190058142e+04", "note": "NumPy vectorized lambdify on ~1,000 ops"}
+{"lib": "numpy", "case": "jit_bode_50stage", "params": {"phase": "solve", "nodes": 50}, "reps": 3, "min_ms": 673.814924, "median_ms": 840.540123, "max_ms": 851.521893, "checksum": "num_terms=1;den_terms=51;primes=na", "note": "SymPy tridiagonal determinant recurrence"}
+{"lib": "numpy", "case": "jit_bode_50stage", "params": {"phase": "sweep", "n_freq": 100000}, "reps": 5, "min_ms": 3.871112, "median_ms": 4.496836, "max_ms": 4.705524, "checksum": "re0=-2.216374596955e-04;im0=-1.226214468965e-04;rem=-1.074864926178e-115;imm=-5.846603375242e-116;rel=-1.233123506333e-290;iml=-1.942951260672e-294;magsum=3.160004592829e-01", "note": "NumPy np.polyval over complex128 (Horner)"}
+{"lib": "numpy", "case": "jit_bode_50stage", "params": {"phase": "end2end", "n_freq": 100000}, "reps": 1, "min_ms": 59.781791, "median_ms": 59.781791, "max_ms": 59.781791, "checksum": "re0=-2.216374596955e-04;im0=-1.226214468965e-04;rem=-1.074864926178e-115;imm=-5.846603375242e-116;rel=-1.233123506333e-290;iml=-1.942951260672e-294;magsum=3.160004592829e-01", "note": "SymPy recurrence + NumPy np.polyval"}
+{"lib": "numpy", "case": "numerical_roots", "params": {"variant": "deg10", "p": 0}, "reps": 5, "min_ms": 0.032911, "median_ms": 0.039554, "max_ms": 0.083235, "checksum": "n=10;sre=3;sabs=8.85063869001;sim=0;sabsim=9.85322989648;maxres=4.12313813155e-13", "note": "NumPy np.roots (companion eigenvalues); maxres in double"}
+{"lib": "numpy", "case": "numerical_roots", "params": {"variant": "deg20", "p": 0}, "reps": 5, "min_ms": 0.086511, "median_ms": 0.09149, "max_ms": 0.103914, "checksum": "n=20;sre=2.47024622979e-15;sabs=16.7646646949;sim=0;sabsim=16.7646646949;maxres=6.18874764768e-08", "note": "NumPy np.roots (companion eigenvalues); maxres in double; the catalog's <1e-10 gate is unreachable in f64 on this fixture (p'(sqrt5)~3.2e6)"}
+{"lib": "numpy", "case": "factor_fp", "params": {"variant": "deg20_p998244353", "p": 998244353}, "skipped": "NumPy has no exact polynomial factorisation over GF(p)"}
+{"lib": "numpy", "case": "factor_fp", "params": {"variant": "deg40_p998244353", "p": 998244353}, "skipped": "NumPy has no exact polynomial factorisation over GF(p)"}
+{"lib": "numpy", "case": "factor_fp", "params": {"variant": "deg20_p65537", "p": 65537}, "skipped": "NumPy has no exact polynomial factorisation over GF(p)"}
+{"lib": "numpy", "case": "factor_fp", "params": {"variant": "deg40_p65537", "p": 65537}, "skipped": "NumPy has no exact polynomial factorisation over GF(p)"}
+{"lib": "numpy", "case": "factor_z", "params": {"variant": "cyclotomic_24", "p": 0}, "skipped": "NumPy has no exact polynomial factorisation over Z"}
+{"lib": "numpy", "case": "factor_z", "params": {"variant": "non_monic_prod", "p": 0}, "skipped": "NumPy has no exact polynomial factorisation over Z"}
+{"lib": "numpy", "case": "factor_z", "params": {"variant": "swinnerton_dyer_s3", "p": 0}, "skipped": "NumPy has no exact polynomial factorisation over Z"}
+{"lib": "numpy", "case": "factor_z", "params": {"variant": "swinnerton_dyer_s4", "p": 0}, "skipped": "NumPy has no exact polynomial factorisation over Z"}
+{"lib": "numpy", "case": "factor_mpoly", "params": {"variant": "bivar_deg6", "p": 0}, "skipped": "NumPy has no exact multivariate polynomial factorisation"}
+{"lib": "numpy", "case": "factor_mpoly", "params": {"variant": "trivar_lcc", "p": 0}, "skipped": "NumPy has no exact multivariate polynomial factorisation"}
+{"lib": "numpy", "case": "resultant_z", "params": {"variant": "univar_deg8", "p": 0}, "skipped": "NumPy has no exact polynomial resultant (floating-point linear algebra cannot produce the exact integer checksum)"}
+{"lib": "numpy", "case": "resultant_z", "params": {"variant": "bivar_deg5", "p": 0}, "skipped": "NumPy has no exact polynomial resultant (floating-point linear algebra cannot produce the exact integer checksum)"}
+{"lib": "numpy", "case": "discriminant_z", "params": {"variant": "deg6", "p": 0}, "skipped": "NumPy has no exact polynomial discriminant"}
+{"lib": "numpy", "case": "discriminant_z", "params": {"variant": "deg8", "p": 0}, "skipped": "NumPy has no exact polynomial discriminant"}
+{"lib": "numpy", "case": "isolate_real_roots", "params": {"variant": "wilkinson_8", "p": 0}, "skipped": "NumPy has no isolating real-root API (np.roots returns approximate complex roots without intervals)"}
+{"lib": "numpy", "case": "isolate_real_roots", "params": {"variant": "quintic", "p": 0}, "skipped": "NumPy has no isolating real-root API (np.roots returns approximate complex roots without intervals)"}
+{"lib": "numpy", "case": "isolate_real_roots", "params": {"variant": "deg12_mixed", "p": 0}, "skipped": "NumPy has no isolating real-root API (np.roots returns approximate complex roots without intervals)"}
+{"lib": "numpy", "case": "solve_poly_higher", "params": {"variant": "cubic", "p": 0}, "skipped": "NumPy has no symbolic solver (np.roots is numeric only)"}
+{"lib": "numpy", "case": "solve_poly_higher", "params": {"variant": "quartic_factorable", "p": 0}, "skipped": "NumPy has no symbolic solver (np.roots is numeric only)"}
+{"lib": "numpy", "case": "solve_poly_higher", "params": {"variant": "quartic_irreducible", "p": 0}, "skipped": "NumPy has no symbolic solver (np.roots is numeric only)"}
+{"lib": "numpy", "case": "solve_inequality", "params": {"variant": "quad_x2_lt_4", "p": 0}, "skipped": "NumPy has no inequality/set solver"}
+{"lib": "numpy", "case": "solve_inequality", "params": {"variant": "product", "p": 0}, "skipped": "NumPy has no inequality/set solver"}
+{"lib": "numpy", "case": "solve_inequality", "params": {"variant": "quintic", "p": 0}, "skipped": "NumPy has no inequality/set solver"}
+{"lib": "numpy", "case": "rules_factor_expr", "params": {"variant": "x12_minus_1", "p": 0}, "skipped": "NumPy has no expression factor()"}
+{"lib": "numpy", "case": "rules_factor_expr", "params": {"variant": "xy_squared_diff", "p": 0}, "skipped": "NumPy has no expression factor()"}
+{"lib": "numpy", "case": "rules_apart", "params": {"variant": "a1", "p": 0}, "skipped": "NumPy has no partial-fraction API"}
+{"lib": "numpy", "case": "rules_apart", "params": {"variant": "a2", "p": 0}, "skipped": "NumPy has no partial-fraction API"}
+{"lib": "numpy", "case": "rules_collect", "params": {"variant": "three_var_50", "p": 0}, "skipped": "NumPy has no expression collector"}
+{"lib": "numpy", "case": "rules_together", "params": {"variant": "four_terms", "p": 0}, "skipped": "NumPy has no rational-function rewriting API"}
+{"lib": "numpy", "case": "rules_refine", "params": {"variant": "pos", "p": 0}, "skipped": "NumPy has no assumptions/refine layer"}
+{"lib": "numpy", "case": "rules_refine", "params": {"variant": "neg_x", "p": 0}, "skipped": "NumPy has no assumptions/refine layer"}
+{"lib": "numpy", "case": "rules_refine", "params": {"variant": "neg_y", "p": 0}, "skipped": "NumPy has no assumptions/refine layer"}
+{"lib": "numpy", "case": "calc_series", "params": {"variant": "exp_sin_12"}, "skipped": "NumPy has no symbolic calculus API"}
+{"lib": "numpy", "case": "calc_series", "params": {"variant": "tan_16"}, "skipped": "NumPy has no symbolic calculus API"}
+{"lib": "numpy", "case": "calc_series", "params": {"variant": "inv_sin_laurent_12"}, "skipped": "NumPy has no symbolic calculus API"}
+{"lib": "numpy", "case": "calc_series", "params": {"variant": "log_cos_12"}, "skipped": "NumPy has no symbolic calculus API"}
+{"lib": "numpy", "case": "calc_series", "params": {"variant": "sqrt_1_plus_sin_10"}, "skipped": "NumPy has no symbolic calculus API"}
+{"lib": "numpy", "case": "calc_series", "params": {"variant": "symbolic_param_8"}, "skipped": "NumPy has no symbolic calculus API"}
+{"lib": "numpy", "case": "calc_limit", "params": {"variant": "sin_over_x"}, "skipped": "NumPy has no symbolic calculus API"}
+{"lib": "numpy", "case": "calc_limit", "params": {"variant": "tan_minus_sin"}, "skipped": "NumPy has no symbolic calculus API"}
+{"lib": "numpy", "case": "calc_limit", "params": {"variant": "euler_e"}, "skipped": "NumPy has no symbolic calculus API"}
+{"lib": "numpy", "case": "calc_limit", "params": {"variant": "gruntz_exp_ratio"}, "skipped": "NumPy has no symbolic calculus API"}
+{"lib": "numpy", "case": "calc_limit", "params": {"variant": "x_log_x"}, "skipped": "NumPy has no symbolic calculus API"}
+{"lib": "numpy", "case": "calc_integrate", "params": {"variant": "rational_x4"}, "skipped": "NumPy has no symbolic calculus API"}
+{"lib": "numpy", "case": "calc_integrate", "params": {"variant": "rational_hermite"}, "skipped": "NumPy has no symbolic calculus API"}
+{"lib": "numpy", "case": "calc_integrate", "params": {"variant": "ibp_x2_sin"}, "skipped": "NumPy has no symbolic calculus API"}
+{"lib": "numpy", "case": "calc_integrate", "params": {"variant": "ibp_exp_cos"}, "skipped": "NumPy has no symbolic calculus API"}
+{"lib": "numpy", "case": "calc_integrate", "params": {"variant": "def_improper_atan"}, "skipped": "NumPy has no symbolic calculus API"}
+{"lib": "numpy", "case": "calc_sum", "params": {"variant": "poly_k3"}, "skipped": "NumPy has no symbolic calculus API"}
+{"lib": "numpy", "case": "calc_sum", "params": {"variant": "gosper_telescope"}, "skipped": "NumPy has no symbolic calculus API"}
+{"lib": "numpy", "case": "calc_sum", "params": {"variant": "gosper_k_2k"}, "skipped": "NumPy has no symbolic calculus API"}
+{"lib": "numpy", "case": "groebner_fp", "params": {"variant": "katsura4_fp", "p": 998244353}, "skipped": "numpy has no exact Gr\u00f6bner/symbolic-matrix/integer-normal-form API in this harness"}
+{"lib": "numpy", "case": "groebner_fp", "params": {"variant": "cyclic4_fp", "p": 998244353}, "skipped": "numpy has no exact Gr\u00f6bner/symbolic-matrix/integer-normal-form API in this harness"}
+{"lib": "numpy", "case": "groebner_fp", "params": {"variant": "katsura5_fp", "p": 998244353}, "skipped": "numpy has no exact Gr\u00f6bner/symbolic-matrix/integer-normal-form API in this harness"}
+{"lib": "numpy", "case": "groebner_q", "params": {"variant": "katsura3_q"}, "skipped": "numpy has no exact Gr\u00f6bner/symbolic-matrix/integer-normal-form API in this harness"}
+{"lib": "numpy", "case": "groebner_q", "params": {"variant": "cyclic4_q"}, "skipped": "numpy has no exact Gr\u00f6bner/symbolic-matrix/integer-normal-form API in this harness"}
+{"lib": "numpy", "case": "groebner_q", "params": {"variant": "katsura4_q"}, "skipped": "numpy has no exact Gr\u00f6bner/symbolic-matrix/integer-normal-form API in this harness"}
+{"lib": "numpy", "case": "sym_matrix", "params": {"variant": "det_4x4"}, "skipped": "numpy has no exact Gr\u00f6bner/symbolic-matrix/integer-normal-form API in this harness"}
+{"lib": "numpy", "case": "sym_matrix", "params": {"variant": "solve_4x4"}, "skipped": "numpy has no exact Gr\u00f6bner/symbolic-matrix/integer-normal-form API in this harness"}
+{"lib": "numpy", "case": "sym_matrix", "params": {"variant": "charpoly_4x4"}, "skipped": "numpy has no exact Gr\u00f6bner/symbolic-matrix/integer-normal-form API in this harness"}
+{"lib": "numpy", "case": "int_forms", "params": {"variant": "hnf_8x8"}, "skipped": "numpy has no exact Gr\u00f6bner/symbolic-matrix/integer-normal-form API in this harness"}
+{"lib": "numpy", "case": "int_forms", "params": {"variant": "snf_6x6"}, "skipped": "numpy has no exact Gr\u00f6bner/symbolic-matrix/integer-normal-form API in this harness"}
+{"lib": "numpy", "case": "int_forms", "params": {"variant": "lll_10x10"}, "skipped": "numpy has no exact Gr\u00f6bner/symbolic-matrix/integer-normal-form API in this harness"}

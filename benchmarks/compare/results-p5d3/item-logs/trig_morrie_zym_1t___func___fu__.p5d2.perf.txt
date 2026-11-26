@@ -1,0 +1,11 @@
+
+ Performance counter stats for '/tmp/zym-baseline/target/release/examples/cross_bench --only-case trig_morrie --only-param {"func":"fu"} --tag zym-1t':
+
+          67405667      instructions                                                          
+
+       0.007656371 seconds time elapsed
+
+       0.007769000 seconds user
+       0.000000000 seconds sys
+
+

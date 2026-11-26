@@ -950,6 +950,7 @@ mod tests {
 
     #[test]
     fn benchmark_fixture_window_shrinks_from_five_to_four() {
+        let _guard = lock();
         // The `gcd_zp` medium fixture: gamma = gcd(lc_z a, lc_z b) has degree 1
         // in `x`, both operands have `x`-degree 3, and the gcd itself has
         // `x`-degree 2 (the probe's bound), so the interpolation window is

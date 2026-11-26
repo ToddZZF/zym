@@ -118,6 +118,11 @@ INFO_KEYS = {
     "ops", "instrs", "slots", "primes", "inputs", "outputs", "backend",
 }
 
+# Leak-audit arena counters are cumulative process readings; compare each
+# before/after pair by its per-case delta (the leak gate's metric), exactly as
+# verify_p5ab.py does.
+ARENA_DELTA_PAIRS = (("base_big", "base_big_after"), ("scratch_big", "scratch_big_after"))
+
 # id, case, params selector, reference tag ("none" for absolute-only),
 # zym-side tag, mode ("ratio" or "absolute"), target.
 GATES: list[dict[str, Any]] = [
@@ -485,6 +490,18 @@ def floats_equal(a: float, b: float, tolerance: float,
 def compare_checksums(base: dict[str, str],
                       ref: dict[str, str]) -> list[str]:
     failures: list[str] = []
+    arena_keys: set[str] = set()
+    for before_key, after_key in ARENA_DELTA_PAIRS:
+        if {before_key, after_key} <= set(base) and {before_key, after_key} <= set(ref):
+            arena_keys.update((before_key, after_key))
+            da = parse_int(base[after_key])
+            db = parse_int(base[before_key])
+            ra = parse_int(ref[after_key])
+            rb = parse_int(ref[before_key])
+            if None in (da, db, ra, rb):
+                failures.append(f"{before_key}_delta: non-integer pair")
+            elif da - db != ra - rb:
+                failures.append(f"{before_key}_delta: {da - db} != {ra - rb}")
     for key in sorted(set(base) - set(ref)):
         if classify_key(key) == "info":
             continue
@@ -494,6 +511,8 @@ def compare_checksums(base: dict[str, str],
             continue
         failures.append(f"{key}: missing from zym")
     for key in sorted(set(base) & set(ref)):
+        if key in arena_keys:
+            continue
         kind = classify_key(key)
         if kind == "info":
             continue

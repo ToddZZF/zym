@@ -692,10 +692,9 @@ fn cyclic4_fp_matches_q_structure() {
     assert_eq!(gb, f4);
 }
 
-#[test]
-fn f4_matches_buchberger_on_katsura4() {
+fn f4_matches_buchberger_on_katsura(n: usize) {
     let field = FpField::new(P);
-    let gens: Vec<_> = katsura(4, MonomialOrder::GRevLex)
+    let gens: Vec<_> = katsura(n, MonomialOrder::GRevLex)
         .iter()
         .map(|p| {
             Poly::from_terms(
@@ -718,6 +717,16 @@ fn f4_matches_buchberger_on_katsura4() {
     let f = groebner_basis_f4_fp(&gens);
     assert_eq!(b, f);
     assert_reduced_basis(&f);
+}
+
+#[test]
+fn f4_matches_buchberger_on_katsura4() {
+    f4_matches_buchberger_on_katsura(4);
+}
+
+#[test]
+fn f4_matches_buchberger_on_katsura5() {
+    f4_matches_buchberger_on_katsura(5);
 }
 
 #[test]

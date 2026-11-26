@@ -16,27 +16,20 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 
 use foldhash::fast::FixedState;
-use hashbrown::{HashMap, HashSet};
+use hashbrown::HashSet;
 
 type FastSet<T> = HashSet<T, FixedState>;
-type FastMap<K, V> = HashMap<K, V, FixedState>;
 
 #[inline]
 fn fast_set<T>() -> FastSet<T> {
     FastSet::with_hasher(FixedState::default())
 }
 
-#[inline]
-fn fast_map_with_capacity<K, V>(cap: usize) -> FastMap<K, V> {
-    FastMap::with_capacity_and_hasher(cap, FixedState::default())
-}
-
 /// Word-sized modular arithmetic for `p < 2^32`.
 ///
 /// `a * b < 2^64` there, so one Barrett fold ([`Mod::reduce`]) replaces the
-/// `__umodti3` 128-bit remainder the inner loops used to pay per entry;
-/// [`Mod::mul_shoup`] then reuses the precomputed quotient for a fixed
-/// multiplier.
+/// `__umodti3` 128-bit remainder the scalar sparse loops used to pay per
+/// entry. The packed C/D blocks use [`Mont`] instead.
 #[derive(Clone, Copy)]
 pub(crate) struct Mod {
     pub(crate) p: u64,
@@ -74,12 +67,6 @@ impl Mod {
         self.reduce(a * b)
     }
 
-    /// `floor(w * 2^64 / p)` for [`Mod::mul_shoup`].
-    #[inline]
-    fn precomp(self, w: u64) -> u64 {
-        (((w as u128) << 64) / (self.p as u128)) as u64
-    }
-
     /// Modular exponentiation over [`Mod::mul`] (no 128-bit remainder).
     #[inline]
     pub(crate) fn pow(self, mut base: u64, mut exp: u64) -> u64 {
@@ -100,19 +87,175 @@ impl Mod {
         debug_assert!(a != 0);
         self.pow(a, self.p - 2)
     }
+}
 
-    /// Shoup multiplication by a fixed `w`; one 128x64 multiply for the
-    /// quotient estimate plus the exact product, no division.
-    #[inline(always)]
-    fn mul_shoup(self, x: u64, w: u64, w_precomp: u64) -> u64 {
-        debug_assert!(x < self.p && w < self.p);
-        let q = ((w_precomp as u128) * (x as u128)) >> 64;
-        let prod = (w as u128) * (x as u128);
-        let mut r = prod - q * (self.p as u128);
-        if r >= self.p as u128 {
-            r -= self.p as u128;
+/// Montgomery arithmetic with `R = 2^32` for the packed `u32` dense rows.
+///
+/// Values in the C/D blocks live in the Montgomery domain (`x * R mod p`), so
+/// an AXPY `dst -= f * src` is one Montgomery multiply per entry and the
+/// vector kernel needs only 32x32->64 products (`vpmuludq`). The domain is
+/// internal: reducers are converted once when their dense row is built and D
+/// rows are converted back when they become sparse basis terms.
+#[derive(Clone, Copy, Debug)]
+struct Mont {
+    p: u32,
+    /// `-p^{-1} mod 2^32`.
+    nprime: u32,
+    /// `2^64 mod p` (the Montgomery form of one).
+    r2: u32,
+}
+
+impl Mont {
+    fn new(p: u64) -> Option<Self> {
+        // `p < 2^31` keeps `a*b + m*p < 2^64` in the vector kernel without an
+        // extra carry step; larger odd moduli use the scalar Shoup path.
+        if p < 3 || p >= (1u64 << 31) || p & 1 == 0 {
+            return None;
         }
-        r as u64
+        let p32 = p as u32;
+        // Newton iteration: p * inv == 1 (mod 2^32).
+        let mut inv = p32;
+        for _ in 0..5 {
+            inv = inv.wrapping_mul(2u32.wrapping_sub(p32.wrapping_mul(inv)));
+        }
+        Some(Self {
+            p: p32,
+            nprime: inv.wrapping_neg(),
+            r2: ((1u128 << 64) % (p as u128)) as u32,
+        })
+    }
+
+    /// `a * b * R^{-1} mod p` for `a, b < p`.
+    #[inline(always)]
+    fn mul(self, a: u32, b: u32) -> u32 {
+        let t = (a as u64) * (b as u64);
+        let m = (t as u32).wrapping_mul(self.nprime);
+        // t + m*p is divisible by 2^32; split it without overflowing u64.
+        let mp = (m as u64) * (self.p as u64);
+        let carry = ((t as u32) != 0) as u64;
+        let u = ((t >> 32) + (mp >> 32) + carry) as u32;
+        if u >= self.p {
+            u - self.p
+        } else {
+            u
+        }
+    }
+
+    #[inline(always)]
+    fn to_domain(self, x: u32) -> u32 {
+        self.mul(x, self.r2)
+    }
+
+    #[inline(always)]
+    fn from_domain(self, x: u32) -> u32 {
+        self.mul(x, 1)
+    }
+}
+
+/// Scalar `dst -= f * src` in the Montgomery domain (`f` is Montgomery too).
+fn mont_axpy_scalar(dst: &mut [u32], src: &[u32], f: u32, mont: &Mont) {
+    debug_assert_eq!(dst.len(), src.len());
+    let p = mont.p;
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        let sub = mont.mul(s, f);
+        *d = if *d >= sub { *d - sub } else { *d + p - sub };
+    }
+}
+
+/// `dst -= f * src` with `R = 2^32` Montgomery multiplication, eight `u32`
+/// lanes per iteration. Correct for `p < 2^31`, where `a*b + m*p < 2^64`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn mont_axpy_avx2(dst: &mut [u32], src: &[u32], f: u32, mont: &Mont) {
+    use std::arch::x86_64::*;
+    debug_assert_eq!(dst.len(), src.len());
+    let p = mont.p;
+    let nprime = mont.nprime;
+    let mask32 = _mm256_set1_epi64x(0xffff_ffff);
+    let vp = _mm256_set1_epi64x(p as i64);
+    let vf = _mm256_set1_epi64x(f as i64);
+    let vnp = _mm256_set1_epi64x(nprime as i64);
+    let zero = _mm256_setzero_si256();
+    let one = _mm256_set1_epi64x(1);
+    let mut i = 0usize;
+    while i + 8 <= dst.len() {
+        let d8 = _mm256_loadu_si256(dst.as_ptr().add(i) as *const __m256i);
+        let s8 = _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i);
+        // Even lanes (u32 indices i, i+2, i+4, i+6).
+        let te = _mm256_mul_epu32(s8, vf);
+        let me = _mm256_and_si256(_mm256_mul_epu32(te, vnp), mask32);
+        let se = _mm256_add_epi64(te, _mm256_mul_epu32(me, vp));
+        let ue = _mm256_srli_epi64(se, 32);
+        let ge = _mm256_cmpgt_epi64(ue, _mm256_sub_epi64(vp, one));
+        let re = _mm256_sub_epi64(ue, _mm256_and_si256(ge, vp));
+        // Odd lanes (u32 indices i+1, i+3, i+5, i+7).
+        let so8 = _mm256_srli_epi64(s8, 32);
+        let to = _mm256_mul_epu32(so8, vf);
+        let mo = _mm256_and_si256(_mm256_mul_epu32(to, vnp), mask32);
+        let so = _mm256_add_epi64(to, _mm256_mul_epu32(mo, vp));
+        let uo = _mm256_srli_epi64(so, 32);
+        let go = _mm256_cmpgt_epi64(uo, _mm256_sub_epi64(vp, one));
+        let ro = _mm256_sub_epi64(uo, _mm256_and_si256(go, vp));
+        // dst - r mod p, lane-wise, then repack even|odd<<32.
+        let de = _mm256_and_si256(d8, mask32);
+        let dd = _mm256_sub_epi64(de, re);
+        let dn = _mm256_cmpgt_epi64(zero, dd);
+        let de = _mm256_add_epi64(dd, _mm256_and_si256(dn, vp));
+        let do_ = _mm256_srli_epi64(d8, 32);
+        let dd2 = _mm256_sub_epi64(do_, ro);
+        let dn2 = _mm256_cmpgt_epi64(zero, dd2);
+        let dof = _mm256_add_epi64(dd2, _mm256_and_si256(dn2, vp));
+        let out = _mm256_or_si256(de, _mm256_slli_epi64(dof, 32));
+        _mm256_storeu_si256(dst.as_mut_ptr().add(i) as *mut __m256i, out);
+        i += 8;
+    }
+    while i < dst.len() {
+        let sub = mont.mul(src[i], f);
+        dst[i] = if dst[i] >= sub {
+            dst[i] - sub
+        } else {
+            dst[i] + p - sub
+        };
+        i += 1;
+    }
+}
+
+fn avx2_available() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+#[inline]
+fn mont_axpy(dst: &mut [u32], src: &[u32], f: u32, mont: &Mont) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if avx2_available() {
+            // SAFETY: guarded by the runtime AVX2 feature test.
+            unsafe { mont_axpy_avx2(dst, src, f, mont) };
+            return;
+        }
+    }
+    mont_axpy_scalar(dst, src, f, mont);
+}
+
+/// `dst -= f * src` in the plain domain (used for `p == 2`, where the
+/// Montgomery radix is not invertible).
+fn plain_axpy(dst: &mut [u32], src: &[u32], f: u32, m: Mod) {
+    debug_assert_eq!(dst.len(), src.len());
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        let sub = m.mul(s as u64, f as u64) as u32;
+        *d = if *d >= sub {
+            *d - sub
+        } else {
+            *d + m.p as u32 - sub
+        };
     }
 }
 
@@ -635,6 +778,63 @@ impl FastPoly {
     }
 }
 
+/// Open-addressing `packed monomial -> column` index.
+///
+/// The C/D blocks build one of these per Macaulay batch; a flat probe table
+/// avoids the per-lookup hasher call and the indirection of `hashbrown` in
+/// this allocation-heavy inner loop.
+struct ColIndex {
+    shift: u32,
+    mask: usize,
+    keys: Vec<Mono>,
+    vals: Vec<u32>,
+    used: Vec<bool>,
+}
+
+impl ColIndex {
+    fn new(columns: &[Mono]) -> Self {
+        let cap = (columns.len() * 2).next_power_of_two().max(16);
+        let shift = 64 - cap.trailing_zeros();
+        let mask = cap - 1;
+        let mut out = Self {
+            shift,
+            mask,
+            keys: vec![0; cap],
+            vals: vec![0; cap],
+            used: vec![false; cap],
+        };
+        for (i, &m) in columns.iter().enumerate() {
+            let mut h = out.slot(m);
+            while out.used[h] {
+                h = (h + 1) & mask;
+            }
+            out.used[h] = true;
+            out.keys[h] = m;
+            out.vals[h] = i as u32;
+        }
+        out
+    }
+
+    #[inline(always)]
+    fn slot(&self, m: Mono) -> usize {
+        ((m.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> self.shift) as usize) & self.mask
+    }
+
+    #[inline(always)]
+    fn get(&self, m: Mono) -> Option<u32> {
+        let mut h = self.slot(m);
+        loop {
+            if !self.used[h] {
+                return None;
+            }
+            if self.keys[h] == m {
+                return Some(self.vals[h]);
+            }
+            h = (h + 1) & self.mask;
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FastPair {
     sugar: u64,
@@ -673,6 +873,8 @@ fn pair_key(i: usize, j: usize) -> (usize, usize) {
 struct FastF4 {
     ctx: MonoCtx,
     m: Mod,
+    /// Montgomery domain for the packed `u32` C/D blocks (`None` for p == 2).
+    mont: Option<Mont>,
     basis: Vec<FastPoly>,
     sugars: Vec<u64>,
     pending: BinaryHeap<Reverse<FastPair>>,
@@ -684,10 +886,47 @@ impl FastF4 {
         Self {
             ctx,
             m,
+            mont: Mont::new(m.p),
             basis: Vec::new(),
             sugars: Vec::new(),
             pending: BinaryHeap::new(),
             zero_pairs: fast_set(),
+        }
+    }
+
+    #[inline]
+    fn to_domain(&self, x: u32) -> u32 {
+        match self.mont {
+            Some(mont) => mont.to_domain(x),
+            None => x,
+        }
+    }
+
+    #[inline]
+    fn from_domain(&self, x: u32) -> u32 {
+        match self.mont {
+            Some(mont) => mont.from_domain(x),
+            None => x,
+        }
+    }
+
+    #[inline]
+    fn axpy(&self, dst: &mut [u32], src: &[u32], f: u32) {
+        match self.mont {
+            Some(mont) => mont_axpy(dst, src, f, &mont),
+            None => plain_axpy(dst, src, f, self.m),
+        }
+    }
+
+    /// Reciprocal of a domain pivot, in the same domain.
+    fn domain_inv(&self, value: u32) -> u32 {
+        match self.mont {
+            Some(mont) => {
+                let normal = mont.from_domain(value) as u64;
+                let inv = self.m.inv(normal) as u32;
+                mont.to_domain(inv)
+            }
+            None => self.m.inv(value as u64) as u32,
         }
     }
 
@@ -748,13 +987,73 @@ impl FastF4 {
         Some(())
     }
 
-    fn dense_row(&self, row: &FastPoly, col_of: &FastMap<Mono, usize>, nc: usize) -> Vec<u64> {
-        let mut v = vec![0u64; nc];
-        for t in row.terms.iter() {
-            let &c = col_of.get(&t.m).expect("column present");
-            v[c] = add_mod(v[c], t.c, self.m.p);
+    /// Dense Montgomery row, plus its first and last non-zero columns.
+    ///
+    /// Terms are sorted by the monomial order and the columns are sorted the
+    /// same way, so the first term lands on the smallest column index and the
+    /// last on the largest: both bounds come from the term list without a
+    /// whole-row scan. Coefficients are converted once as they are stored.
+    fn dense_row_domain(
+        &self,
+        row: &FastPoly,
+        col_of: &ColIndex,
+        nc: usize,
+    ) -> Option<(Vec<u32>, usize, usize)> {
+        if row.terms.is_empty() {
+            return None;
         }
-        v
+        let mut v = vec![0u32; nc];
+        let mut first = usize::MAX;
+        let mut last = 0usize;
+        for t in row.terms.iter() {
+            let c = col_of.get(t.m)? as usize;
+            v[c] = self.to_domain(t.c as u32);
+            if c < first {
+                first = c;
+            }
+            if c > last {
+                last = c;
+            }
+        }
+        Some((v, first, last))
+    }
+
+    /// Dense Montgomery row of `mq * basis[gi]`, built from the basis terms
+    /// directly so the sparse multiple is never materialised.
+    fn dense_basis_multiple_domain(
+        &self,
+        gi: usize,
+        mq: Mono,
+        col_of: &ColIndex,
+        nc: usize,
+    ) -> Option<(Vec<u32>, usize, usize)> {
+        let terms = &self.basis[gi].terms;
+        if terms.is_empty() {
+            return None;
+        }
+        let mut v = vec![0u32; nc];
+        let mut first = usize::MAX;
+        let mut last = 0usize;
+        for t in terms.iter() {
+            let mm = self.ctx.mul(t.m, mq)?;
+            let c = col_of.get(mm)? as usize;
+            v[c] = self.to_domain(t.c as u32);
+            if c < first {
+                first = c;
+            }
+            if c > last {
+                last = c;
+            }
+        }
+        Some((v, first, last))
+    }
+
+    #[inline]
+    fn domain_mul(&self, a: u32, b: u32) -> u32 {
+        match self.mont {
+            Some(mont) => mont.mul(a, b),
+            None => self.m.mul(a as u64, b as u64) as u32,
+        }
     }
 
     fn reduce_batch(&mut self, batch: &[FastPair]) -> Option<bool> {
@@ -787,59 +1086,64 @@ impl FastF4 {
                 }
             }
         }
-        let mut reducers: Vec<FastPoly> = Vec::new();
+        // Reducers are kept as `(basis index, monomial quotient)`: the dense
+        // row is built from the basis terms in one pass, skipping both the
+        // intermediate sparse multiple and its allocation.
+        let mut reducers: Vec<(usize, Mono)> = Vec::new();
         while let Some(mono) = queue.pop() {
             let mut chosen = None;
-            for g in self.basis.iter() {
+            for (gi, g) in self.basis.iter().enumerate() {
                 if let Some(lt) = g.lt() {
                     if self.ctx.divides(lt.m, mono) {
-                        chosen = Some(g);
+                        chosen = Some((gi, lt.m));
                         break;
                     }
                 }
             }
-            let Some(g) = chosen else { continue };
-            let lm = g.lt().expect("chosen non-zero").m;
+            let Some((gi, lm)) = chosen else { continue };
             let mq = self.ctx.quotient(mono, lm);
-            let row = g.mul_monomial(mq, 1, &self.ctx, self.m)?;
-            for t in row.terms.iter() {
-                if columns.insert(t.m) {
-                    queue.push(t.m);
+            for t in self.basis[gi].terms.iter() {
+                let mm = self.ctx.mul(t.m, mq)?;
+                if columns.insert(mm) {
+                    queue.push(mm);
                 }
             }
-            reducers.push(row);
+            reducers.push((gi, mq));
         }
         dbg_add(|s| &mut s.pre, t_pre);
 
         let t_build = dbg_now();
         let mut columns: Vec<Mono> = columns.into_iter().collect();
-        columns.sort_by(|a, b| self.ctx.cmp(*b, *a));
-        let nc = columns.len();
-        let mut col_of: FastMap<Mono, usize> = fast_map_with_capacity(nc);
-        for (i, &mo) in columns.iter().enumerate() {
-            col_of.insert(mo, i);
+        // GRevLex order is (degree, reverse packed byte order): the sort can
+        // use a key instead of the comparator closure at every probe.
+        match self.ctx.order {
+            MonomialOrder::GRevLex => {
+                columns.sort_unstable_by_key(|&m| (std::cmp::Reverse(self.ctx.degree(m)), m))
+            }
+            _ => columns.sort_by(|a, b| self.ctx.cmp(*b, *a)),
         }
+        let nc = columns.len();
+        // Flat open-addressing index: a packed-monomial hash + linear probe is
+        // around three times faster than a `HashMap` here, and the build stage
+        // is a quarter of the batch time.
+        let col_of = ColIndex::new(&columns);
 
-        // A: reducer rows, every pivot normalised to one. `pivot_last[c]` is
-        // the last non-zero column of the pivot row, so the C/D updates stop
-        // at the active span instead of sweeping all `nc` columns.
-        let mut reducer_pivots: Vec<Option<Vec<u64>>> = vec![None; nc];
+        // A: reducer rows, every pivot normalised to one and then converted to
+        // the Montgomery domain. `pivot_last[c]` is the last non-zero column
+        // of the pivot row, so the C/D updates stop at the active span.
+        let mut reducer_pivots: Vec<Option<Vec<u32>>> = vec![None; nc];
         let mut pivot_last: Vec<u32> = vec![0; nc];
         let mut pivot_cols: Vec<u32> = Vec::new();
-        for row in reducers.iter() {
-            let mut dense = self.dense_row(row, &col_of, nc);
-            let Some(pivot) = dense.iter().position(|&v| v != 0) else {
-                continue;
-            };
+        for &(gi, mq) in reducers.iter() {
+            let (mut dense, pivot, last) = self.dense_basis_multiple_domain(gi, mq, &col_of, nc)?;
             // Reducer rows are monic multiples of monic basis elements, so the
             // pivot is one and no inversion is needed.
-            if dense[pivot] != 1 {
-                let inv = self.m.inv(dense[pivot]);
+            if self.from_domain(dense[pivot]) != 1 {
+                let inv = self.domain_inv(dense[pivot]);
                 for v in dense[pivot..].iter_mut() {
-                    *v = self.m.mul(*v, inv);
+                    *v = self.domain_mul(*v, inv);
                 }
             }
-            let last = dense.iter().rposition(|&v| v != 0).unwrap_or(pivot);
             reducer_pivots[pivot] = Some(dense);
             pivot_last[pivot] = last as u32;
             pivot_cols.push(pivot as u32);
@@ -847,40 +1151,37 @@ impl FastF4 {
         pivot_cols.sort_unstable();
         dbg_add(|s| &mut s.build, t_build);
 
-        // B/C: clear every pivot column of the S rows using A, with Shoup
-        // multiplication for the row-constant factor and an active span.
+        // B/C: clear every pivot column of the S rows using A. The AXPY is a
+        // branchless Montgomery kernel (AVX2 on x86_64, scalar elsewhere).
         let t_c = dbg_now();
-        let mut d_rows: Vec<Vec<u64>> = Vec::with_capacity(s_rows.len());
+        let mut pending: Vec<(Vec<u32>, usize)> = Vec::with_capacity(s_rows.len());
         for row in s_rows.iter() {
-            let mut dense = self.dense_row(row, &col_of, nc);
-            let Some(first) = dense.iter().position(|&v| v != 0) else {
-                continue;
-            };
-            let mut last = dense.iter().rposition(|&v| v != 0).expect("non-zero row");
-            let start = pivot_cols.partition_point(|&c| (c as usize) < first);
-            for &c32 in &pivot_cols[start..] {
-                let c = c32 as usize;
-                if c > last {
-                    break;
-                }
-                let f = dense[c];
-                if f == 0 {
+            if let Some((dense, first, _last)) = self.dense_row_domain(row, &col_of, nc) {
+                pending.push((dense, first));
+            }
+        }
+        // Column-major: a reducer row is loaded once and applied to every S
+        // row (the row-major order re-read a 270 KB reducer set for each row).
+        // A reducer for column `c` has no terms in columns `< c`, so clearing
+        // pivot columns in increasing order is equivalent to the row-major
+        // sweep.
+        for &c32 in pivot_cols.iter() {
+            let c = c32 as usize;
+            let pr = reducer_pivots[c].as_ref().expect("pivot column");
+            let pl = pivot_last[c] as usize;
+            for (dense, first) in pending.iter_mut() {
+                if *first > c {
                     continue;
                 }
-                let pr = reducer_pivots[c].as_ref().expect("pivot column");
-                let f_shoup = self.m.precomp(f);
-                let pl = pivot_last[c] as usize;
-                for j in c..=pl {
-                    let v = pr[j];
-                    if v != 0 {
-                        dense[j] = sub_mod(dense[j], self.m.mul_shoup(v, f, f_shoup), self.m.p);
-                    }
-                }
-                if pl > last {
-                    last = pl;
+                let f = dense[c];
+                if f != 0 {
+                    self.axpy(&mut dense[c..=pl], &pr[c..=pl], f);
                 }
             }
-            if dense[first..=last].iter().any(|&v| v != 0) {
+        }
+        let mut d_rows: Vec<Vec<u32>> = Vec::with_capacity(pending.len());
+        for (dense, _) in pending {
+            if dense.iter().any(|&v| v != 0) {
                 d_rows.push(dense);
             }
         }
@@ -888,7 +1189,7 @@ impl FastF4 {
 
         // D: echelonise the non-pivot block.
         let t_d = dbg_now();
-        let mut pivots: Vec<Option<Vec<u64>>> = vec![None; nc];
+        let mut pivots: Vec<Option<Vec<u32>>> = vec![None; nc];
         let mut pivots_last: Vec<u32> = vec![0; nc];
         let mut additions: Vec<FastPoly> = Vec::new();
         for mut row in d_rows {
@@ -910,14 +1211,8 @@ impl FastF4 {
                 };
                 let f = row[c];
                 if f != 0 {
-                    let f_shoup = self.m.precomp(f);
                     let pl = pivots_last[c] as usize;
-                    for j in c..=pl {
-                        let v = pr[j];
-                        if v != 0 {
-                            row[j] = sub_mod(row[j], self.m.mul_shoup(v, f, f_shoup), self.m.p);
-                        }
-                    }
+                    self.axpy(&mut row[c..=pl], &pr[c..=pl], f);
                     if pl > last {
                         last = pl;
                     }
@@ -927,14 +1222,10 @@ impl FastF4 {
             let Some(pivot) = row.iter().position(|&v| v != 0) else {
                 continue;
             };
-            let inv = if row[pivot] == 1 {
-                1
-            } else {
-                self.m.inv(row[pivot])
-            };
-            if inv != 1 {
+            if self.from_domain(row[pivot]) != 1 {
+                let inv = self.domain_inv(row[pivot]);
                 for v in row[pivot..].iter_mut() {
-                    *v = self.m.mul(*v, inv);
+                    *v = self.domain_mul(*v, inv);
                 }
             }
             let lead = columns[pivot];
@@ -951,7 +1242,10 @@ impl FastF4 {
                 .iter()
                 .enumerate()
                 .filter(|&(_, &v)| v != 0)
-                .map(|(i, &c)| FTerm { m: columns[i], c })
+                .map(|(i, &c)| FTerm {
+                    m: columns[i],
+                    c: self.from_domain(c) as u64,
+                })
                 .collect();
             let last_nz = row.iter().rposition(|&v| v != 0).unwrap_or(pivot);
             pivots_last[pivot] = last_nz as u32;
@@ -1205,6 +1499,29 @@ mod tests {
                 };
                 assert_eq!(ctx.cmp(a, b), want, "n={n} a={a:x} b={b:x}");
             }
+        }
+    }
+
+    /// The keyed GRevLex column sort must produce exactly the comparator
+    /// order used by the generic path.
+    #[test]
+    fn keyed_grevlex_sort_matches_comparator() {
+        let mut state = 0x1234_5678_9abc_def0u64;
+        for n in 1..=8usize {
+            let ctx = MonoCtx::new(n, MonomialOrder::GRevLex).unwrap();
+            let mut v: Vec<Mono> = (0..500)
+                .map(|_| {
+                    let mut m = 0u64;
+                    for i in 0..n {
+                        m |= (lcg(&mut state) % 6) << (8 * i);
+                    }
+                    m
+                })
+                .collect();
+            let mut keyed = v.clone();
+            keyed.sort_unstable_by_key(|&m| (std::cmp::Reverse(ctx.degree(m)), m));
+            v.sort_by(|a, b| ctx.cmp(*b, *a));
+            assert_eq!(keyed, v, "n={n}");
         }
     }
 }

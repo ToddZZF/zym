@@ -1,0 +1,11 @@
+
+ Performance counter stats for '/tmp/zym-baseline/target/release/examples/cross_bench --only-case groebner_fp --only-param {"variant":"cyclic4_fp","p":998244353} --tag zym-1t':
+
+           3683930      instructions                                                          
+
+       0.001855371 seconds time elapsed
+
+       0.001970000 seconds user
+       0.000000000 seconds sys
+
+
