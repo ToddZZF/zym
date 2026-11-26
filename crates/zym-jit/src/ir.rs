@@ -116,10 +116,14 @@ pub enum Opcode {
     /// Load `[re, im]` from [`FlatProgram::complex_consts`]. The scalar
     /// evaluator rejects this instruction; the complex evaluator consumes it.
     LoadComplexConst = 27,
+    /// Overflow/underflow-safe Euclidean norm `sqrt(a^2 + b^2)`.
+    Hypot2 = 28,
+    /// Overflow/underflow-safe `log(exp(a) + exp(b))`.
+    LogSumExp2 = 29,
 }
 
 impl Opcode {
-    pub const ALL: [Opcode; 28] = [
+    pub const ALL: [Opcode; 30] = [
         Self::LoadInput,
         Self::LoadConst,
         Self::Add,
@@ -148,12 +152,14 @@ impl Opcode {
         Self::Asin,
         Self::Atan,
         Self::LoadComplexConst,
+        Self::Hypot2,
+        Self::LogSumExp2,
     ];
 
     #[inline(always)]
     pub const fn from_u8(v: u8) -> Option<Self> {
-        if v <= Self::LoadComplexConst as u8 {
-            // SAFETY: the enum is `repr(u8)` and contiguous over 0..=27.
+        if v <= Self::LogSumExp2 as u8 {
+            // SAFETY: the enum is `repr(u8)` and contiguous over 0..=29.
             Some(unsafe { std::mem::transmute::<u8, Opcode>(v) })
         } else {
             None
@@ -203,6 +209,8 @@ impl Opcode {
             Self::Asin => "asin",
             Self::Atan => "atan",
             Self::LoadComplexConst => "load_complex_const",
+            Self::Hypot2 => "hypot2",
+            Self::LogSumExp2 => "logsumexp2",
         }
     }
 
@@ -493,6 +501,32 @@ fn decimal_mod(s: &str, p: u64) -> Option<u64> {
 // Lowering
 // ----------------------------------------------------------------------
 
+/// Exact `Rat(1, 2)` exponent (the `sqrt` power form).
+#[inline]
+fn is_half_pow(arena: &Arena, exp: ExprId) -> bool {
+    arena.op(exp) == Op::Rat
+        && matches!(
+            arena.coeff_of(exp).and_then(|c| c.as_small_rat()),
+            Some((1, 2))
+        )
+}
+
+/// Fused stable-function pattern recognized at lowering time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StableOp {
+    /// `sqrt(x_1^2 + ... + x_k^2)` -> balanced `Hypot2` tree.
+    Hypot,
+    /// `log(exp(x_1) + ... + exp(x_k))` -> balanced `LogSumExp2` tree.
+    LogSumExp,
+}
+
+#[derive(Clone, Debug)]
+struct StablePlan {
+    op: StableOp,
+    /// The `x_i` operands actually lowered into the balanced tree.
+    operands: Vec<ExprId>,
+}
+
 struct Lowering<'a> {
     arena: &'a Arena,
     opts: CompileOptions,
@@ -516,6 +550,11 @@ struct Lowering<'a> {
     temp_ssa: Vec<Option<u32>>,
     /// `Mul` nodes inlined into their parent `Add`.
     fused: HashSet<ExprId>,
+    /// Stable-function fusion plans keyed by their root (`Sqrt` / `Log` /
+    /// half power).
+    stable: HashMap<ExprId, StablePlan>,
+    /// Pattern-internal nodes skipped by the generic lowering loop.
+    stable_consumed: HashSet<ExprId>,
     use_count: HashMap<ExprId, u32>,
     supports_fp30: bool,
     outputs: Vec<ExprId>,
@@ -557,6 +596,8 @@ impl<'a> Lowering<'a> {
             cpe: CpePlan::default(),
             temp_ssa: Vec::new(),
             fused: HashSet::new(),
+            stable: HashMap::new(),
+            stable_consumed: HashSet::new(),
             use_count: HashMap::new(),
             supports_fp30: true,
             outputs: outputs.to_vec(),
@@ -572,6 +613,7 @@ impl<'a> Lowering<'a> {
             });
         }
         self.compute_use_counts(&order);
+        self.mark_stable_ops(&order);
         self.mark_fused();
         self.cpe = crate::cpe::plan(
             self.arena,
@@ -585,7 +627,7 @@ impl<'a> Lowering<'a> {
         self.temp_ssa = vec![None; self.cpe.temps.len()];
 
         for &id in &order {
-            if self.fused.contains(&id) {
+            if self.fused.contains(&id) || self.stable_consumed.contains(&id) {
                 continue;
             }
             self.lower_node(id)?;
@@ -652,6 +694,165 @@ impl<'a> Lowering<'a> {
                 *self.use_count.entry(c).or_insert(0) += 1;
             }
         }
+    }
+
+    /// Recognizes unit-coefficient stable-function patterns and marks the
+    /// internal `Add` / `Pow` / `Exp` nodes so the generic loop skips them.
+    ///
+    /// Only `Pow(x, Int(2))` and `Fun(Exp, x)` children are accepted: a
+    /// coefficient outside the power (`c * x^2`) or exponent (`exp(c*x)`)
+    /// excludes the pattern, which keeps `SkeletonCache` constant-slot
+    /// patching shape-safe (a patched sign can never turn into `Hypot2`).
+    fn mark_stable_ops(&mut self, order: &[ExprId]) {
+        if self.opts.fp30_prime.is_some() {
+            // Stable ops are floating-point only; let the generic lowering
+            // produce the existing Fp30 unsupported error.
+            return;
+        }
+        for &root in order {
+            if self.input_index.contains_key(&root) || self.stable.contains_key(&root) {
+                continue;
+            }
+            let Some((op, add, terms, operands)) = self.stable_candidate(root) else {
+                continue;
+            };
+            // Every internal node must have exactly one consumer, otherwise
+            // skipping it would leave another consumer without an SSA value.
+            if self.input_index.contains_key(&add)
+                || terms.iter().any(|t| self.input_index.contains_key(t))
+                || self.use_count.get(&add).copied().unwrap_or(0) != 1
+                || terms
+                    .iter()
+                    .any(|t| self.use_count.get(t).copied().unwrap_or(0) != 1)
+            {
+                continue;
+            }
+            self.stable_consumed.insert(add);
+            self.stable_consumed.extend(terms);
+            self.stable.insert(root, StablePlan { op, operands });
+        }
+    }
+
+    fn stable_candidate(
+        &self,
+        root: ExprId,
+    ) -> Option<(StableOp, ExprId, Vec<ExprId>, Vec<ExprId>)> {
+        let arena = self.arena;
+        let node = arena.node(root);
+        match node.op() {
+            Op::Fun => {
+                let kind = arena.fun_kind(root)?;
+                let children = arena.children(root);
+                if children.len() != 1 {
+                    return None;
+                }
+                match kind {
+                    FunKind::Sqrt => self
+                        .hypot_terms(children[0])
+                        .map(|(add, terms, ops)| (StableOp::Hypot, add, terms, ops)),
+                    FunKind::Log => self
+                        .logsumexp_terms(children[0])
+                        .map(|(add, terms, ops)| (StableOp::LogSumExp, add, terms, ops)),
+                    _ => None,
+                }
+            }
+            Op::Pow => {
+                let children = arena.children(root);
+                if children.len() != 2 || !is_half_pow(arena, children[1]) {
+                    return None;
+                }
+                self.hypot_terms(children[0])
+                    .map(|(add, terms, ops)| (StableOp::Hypot, add, terms, ops))
+            }
+            _ => None,
+        }
+    }
+
+    /// `Add` whose children are exactly `Pow(x_i, Int(2))` (unit
+    /// coefficient, exact integer exponent two).
+    fn hypot_terms(&self, add: ExprId) -> Option<(ExprId, Vec<ExprId>, Vec<ExprId>)> {
+        let arena = self.arena;
+        if arena.op(add) != Op::Add {
+            return None;
+        }
+        let terms = arena.children(add);
+        if terms.len() < 2 {
+            return None;
+        }
+        let mut term_ids = Vec::with_capacity(terms.len());
+        let mut operands = Vec::with_capacity(terms.len());
+        for &term in terms {
+            if arena.op(term) != Op::Pow {
+                return None;
+            }
+            let ch = arena.children(term);
+            if ch.len() != 2 || arena.op(ch[1]) != Op::Int {
+                return None;
+            }
+            let coeff = arena.coeff_of(ch[1])?;
+            if coeff.to_i64(arena.big_of_coeff(coeff)) != Some(2) {
+                return None;
+            }
+            term_ids.push(term);
+            operands.push(ch[0]);
+        }
+        Some((add, term_ids, operands))
+    }
+
+    /// `Add` whose children are exactly `Fun(Exp, x_i)` (unit coefficient).
+    fn logsumexp_terms(&self, add: ExprId) -> Option<(ExprId, Vec<ExprId>, Vec<ExprId>)> {
+        let arena = self.arena;
+        if arena.op(add) != Op::Add {
+            return None;
+        }
+        let terms = arena.children(add);
+        if terms.len() < 2 {
+            return None;
+        }
+        let mut term_ids = Vec::with_capacity(terms.len());
+        let mut operands = Vec::with_capacity(terms.len());
+        for &term in terms {
+            if arena.op(term) != Op::Fun || arena.fun_kind(term) != Some(FunKind::Exp) {
+                return None;
+            }
+            let ch = arena.children(term);
+            if ch.len() != 1 {
+                return None;
+            }
+            term_ids.push(term);
+            operands.push(ch[0]);
+        }
+        Some((add, term_ids, operands))
+    }
+
+    /// Lowers a recognized pattern as a balanced binary tree of `k - 1`
+    /// two-input stable instructions.
+    fn lower_stable(&mut self, root: ExprId, plan: StablePlan) -> Result<(), JitError> {
+        let opcode = match plan.op {
+            StableOp::Hypot => Opcode::Hypot2,
+            StableOp::LogSumExp => Opcode::LogSumExp2,
+        };
+        let mut level: Vec<u32> = Vec::with_capacity(plan.operands.len());
+        for &operand in &plan.operands {
+            level.push(self.ssa_of(operand)?);
+        }
+        if level.is_empty() {
+            return Err(JitError::Internal("empty stable pattern"));
+        }
+        while level.len() > 1 {
+            let mut next = Vec::with_capacity((level.len() + 1) / 2);
+            let mut i = 0;
+            while i + 1 < level.len() {
+                next.push(self.emit_binary(opcode, level[i], level[i + 1])?);
+                i += 2;
+            }
+            if i < level.len() {
+                next.push(level[i]);
+            }
+            level = next;
+        }
+        self.ssa.insert(root, level[0]);
+        Ok(())
     }
 
     /// Marks `Mul` operands that are safe to inline into an `Add` as an
@@ -1226,6 +1427,9 @@ impl<'a> Lowering<'a> {
                 arity: children.len(),
             });
         }
+        if let Some(plan) = self.stable.get(&id).cloned() {
+            return self.lower_stable(id, plan);
+        }
         let base = children[0];
         let exp = children[1];
         let exp_coeff = self.arena.coeff_of(exp).filter(|_| self.is_const_expr(exp));
@@ -1286,6 +1490,9 @@ impl<'a> Lowering<'a> {
     fn lower_fun(&mut self, id: ExprId) -> Result<(), JitError> {
         if self.try_fold(id)? {
             return Ok(());
+        }
+        if let Some(plan) = self.stable.get(&id).cloned() {
+            return self.lower_stable(id, plan);
         }
         let kind = self
             .arena

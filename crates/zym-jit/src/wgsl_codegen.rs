@@ -78,6 +78,7 @@ pub fn emit_wgsl(program: &FlatProgram, profile: WgslProfile) -> Result<String, 
         tmp: 0,
     };
     e.emit_header();
+    e.emit_stable_helpers();
     e.emit_body()?;
     Ok(e.out)
 }
@@ -160,6 +161,52 @@ impl<'a> Emitter<'a> {
             self.line("}");
             self.line("fn zym_inv_mont(a: u32, fp: FpCtx) -> u32 {");
             self.line("  return zym_pow_mont(a, fp.p - 2u, fp);");
+            self.line("}");
+            self.line("");
+        }
+    }
+
+    /// Emits `zym_hypot2` / `zym_lse2` only when the program uses them, so
+    /// shaders for programs without stable opcodes are byte-for-byte
+    /// unchanged.
+    fn emit_stable_helpers(&mut self) {
+        if self.is_fp30() {
+            return;
+        }
+        let ty = self.ty();
+        let uses_hypot = self
+            .program
+            .instrs
+            .iter()
+            .any(|ins| ins.op == Opcode::Hypot2 as u8);
+        let uses_lse = self
+            .program
+            .instrs
+            .iter()
+            .any(|ins| ins.op == Opcode::LogSumExp2 as u8);
+        if uses_hypot {
+            // Branchless: `select(false_value, true_value, cond)` keeps every
+            // workgroup lane on the same instruction path.
+            self.line(&format!("fn zym_hypot2(a: {ty}, b: {ty}) -> {ty} {{"));
+            self.line("  let ax = abs(a);");
+            self.line("  let bx = abs(b);");
+            self.line("  let hi = max(ax, bx);");
+            self.line("  let lo = min(ax, bx);");
+            self.line("  let safe_hi = select(hi, hi + 1.0, hi == 0.0);");
+            self.line("  let r = lo / safe_hi;");
+            self.line("  let base = hi * sqrt(1.0 + r * r);");
+            self.line("  let res = select(base, hi, hi * 0.0 != 0.0);");
+            self.line("  return select(res, (a - a) + (b - b), a != a || b != b);");
+            self.line("}");
+            self.line("");
+        }
+        if uses_lse {
+            self.line(&format!("fn zym_lse2(a: {ty}, b: {ty}) -> {ty} {{"));
+            self.line("  let hi = max(a, b);");
+            self.line("  let lo = min(a, b);");
+            self.line("  let base = hi + log(1.0 + exp(lo - hi));");
+            self.line("  let res = select(base, hi, hi * 0.0 != 0.0);");
+            self.line("  return select(res, (a - a) + (b - b), a != a || b != b);");
             self.line("}");
             self.line("");
         }
@@ -298,6 +345,22 @@ impl<'a> Emitter<'a> {
                     });
                 }
                 self.line(&format!("  s{d} = pow(s{a}, s{b});"));
+            }
+            Opcode::Hypot2 => {
+                if fp30 {
+                    return Err(JitError::UnsupportedOp {
+                        op: "hypot2 is not a field operation",
+                    });
+                }
+                self.line(&format!("  s{d} = zym_hypot2(s{a}, s{b});"));
+            }
+            Opcode::LogSumExp2 => {
+                if fp30 {
+                    return Err(JitError::UnsupportedOp {
+                        op: "logsumexp2 is not a field operation",
+                    });
+                }
+                self.line(&format!("  s{d} = zym_lse2(s{a}, s{b});"));
             }
             op if op.is_function() => {
                 if fp30 {

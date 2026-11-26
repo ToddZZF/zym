@@ -79,6 +79,87 @@ pub(crate) fn cexp(a: Complex64) -> Complex64 {
     [m * a[1].cos(), m * a[1].sin()]
 }
 
+/// Overflow/underflow-safe real Euclidean norm `sqrt(a^2 + b^2)`.
+#[inline]
+pub(crate) fn hypot2_f64(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        return f64::NAN;
+    }
+    let ax = a.abs();
+    let bx = b.abs();
+    let hi = ax.max(bx);
+    let lo = ax.min(bx);
+    if hi == 0.0 {
+        0.0
+    } else if !hi.is_finite() {
+        hi
+    } else {
+        let r = lo / hi;
+        hi * (1.0 + r * r).sqrt()
+    }
+}
+
+/// Overflow/underflow-safe real `log(exp(a) + exp(b))`.
+#[inline]
+pub(crate) fn logsumexp2_f64(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        return f64::NAN;
+    }
+    let hi = a.max(b);
+    let lo = a.min(b);
+    if !hi.is_finite() {
+        // Covers `hi = +inf` and the `(-inf, -inf)` case without forming
+        // `inf - inf = NaN`.
+        return hi;
+    }
+    hi + (lo - hi).exp().ln_1p()
+}
+
+/// Complex `sqrt(a^2 + b^2)` scaled by the largest real component.
+///
+/// Scaling by a positive real `m` commutes with the principal square root, so
+/// this is exact on the whole complex plane (including under/overflow ranges).
+#[inline]
+pub(crate) fn hypot2_complex(a: Complex64, b: Complex64) -> Complex64 {
+    if a[0].is_nan() || a[1].is_nan() || b[0].is_nan() || b[1].is_nan() {
+        return [f64::NAN, f64::NAN];
+    }
+    let m = a[0].abs().max(a[1].abs()).max(b[0].abs()).max(b[1].abs());
+    if m == 0.0 {
+        return [0.0, 0.0];
+    }
+    if !m.is_finite() {
+        // Non-finite scale cannot be normalized; mirror the generic
+        // `Sqrt(z1^2 + z2^2)` IEEE behavior.
+        return csqrt(cadd(cmul(a, a), cmul(b, b)));
+    }
+    let u = [a[0] / m, a[1] / m];
+    let v = [b[0] / m, b[1] / m];
+    let root = csqrt(cadd(cmul(u, u), cmul(v, v)));
+    [m * root[0], m * root[1]]
+}
+
+/// Complex `log(exp(a) + exp(b))` shifted by the largest real part.
+///
+/// The shift is a positive real scale (`exp(m) > 0`), so it preserves the
+/// principal `arg in (-pi, pi]` branch.
+#[inline]
+pub(crate) fn logsumexp2_complex(a: Complex64, b: Complex64) -> Complex64 {
+    if a[0].is_nan() || a[1].is_nan() || b[0].is_nan() || b[1].is_nan() {
+        return [f64::NAN, f64::NAN];
+    }
+    let m = a[0].max(b[0]);
+    if !m.is_finite() {
+        // `(±inf) + finite` and `(±inf, ±inf)` collapse to the dominant real
+        // part; the imaginary phase is not representable without a limit.
+        return [m, 0.0];
+    }
+    let da = [a[0] - m, a[1]];
+    let db = [b[0] - m, b[1]];
+    let l = clog(cadd(cexp(da), cexp(db)));
+    [m + l[0], l[1]]
+}
+
 #[inline(always)]
 pub(crate) fn cpowf(a: Complex64, b: Complex64) -> Complex64 {
     if b[1] == 0.0 {
@@ -249,6 +330,12 @@ fn exec_scalar(
             scratch[dst] =
                 scratch[ins.src0 as usize].mul_add(scratch[ins.src1 as usize], scratch[dst]);
         }
+        Opcode::Hypot2 => {
+            scratch[dst] = hypot2_f64(scratch[ins.src0 as usize], scratch[ins.src1 as usize]);
+        }
+        Opcode::LogSumExp2 => {
+            scratch[dst] = logsumexp2_f64(scratch[ins.src0 as usize], scratch[ins.src1 as usize]);
+        }
         Opcode::Powi => {
             scratch[dst] = powi_f64(scratch[ins.src0 as usize], ins.exponent() as i32);
         }
@@ -327,6 +414,14 @@ pub fn eval_complex(
             Opcode::FmaAcc => {
                 let prod = cmul(scratch[ins.src0 as usize], scratch[ins.src1 as usize]);
                 scratch[dst] = cadd(prod, scratch[dst]);
+            }
+            Opcode::Hypot2 => {
+                scratch[dst] =
+                    hypot2_complex(scratch[ins.src0 as usize], scratch[ins.src1 as usize]);
+            }
+            Opcode::LogSumExp2 => {
+                scratch[dst] =
+                    logsumexp2_complex(scratch[ins.src0 as usize], scratch[ins.src1 as usize]);
             }
             Opcode::Powi => {
                 scratch[dst] = cpowi(scratch[ins.src0 as usize], ins.exponent() as i32);

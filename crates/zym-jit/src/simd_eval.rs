@@ -20,8 +20,9 @@
 use std::cell::RefCell;
 
 use rayon::prelude::*;
-use wide::f64x4;
+use wide::{f64x4, CmpEq};
 
+use crate::interp::{hypot2_complex, hypot2_f64, logsumexp2_complex, logsumexp2_f64};
 use crate::ir::{eval_unary_f64, powi_f64, FlatProgram, Instr8, Opcode};
 use crate::JitError;
 
@@ -243,6 +244,35 @@ fn unary4(op: Opcode, v: f64x4) -> f64x4 {
     ])
 }
 
+#[inline]
+fn hypot2_wide4(a: f64x4, b: f64x4) -> f64x4 {
+    let one = f64x4::splat(1.0);
+    let zero = f64x4::splat(0.0);
+    let nan_mask = a.is_nan() | b.is_nan();
+    let ax = a.abs();
+    let bx = b.abs();
+    let hi = ax.max(bx);
+    let lo = ax.min(bx);
+    // Lift a zero denominator to one: `0 * sqrt(1 + 0)` is still zero while
+    // avoiding the `0/0` NaN.
+    // `f64x4::blend(mask, t, f)` selects `t` where the mask lane is set.
+    let safe_hi = hi.cmp_eq(zero).blend(one, hi);
+    let r = lo / safe_hi;
+    let res = hi * (one + r * r).sqrt();
+    nan_mask.blend((a - a) + (b - b), res)
+}
+
+#[inline]
+fn lse2_wide4(a: f64x4, b: f64x4) -> f64x4 {
+    let one = f64x4::splat(1.0);
+    let nan_mask = a.is_nan() | b.is_nan();
+    let hi = a.max(b);
+    let lo = a.min(b);
+    let res = hi + (one + (lo - hi).exp()).ln();
+    let res = hi.is_finite().blend(res, hi);
+    nan_mask.blend((a - a) + (b - b), res)
+}
+
 fn eval_range_wide4(
     program: &FlatProgram,
     inputs: &[&[f64]],
@@ -314,6 +344,14 @@ fn exec_wide4(
             let v = load4(scratch, ins.src0).mul_add(load4(scratch, ins.src1), load4(scratch, dst));
             store4(scratch, dst, v);
         }
+        Opcode::Hypot2 => {
+            let v = hypot2_wide4(load4(scratch, ins.src0), load4(scratch, ins.src1));
+            store4(scratch, dst, v);
+        }
+        Opcode::LogSumExp2 => {
+            let v = lse2_wide4(load4(scratch, ins.src0), load4(scratch, ins.src1));
+            store4(scratch, dst, v);
+        }
         Opcode::Powi => {
             let v = powi4(load4(scratch, ins.src0), ins.exponent() as i32);
             store4(scratch, dst, v);
@@ -362,6 +400,12 @@ fn eval_point_soa(
             Opcode::Div => scratch[dst] = scratch[s0] / scratch[s1],
             Opcode::FmaAcc => {
                 scratch[dst] = scratch[s0].mul_add(scratch[s1], scratch[dst]);
+            }
+            Opcode::Hypot2 => {
+                scratch[dst] = hypot2_f64(scratch[s0], scratch[s1]);
+            }
+            Opcode::LogSumExp2 => {
+                scratch[dst] = logsumexp2_f64(scratch[s0], scratch[s1]);
             }
             Opcode::Powi => {
                 scratch[dst] = powi_f64(scratch[s0], ins.exponent() as i32);
@@ -436,6 +480,10 @@ const OP_SQUARE: u8 = Opcode::Square as u8;
 const OP_POWI: u8 = Opcode::Powi as u8;
 #[cfg(target_arch = "x86_64")]
 const OP_POWF: u8 = Opcode::Powf as u8;
+#[cfg(target_arch = "x86_64")]
+const OP_HYPOT2: u8 = Opcode::Hypot2 as u8;
+#[cfg(target_arch = "x86_64")]
+const OP_LOGSUMEXP2: u8 = Opcode::LogSumExp2 as u8;
 
 /// Executes one instruction for `$groups` independent 8-lane point groups that
 /// share the same scratch block. The group bound is a literal at every call
@@ -504,6 +552,70 @@ macro_rules! exec_avx2 {
                 let dst = $base.add(ins.dst as usize * AVX2_STRIDE + off);
                 let (a0, a1) = ld4($base.add(ins.src0 as usize * AVX2_STRIDE + off));
                 st4(dst, _mm256_div_pd(one, a0), _mm256_div_pd(one, a1));
+                g += 1;
+            }
+        } else if ins.op == OP_HYPOT2 {
+            let one = _mm256_set1_pd(1.0);
+            let zero = _mm256_setzero_pd();
+            let sign = _mm256_set1_pd(-0.0);
+            while g < $groups {
+                let off = g * AVX2_LANES;
+                let dst = $base.add(ins.dst as usize * AVX2_STRIDE + off);
+                let (a0, a1) = ld4($base.add(ins.src0 as usize * AVX2_STRIDE + off));
+                let (b0, b1) = ld4($base.add(ins.src1 as usize * AVX2_STRIDE + off));
+                let ax0 = _mm256_andnot_pd(sign, a0);
+                let ax1 = _mm256_andnot_pd(sign, a1);
+                let bx0 = _mm256_andnot_pd(sign, b0);
+                let bx1 = _mm256_andnot_pd(sign, b1);
+                let hi0 = _mm256_max_pd(ax0, bx0);
+                let hi1 = _mm256_max_pd(ax1, bx1);
+                let lo0 = _mm256_min_pd(ax0, bx0);
+                let lo1 = _mm256_min_pd(ax1, bx1);
+                let eq0 = _mm256_cmp_pd(hi0, zero, _CMP_EQ_OQ);
+                let eq1 = _mm256_cmp_pd(hi1, zero, _CMP_EQ_OQ);
+                let safe0 = _mm256_blendv_pd(hi0, one, eq0);
+                let safe1 = _mm256_blendv_pd(hi1, one, eq1);
+                let r0 = _mm256_div_pd(lo0, safe0);
+                let r1 = _mm256_div_pd(lo1, safe1);
+                let res0 = _mm256_mul_pd(hi0, _mm256_sqrt_pd(_mm256_fmadd_pd(r0, r0, one)));
+                let res1 = _mm256_mul_pd(hi1, _mm256_sqrt_pd(_mm256_fmadd_pd(r1, r1, one)));
+                let nan0 = _mm256_or_pd(
+                    _mm256_cmp_pd(a0, a0, _CMP_UNORD_Q),
+                    _mm256_cmp_pd(b0, b0, _CMP_UNORD_Q),
+                );
+                let nan1 = _mm256_or_pd(
+                    _mm256_cmp_pd(a1, a1, _CMP_UNORD_Q),
+                    _mm256_cmp_pd(b1, b1, _CMP_UNORD_Q),
+                );
+                let nanv0 = _mm256_add_pd(_mm256_sub_pd(a0, a0), _mm256_sub_pd(b0, b0));
+                let nanv1 = _mm256_add_pd(_mm256_sub_pd(a1, a1), _mm256_sub_pd(b1, b1));
+                st4(
+                    dst,
+                    _mm256_blendv_pd(res0, nanv0, nan0),
+                    _mm256_blendv_pd(res1, nanv1, nan1),
+                );
+                g += 1;
+            }
+        } else if ins.op == OP_LOGSUMEXP2 {
+            while g < $groups {
+                let off = g * AVX2_LANES;
+                let dst = $base.add(ins.dst as usize * AVX2_STRIDE + off);
+                let (a0, a1) = ld4($base.add(ins.src0 as usize * AVX2_STRIDE + off));
+                let (b0, b1) = ld4($base.add(ins.src1 as usize * AVX2_STRIDE + off));
+                let mut av = [0.0f64; AVX2_LANES];
+                let mut bv = [0.0f64; AVX2_LANES];
+                _mm256_storeu_pd(av.as_mut_ptr(), a0);
+                _mm256_storeu_pd(av.as_mut_ptr().add(4), a1);
+                _mm256_storeu_pd(bv.as_mut_ptr(), b0);
+                _mm256_storeu_pd(bv.as_mut_ptr().add(4), b1);
+                for i in 0..AVX2_LANES {
+                    av[i] = logsumexp2_f64(av[i], bv[i]);
+                }
+                st4(
+                    dst,
+                    _mm256_loadu_pd(av.as_ptr()),
+                    _mm256_loadu_pd(av.as_ptr().add(4)),
+                );
                 g += 1;
             }
         } else if ins.op == OP_POWI {
@@ -1072,6 +1184,27 @@ fn exec_complex_wide4(
             store_plane4(sre, dst, br / den);
             store_plane4(sim, dst, -(bi / den));
         }
+        Opcode::Hypot2 | Opcode::LogSumExp2 => {
+            let ar = load_plane4(sre, ins.src0).to_array();
+            let ai = load_plane4(sim, ins.src0).to_array();
+            let br = load_plane4(sre, ins.src1).to_array();
+            let bi = load_plane4(sim, ins.src1).to_array();
+            let mut re = [0.0f64; 4];
+            let mut im = [0.0f64; 4];
+            let fold: fn([f64; 2], [f64; 2]) -> [f64; 2] = if ins.op_kind() == Some(Opcode::Hypot2)
+            {
+                hypot2_complex
+            } else {
+                logsumexp2_complex
+            };
+            for i in 0..4 {
+                let z = fold([ar[i], ai[i]], [br[i], bi[i]]);
+                re[i] = z[0];
+                im[i] = z[1];
+            }
+            store_plane4(sre, dst, f64x4::new(re));
+            store_plane4(sim, dst, f64x4::new(im));
+        }
         Opcode::FmaAcc => {
             let (ar, ai) = (load_plane4(sre, ins.src0), load_plane4(sim, ins.src0));
             let (br, bi) = (load_plane4(sre, ins.src1), load_plane4(sim, ins.src1));
@@ -1161,6 +1294,16 @@ fn eval_point_complex_soa(
             }
             Opcode::Div => {
                 let z = crate::interp::cdiv([sre[s0], sim[s0]], [sre[s1], sim[s1]]);
+                sre[dst] = z[0];
+                sim[dst] = z[1];
+            }
+            Opcode::Hypot2 => {
+                let z = hypot2_complex([sre[s0], sim[s0]], [sre[s1], sim[s1]]);
+                sre[dst] = z[0];
+                sim[dst] = z[1];
+            }
+            Opcode::LogSumExp2 => {
+                let z = logsumexp2_complex([sre[s0], sim[s0]], [sre[s1], sim[s1]]);
                 sre[dst] = z[0];
                 sim[dst] = z[1];
             }
@@ -1431,6 +1574,47 @@ unsafe fn eval_complex_range_avx2(
                         _mm256_div_pd(neg_bi.1, den1),
                     );
                 }
+                Opcode::Hypot2 | Opcode::LogSumExp2 => {
+                    let (ar0, ar1) = ld4(re_base.add(a_off));
+                    let (ai0, ai1) = ld4(im_base.add(a_off));
+                    let (br0, br1) = ld4(re_base.add(b_off));
+                    let (bi0, bi1) = ld4(im_base.add(b_off));
+                    let mut ar = [0.0f64; AVX2_LANES];
+                    let mut ai = [0.0f64; AVX2_LANES];
+                    let mut br = [0.0f64; AVX2_LANES];
+                    let mut bi = [0.0f64; AVX2_LANES];
+                    _mm256_storeu_pd(ar.as_mut_ptr(), ar0);
+                    _mm256_storeu_pd(ar.as_mut_ptr().add(4), ar1);
+                    _mm256_storeu_pd(ai.as_mut_ptr(), ai0);
+                    _mm256_storeu_pd(ai.as_mut_ptr().add(4), ai1);
+                    _mm256_storeu_pd(br.as_mut_ptr(), br0);
+                    _mm256_storeu_pd(br.as_mut_ptr().add(4), br1);
+                    _mm256_storeu_pd(bi.as_mut_ptr(), bi0);
+                    _mm256_storeu_pd(bi.as_mut_ptr().add(4), bi1);
+                    let fold: fn([f64; 2], [f64; 2]) -> [f64; 2] =
+                        if ins.op_kind() == Some(Opcode::Hypot2) {
+                            hypot2_complex
+                        } else {
+                            logsumexp2_complex
+                        };
+                    let mut re = [0.0f64; AVX2_LANES];
+                    let mut im = [0.0f64; AVX2_LANES];
+                    for i in 0..AVX2_LANES {
+                        let z = fold([ar[i], ai[i]], [br[i], bi[i]]);
+                        re[i] = z[0];
+                        im[i] = z[1];
+                    }
+                    st4(
+                        dst_re,
+                        _mm256_loadu_pd(re.as_ptr()),
+                        _mm256_loadu_pd(re.as_ptr().add(4)),
+                    );
+                    st4(
+                        dst_im,
+                        _mm256_loadu_pd(im.as_ptr()),
+                        _mm256_loadu_pd(im.as_ptr().add(4)),
+                    );
+                }
                 Opcode::FmaAcc => {
                     let ar = ld4(re_base.add(a_off));
                     let ai = ld4(im_base.add(a_off));
@@ -1613,6 +1797,37 @@ fn powi_f32(mut base: f32, k: i32) -> f32 {
     }
 }
 
+fn hypot2_f32(a: f32, b: f32) -> f32 {
+    if a.is_nan() || b.is_nan() {
+        return f32::NAN;
+    }
+    let ax = a.abs();
+    let bx = b.abs();
+    let hi = ax.max(bx);
+    let lo = ax.min(bx);
+    if hi == 0.0 {
+        0.0
+    } else if !hi.is_finite() {
+        hi
+    } else {
+        let r = lo / hi;
+        hi * (1.0 + r * r).sqrt()
+    }
+}
+
+fn logsumexp2_f32(a: f32, b: f32) -> f32 {
+    if a.is_nan() || b.is_nan() {
+        return f32::NAN;
+    }
+    let hi = a.max(b);
+    let lo = a.min(b);
+    if !hi.is_finite() {
+        return hi;
+    }
+    // Mirrors the WGSL helper (`log(1 + exp(lo - hi))`).
+    hi + (1.0 + (lo - hi).exp()).ln()
+}
+
 fn eval_unary_f32(op: Opcode, x: f32) -> f32 {
     match op {
         Opcode::Neg => -x,
@@ -1677,6 +1892,12 @@ pub fn eval_batch_f32_reference(
                 Opcode::Div => scratch[dst] = scratch[s0] / scratch[s1],
                 Opcode::FmaAcc => {
                     scratch[dst] = scratch[s0].mul_add(scratch[s1], scratch[dst]);
+                }
+                Opcode::Hypot2 => {
+                    scratch[dst] = hypot2_f32(scratch[s0], scratch[s1]);
+                }
+                Opcode::LogSumExp2 => {
+                    scratch[dst] = logsumexp2_f32(scratch[s0], scratch[s1]);
                 }
                 Opcode::Powi => {
                     scratch[dst] = powi_f32(scratch[s0], ins.exponent() as i32);
