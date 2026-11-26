@@ -8,7 +8,7 @@
 #   3. cargo fmt --all --check
 #   4. cargo check --target wasm32-unknown-unknown -p zym-core -p zym-poly \
 #        -p zym-factor -p zym-linalg -p zym-jit -p zym-rules -p zym-calculus \
-#        -p zym-groebner --no-default-features
+#        -p zym-groebner -p zym-syntax --no-default-features
 #   5. cargo bench --bench p0_arena_intern              (zero-allocation proof)
 #   6. kernel integrity: re-hash crates/**/*.rs and *.wgsl against
 #      results-p5ab/kernel-hashes-before.txt
@@ -156,14 +156,14 @@ echo "== gate: wasm32 no-default-features check =="
 rc=0
 cargo check --target wasm32-unknown-unknown \
     -p zym-core -p zym-poly -p zym-factor -p zym-linalg -p zym-jit -p zym-rules \
-    -p zym-calculus -p zym-groebner --no-default-features \
+    -p zym-calculus -p zym-groebner -p zym-syntax --no-default-features \
     >"$LOG" 2>&1 || rc=$?
 [ "$rc" -eq 0 ] || FAILED=1
 {
     echo "## wasm32 no-default-features check"
     echo
     echo '```text'
-    echo '$ cargo check --target wasm32-unknown-unknown -p zym-core -p zym-poly -p zym-factor -p zym-linalg -p zym-jit -p zym-rules -p zym-calculus --no-default-features'
+    echo '$ cargo check --target wasm32-unknown-unknown -p zym-core -p zym-poly -p zym-factor -p zym-linalg -p zym-jit -p zym-rules -p zym-calculus -p zym-groebner -p zym-syntax --no-default-features'
     echo '```'
     echo
     if [ "$rc" -eq 0 ]; then
@@ -233,7 +233,10 @@ if [ ! -f "$MANIFEST" ]; then
 else
     echo "== kernel audit: re-hashing crates/**/*.rs and *.wgsl =="
     hash_rc=0
+    # `crates/zym-syntax` was added after the manifest was frozen; the gate
+    # audits the 9 pre-existing kernel crates.
     find crates -type f \( -name '*.rs' -o -name '*.wgsl' \) \
+        ! -path 'crates/zym-syntax/*' \
         | sort | xargs sha256sum > "$CURRENT" || hash_rc=$?
     if [ "$hash_rc" -ne 0 ] || [ ! -f "$CURRENT" ]; then
         rc=1

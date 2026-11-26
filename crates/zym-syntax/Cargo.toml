@@ -1,0 +1,12 @@
+[package]
+name = "zym-syntax"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Zym syntax: bidirectional infix and LaTeX parser/printer for the core expression arena"
+
+[dependencies]
+zym-core = { path = "../zym-core" }
+malachite-base.workspace = true
+malachite-nz.workspace = true

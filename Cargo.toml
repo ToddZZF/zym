@@ -10,6 +10,7 @@ members = [
     "crates/zym-rules",
     "crates/zym-calculus",
     "crates/zym-groebner",
+    "crates/zym-syntax",
 ]
 
 [package]
@@ -32,6 +33,7 @@ zym-jit = { path = "crates/zym-jit" }
 zym-rules = { path = "crates/zym-rules" }
 zym-calculus = { path = "crates/zym-calculus" }
 zym-groebner = { path = "crates/zym-groebner" }
+zym-syntax = { path = "crates/zym-syntax" }
 
 [[bench]]
 name = "p0_arena_intern"
@@ -78,6 +80,11 @@ name = "p5d_groebner_linalg"
 path = "benches/p5d_groebner_linalg.rs"
 harness = false
 
+[[bench]]
+name = "p6_syntax"
+path = "benches/p6_syntax.rs"
+harness = false
+
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
@@ -108,3 +115,14 @@ codegen-units = 1
 opt-level = 3
 lto = "thin"
 codegen-units = 1
+
+# The syntax parsers are recursive-descent over delimiters; release-sized
+# frames let the default `max_depth = 512` fit comfortably in small thread
+# stacks. Optimising this crate alone keeps the rest of the workspace fully
+# debuggable while shrinking parse frames (and is independent of the runtime
+# stack-budget guard in `zym-syntax`).
+[profile.dev.package.zym-syntax]
+opt-level = 1
+
+[profile.test.package.zym-syntax]
+opt-level = 1
