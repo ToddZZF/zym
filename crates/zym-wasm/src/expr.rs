@@ -1,0 +1,803 @@
+//! The [`ZymExpr`] symbolic expression class.
+//!
+//! An expression is a cheap `(Arc<CtxState>, ExprId)` pair; the arena is
+//! hash-consed, so equality is an id comparison and `hash64()` is the node's
+//! content hash.
+//!
+//! ## Ownership redline
+//!
+//! Every binary operation takes `&self` and `&ZymExpr` — never `ZymExpr` by
+//! value — so a JavaScript caller's operand object is *borrowed*, never moved
+//! out of and freed. The same rule applies to the array-taking helpers
+//! (`subs`, `parallel`, `compile`, ...): elements are borrowed through their
+//! live heap pointer (see [`borrow`]).
+
+use std::sync::Arc;
+
+use malachite_nz::integer::Integer;
+use wasm_bindgen::prelude::*;
+use zym_core::{Arena, Assumptions, BigVal, Coeff8, ExprId, Op, RegionKind, SymbolId};
+
+use crate::context::CtxState;
+use crate::error::{err, expect_expr, invalid, Result};
+
+/// A symbolic expression bound to its [`crate::ZymContext`].
+#[wasm_bindgen]
+pub struct ZymExpr {
+    pub(crate) ctx: Arc<CtxState>,
+    pub(crate) id: ExprId,
+}
+
+impl ZymExpr {
+    pub(crate) fn new(ctx: Arc<CtxState>, id: ExprId) -> Self {
+        Self { ctx, id }
+    }
+
+    fn ensure_same_ctx(&self, other: &ZymExpr) -> Result<()> {
+        if Arc::ptr_eq(&self.ctx, &other.ctx) {
+            Ok(())
+        } else {
+            Err(invalid(
+                "cannot combine expressions from different ZymContext instances",
+            ))
+        }
+    }
+
+    /// Runs a read-only rewrite.
+    fn rewrite(&self, f: impl FnOnce(&Arena, ExprId) -> ExprId) -> Result<ZymExpr> {
+        let arena = self.ctx.read()?;
+        Ok(ZymExpr::new(Arc::clone(&self.ctx), f(&arena, self.id)))
+    }
+
+    /// Runs a rewrite that needs `&mut Arena` (circuit folding).
+    fn rewrite_mut(&self, f: impl FnOnce(&mut Arena, ExprId) -> ExprId) -> Result<ZymExpr> {
+        let mut arena = self.ctx.write()?;
+        Ok(ZymExpr::new(Arc::clone(&self.ctx), f(&mut arena, self.id)))
+    }
+
+    fn symbol_of(&self, arena: &Arena, var: &ZymExpr, what: &str) -> Result<SymbolId> {
+        self.ensure_same_ctx(var)?;
+        expr_symbol(arena, var.id).map_err(|_| invalid(format!("{what} must be a single symbol")))
+    }
+
+    fn binary(&self, other: &ZymExpr, op: &str) -> Result<ZymExpr> {
+        self.ensure_same_ctx(other)?;
+        let arena = self.ctx.read()?;
+        let (l, r) = (self.id, other.id);
+        let id = match op {
+            "+" => arena.add(RegionKind::Base, &[l, r]),
+            "-" => arena.sub(RegionKind::Base, l, r),
+            "*" => arena.mul(RegionKind::Base, &[l, r]),
+            "/" => div_expr(&arena, l, r),
+            "**" => arena.pow(RegionKind::Base, l, r),
+            _ => return Err(err("engine error: unknown operator")),
+        };
+        Ok(ZymExpr::new(Arc::clone(&self.ctx), id))
+    }
+}
+
+// ----------------------------------------------------------------------
+// JS value → expression coercion
+// ----------------------------------------------------------------------
+
+/// Reads the live heap pointer of a JavaScript `ZymExpr` object.
+///
+/// `wasm-bindgen` stores it in the generated wrapper's `__wbg_ptr` property
+/// (the same field its own `&T` argument glue reads). A freed/destroyed object
+/// has a zero pointer, which is reported instead of dereferenced.
+#[inline]
+fn live_ptr(value: &JsValue) -> Option<u32> {
+    if value.is_null() || value.is_undefined() {
+        return None;
+    }
+    // Only a `ZymExpr` wrapper may be treated as one: check the generated
+    // class name so passing a `ZymMatrix`/`ZymContext` is a clean error rather
+    // than a reinterpreted pointer.
+    let ctor = js_sys::Reflect::get(value, &JsValue::from_str("constructor")).ok()?;
+    let name = js_sys::Reflect::get(&ctor, &JsValue::from_str("name")).ok()?;
+    if name.as_string().as_deref() != Some("ZymExpr") {
+        return None;
+    }
+    let p = js_sys::Reflect::get(value, &JsValue::from_str("__wbg_ptr")).ok()?;
+    let n = p.as_f64()?;
+    if n == 0.0 {
+        None
+    } else {
+        Some(n as u32)
+    }
+}
+
+/// Borrows a `ZymExpr` out of a JavaScript value without taking ownership.
+///
+/// `wasm-bindgen` exports a class instance as `Rc<ZymExpr>`, so `__wbg_ptr` is
+/// an `Rc` pointer, not the address of the value. The pointer is therefore run
+/// through the same [`RefFromWasmAbi`] conversion that backs `&ZymExpr`
+/// parameters — that guard bumps the strong count, which is released again
+/// immediately (the JS wrapper keeps its own reference alive for the whole
+/// call).
+///
+/// # Safety
+///
+/// [`live_ptr`] checks the object is a live `ZymExpr` wrapper. The returned
+/// reference is only valid while that wrapper is reachable, i.e. for the
+/// duration of the current Wasm call.
+pub(crate) fn borrow(value: &JsValue) -> Option<&ZymExpr> {
+    use wasm_bindgen::convert::RefFromWasmAbi;
+
+    let ptr = live_ptr(value)?;
+    // The ABI of an exported class is `WasmPtr<WasmRefCell<ZymExpr>>`; rebuild
+    // it from the word the JS wrapper stores.
+    type ExprAbi = <ZymExpr as RefFromWasmAbi>::Abi;
+    let abi: ExprAbi = wasm_bindgen::__rt::WasmPtr::from_usize(ptr as usize);
+    // SAFETY: `abi` is the live pointer stored by the wrapper; the wrapper
+    // outlives this call.
+    let anchor = unsafe { <ZymExpr as RefFromWasmAbi>::ref_from_abi(abi) };
+    let raw: *const ZymExpr = &*anchor;
+    // Dropping the guard only decrements the temporary strong count; the JS
+    // wrapper's reference keeps the allocation alive.
+    drop(anchor);
+    // SAFETY: the allocation is still owned by the still-reachable JS wrapper.
+    Some(unsafe { &*raw })
+}
+
+/// Reports whether the value is a live `ZymExpr` wrapper.
+pub(crate) fn is_expr(value: &JsValue) -> bool {
+    live_ptr(value).is_some()
+}
+
+/// Reads an exact integer argument from a JS number, BigInt or decimal string.
+pub(crate) fn js_integer_text(value: &JsValue, what: &str) -> Result<String> {
+    if value.is_undefined() || value.is_null() {
+        return Err(invalid(format!("{what} needs an integer")));
+    }
+    if let Some(big) = value.dyn_ref::<js_sys::BigInt>() {
+        return match big.to_string(10) {
+            Ok(s) => Ok(String::from(s)),
+            Err(_) => Err(invalid(format!("{what}: cannot read BigInt"))),
+        };
+    }
+    if let Some(s) = value.as_string() {
+        return Ok(s);
+    }
+    if let Some(f) = value.as_f64() {
+        if f.is_finite() && f.fract() == 0.0 {
+            return Ok(format!("{f:.0}"));
+        }
+    }
+    Err(invalid(format!(
+        "{what} must be an integer (number, bigint or decimal string)"
+    )))
+}
+
+/// Parses a decimal integer into an exact `Int` node.
+pub(crate) fn big_int_from_str(arena: &Arena, text: &str) -> Result<ExprId> {
+    let trimmed = text.trim();
+    let value = trimmed
+        .parse::<Integer>()
+        .map_err(|_| invalid(format!("cannot interpret {trimmed:?} as an integer")))?;
+    let big = arena.big_for(RegionKind::Base);
+    let coeff = Coeff8::demote(
+        BigVal::from_parts(value, Integer::from(1u32))
+            .ok_or_else(|| invalid("rational with a zero denominator"))?,
+        big,
+    );
+    Ok(arena.intern_int(RegionKind::Base, coeff))
+}
+
+/// Interns `num / den` exactly.
+pub(crate) fn rational_from_str(arena: &Arena, num: &str, den: &str) -> Result<ExprId> {
+    let n = num
+        .trim()
+        .parse::<Integer>()
+        .map_err(|_| invalid(format!("cannot interpret {num:?} as an integer")))?;
+    let d = den
+        .trim()
+        .parse::<Integer>()
+        .map_err(|_| invalid(format!("cannot interpret {den:?} as an integer")))?;
+    let big = arena.big_for(RegionKind::Base);
+    let coeff = Coeff8::demote(
+        BigVal::from_parts(n, d).ok_or_else(|| invalid("rational with a zero denominator"))?,
+        big,
+    );
+    Ok(arena.intern_int(RegionKind::Base, coeff))
+}
+
+/// Converts a JS value into an expression id in `arena`.
+///
+/// Accepts a `ZymExpr` (same context), a JS number, a BigInt and an exact
+/// numeric literal string such as `"7"` or `"-3/4"`.
+pub(crate) fn coerce(
+    arena: &Arena,
+    ctx: &Arc<CtxState>,
+    value: &JsValue,
+    what: &str,
+) -> Result<ExprId> {
+    if let Some(e) = borrow(value) {
+        if !Arc::ptr_eq(&e.ctx, ctx) {
+            return Err(invalid(
+                "cannot combine expressions from different ZymContext instances",
+            ));
+        }
+        return Ok(e.id);
+    }
+    if let Some(big) = value.dyn_ref::<js_sys::BigInt>() {
+        let text = big
+            .to_string(10)
+            .map_err(|_| invalid(format!("{what}: cannot read BigInt")))?;
+        return big_int_from_str(arena, &String::from(text));
+    }
+    if let Some(f) = value.as_f64() {
+        if f.is_finite() && f.fract() == 0.0 && f.abs() <= 9_007_199_254_740_992.0 {
+            return Ok(arena.int(RegionKind::Base, f as i64));
+        }
+        return Ok(arena.float(RegionKind::Base, f));
+    }
+    if let Some(s) = value.as_string() {
+        let text = s.trim();
+        if let Some((n, d)) = text.split_once('/') {
+            if n.trim().parse::<Integer>().is_ok() && d.trim().parse::<Integer>().is_ok() {
+                return rational_from_str(arena, n, d);
+            }
+        }
+        if text.parse::<Integer>().is_ok() {
+            return big_int_from_str(arena, text);
+        }
+        return Err(invalid(format!(
+            "{what} must be a ZymExpr or a number, got the string {s:?}"
+        )));
+    }
+    Err(expect_expr(what))
+}
+
+/// Resolves a symbol argument given as a `ZymExpr` or a symbol name.
+pub(crate) fn coerce_symbol(
+    arena: &Arena,
+    ctx: &Arc<CtxState>,
+    value: &JsValue,
+    what: &str,
+) -> Result<SymbolId> {
+    if let Some(e) = borrow(value) {
+        if !Arc::ptr_eq(&e.ctx, ctx) {
+            return Err(invalid(
+                "cannot combine expressions from different ZymContext instances",
+            ));
+        }
+        return expr_symbol(arena, e.id)
+            .map_err(|_| invalid(format!("{what} must be a single symbol")));
+    }
+    if let Some(name) = value.as_string() {
+        return ctx.symbol(arena, &name);
+    }
+    Err(invalid(format!(
+        "{what} must be a symbol expression or a symbol name"
+    )))
+}
+
+/// Extracts the `SymbolId` of a `Sym` expression.
+pub(crate) fn expr_symbol(arena: &Arena, id: ExprId) -> Result<SymbolId> {
+    if arena.op(id) == Op::Sym {
+        Ok(SymbolId(arena.node(id).payload))
+    } else {
+        Err(invalid("expected a single symbol"))
+    }
+}
+
+/// `a / b` in canonical form (`a * b^-1`).
+fn div_expr(arena: &Arena, a: ExprId, b: ExprId) -> ExprId {
+    let inv = arena.pow(RegionKind::Base, b, arena.int(RegionKind::Base, -1));
+    arena.mul(RegionKind::Base, &[a, inv])
+}
+
+fn format_order(canonical: bool) -> zym_syntax::DisplayOrder {
+    if canonical {
+        zym_syntax::DisplayOrder::Canonical
+    } else {
+        zym_syntax::DisplayOrder::Pretty
+    }
+}
+
+// ----------------------------------------------------------------------
+// Exported expression API
+// ----------------------------------------------------------------------
+
+#[wasm_bindgen]
+impl ZymExpr {
+    // ---------------- Arithmetic ----------------
+
+    /// `self + other`.
+    pub fn add(&self, other: &ZymExpr) -> Result<ZymExpr> {
+        self.binary(other, "+")
+    }
+
+    /// `self - other`.
+    pub fn sub(&self, other: &ZymExpr) -> Result<ZymExpr> {
+        self.binary(other, "-")
+    }
+
+    /// `self * other`.
+    pub fn mul(&self, other: &ZymExpr) -> Result<ZymExpr> {
+        self.binary(other, "*")
+    }
+
+    /// `self / other`.
+    pub fn div(&self, other: &ZymExpr) -> Result<ZymExpr> {
+        self.binary(other, "/")
+    }
+
+    /// `self ** other`.
+    pub fn pow(&self, other: &ZymExpr) -> Result<ZymExpr> {
+        self.binary(other, "**")
+    }
+
+    /// `-self`.
+    pub fn neg(&self) -> Result<ZymExpr> {
+        let arena = self.ctx.read()?;
+        Ok(ZymExpr::new(
+            Arc::clone(&self.ctx),
+            arena.neg(RegionKind::Base, self.id),
+        ))
+    }
+
+    /// `self || other`: `1 / (1/self + 1/other)`.
+    #[wasm_bindgen(js_name = parallelWith)]
+    pub fn parallel_with(&self, other: &ZymExpr) -> Result<ZymExpr> {
+        self.ensure_same_ctx(other)?;
+        let arena = self.ctx.read()?;
+        Ok(ZymExpr::new(
+            Arc::clone(&self.ctx),
+            arena.parallel(RegionKind::Base, &[self.id, other.id]),
+        ))
+    }
+
+    /// Canonical structural equality (same context, same hash-consed id).
+    pub fn equals(&self, other: &ZymExpr) -> Result<bool> {
+        self.ensure_same_ctx(other)?;
+        Ok(self.id == other.id)
+    }
+
+    /// Content hash of the root node, as a JavaScript `BigInt`.
+    pub fn hash64(&self) -> Result<js_sys::BigInt> {
+        let arena = self.ctx.read()?;
+        let text = arena.meta(self.id).hash64.to_string();
+        js_sys::BigInt::new(&JsValue::from_str(&text))
+            .map_err(|_| err("engine error: cannot build BigInt hash"))
+    }
+
+    /// Infix text; `circuit` prints `ExtKind::Parallel` as `a || b`.
+    #[wasm_bindgen(js_name = toInfix)]
+    pub fn to_infix(&self, circuit: Option<bool>, canonical: Option<bool>) -> Result<String> {
+        let arena = self.ctx.read()?;
+        let cfg = zym_syntax::FormatConfig {
+            circuit_parallel_op: circuit.unwrap_or(false),
+            order: format_order(canonical.unwrap_or(false)),
+            ..zym_syntax::FormatConfig::default()
+        };
+        Ok(zym_syntax::format_infix_with_config(&arena, self.id, &cfg))
+    }
+
+    /// LaTeX text (always `\parallel` for parallel nodes).
+    #[wasm_bindgen(js_name = toLatex)]
+    pub fn to_latex(&self, canonical: Option<bool>) -> Result<String> {
+        let arena = self.ctx.read()?;
+        let cfg = zym_syntax::FormatConfig {
+            order: format_order(canonical.unwrap_or(false)),
+            ..zym_syntax::FormatConfig::default()
+        };
+        Ok(zym_syntax::format_latex_with_config(&arena, self.id, &cfg))
+    }
+
+    /// Infix text (same as `toInfix(false, false)`).
+    #[wasm_bindgen(js_name = toString)]
+    pub fn fmt_to_string(&self) -> Result<String> {
+        self.to_infix(None, None)
+    }
+
+    /// The context that owns this expression.
+    #[wasm_bindgen(getter)]
+    pub fn context(&self) -> crate::context::ZymContext {
+        crate::context::ZymContext::from_state(Arc::clone(&self.ctx))
+    }
+
+    /// Symbols occurring in this expression.
+    #[wasm_bindgen(js_name = freeSymbols)]
+    pub fn free_symbols(&self) -> Result<Vec<ZymExpr>> {
+        let arena = self.ctx.read()?;
+        Ok(zym_rules::free_symbols(&arena, self.id)
+            .into_iter()
+            .map(|s| ZymExpr::new(Arc::clone(&self.ctx), arena.intern_sym(RegionKind::Base, s)))
+            .collect())
+    }
+
+    // ---------------- Simplifiers ----------------
+
+    /// Full simplifier (`zym_rules::simplify`).
+    pub fn simplify(&self) -> Result<ZymExpr> {
+        self.rewrite(zym_rules::simplify)
+    }
+
+    /// Stage-1 monotonic normalisation (`zym_rules::simplify_fast`).
+    #[wasm_bindgen(js_name = simplifyFast)]
+    pub fn simplify_fast(&self) -> Result<ZymExpr> {
+        self.rewrite(zym_rules::simplify_fast)
+    }
+
+    /// Distribute products over sums.
+    pub fn expand(&self) -> Result<ZymExpr> {
+        self.rewrite(zym_rules::expand)
+    }
+
+    /// Cancel common factors in a rational expression.
+    pub fn cancel(&self) -> Result<ZymExpr> {
+        self.rewrite(zym_rules::cancel)
+    }
+
+    /// Factor a polynomial expression.
+    pub fn factor(&self) -> Result<ZymExpr> {
+        self.rewrite(zym_rules::factor_expr)
+    }
+
+    /// Combine a sum of fractions over a common denominator.
+    pub fn together(&self) -> Result<ZymExpr> {
+        self.rewrite(zym_rules::together)
+    }
+
+    /// Trigonometric simplification.
+    pub fn trigsimp(&self) -> Result<ZymExpr> {
+        self.rewrite(zym_rules::trigsimp)
+    }
+
+    /// Fu's trigonometric simplifier.
+    pub fn fu(&self) -> Result<ZymExpr> {
+        self.rewrite(zym_rules::fu)
+    }
+
+    /// Rationalise denominators with radicals.
+    pub fn radsimp(&self) -> Result<ZymExpr> {
+        self.rewrite(zym_rules::radsimp)
+    }
+
+    /// Denest nested square roots.
+    pub fn sqrtdenest(&self) -> Result<ZymExpr> {
+        self.rewrite(zym_rules::sqrtdenest)
+    }
+
+    /// Refine using the context's assumptions.
+    pub fn refine(&self) -> Result<ZymExpr> {
+        self.rewrite(zym_rules::refine)
+    }
+
+    /// Partial fractions in `var`.
+    pub fn apart(&self, var: &ZymExpr) -> Result<ZymExpr> {
+        let var = {
+            let arena = self.ctx.read()?;
+            self.symbol_of(&arena, var, "apart() variable")?
+        };
+        self.rewrite(move |a, id| zym_rules::apart(a, id, var))
+    }
+
+    /// Group terms by powers of `var`.
+    pub fn collect(&self, var: &ZymExpr) -> Result<ZymExpr> {
+        let var = {
+            let arena = self.ctx.read()?;
+            self.symbol_of(&arena, var, "collect() variable")?
+        };
+        self.rewrite(move |a, id| zym_rules::collect(a, id, var))
+    }
+
+    /// Combine powers with the same base.
+    pub fn powsimp(&self, force: Option<bool>) -> Result<ZymExpr> {
+        let assumptions: Assumptions = self.ctx.active_assumptions();
+        let force = force.unwrap_or(false);
+        self.rewrite(move |a, id| zym_rules::powsimp(a, id, assumptions, force))
+    }
+
+    /// Denest nested powers.
+    pub fn powdenest(&self, force: Option<bool>) -> Result<ZymExpr> {
+        let assumptions: Assumptions = self.ctx.active_assumptions();
+        let force = force.unwrap_or(false);
+        self.rewrite(move |a, id| zym_rules::powdenest(a, id, assumptions, force))
+    }
+
+    /// Combine logarithms.
+    pub fn logcombine(&self, force: Option<bool>) -> Result<ZymExpr> {
+        let assumptions: Assumptions = self.ctx.active_assumptions();
+        let force = force.unwrap_or(false);
+        self.rewrite(move |a, id| zym_rules::logcombine(a, id, assumptions, force))
+    }
+
+    /// Expand logarithms of products/quotients.
+    #[wasm_bindgen(js_name = expandLog)]
+    pub fn expand_log(&self, force: Option<bool>) -> Result<ZymExpr> {
+        let assumptions: Assumptions = self.ctx.active_assumptions();
+        let force = force.unwrap_or(false);
+        self.rewrite(move |a, id| zym_rules::expand_log(a, id, assumptions, force))
+    }
+
+    /// Snap floating-point leaves to nearby exact values.
+    pub fn nsimplify(&self, tol: Option<f64>) -> Result<ZymExpr> {
+        let tol = tol.unwrap_or(1e-10);
+        self.rewrite(move |a, id| zym_rules::nsimplify(a, id, tol))
+    }
+
+    /// Simultaneous substitution: `subs([x, y], [1, z])`.
+    pub fn subs(&self, vars: &js_sys::Array, vals: &js_sys::Array) -> Result<ZymExpr> {
+        if vars.length() != vals.length() {
+            return Err(invalid(format!(
+                "subs() needs the same number of variables and values, got {} and {}",
+                vars.length(),
+                vals.length()
+            )));
+        }
+        let arena = self.ctx.read()?;
+        let mut pairs = Vec::with_capacity(vars.length() as usize);
+        for i in 0..vars.length() {
+            let sym = coerce_symbol(&arena, &self.ctx, &vars.get(i), "subs() variable")?;
+            let val = coerce(&arena, &self.ctx, &vals.get(i), "subs() value")?;
+            pairs.push((sym, val));
+        }
+        Ok(ZymExpr::new(
+            Arc::clone(&self.ctx),
+            zym_rules::subs(&arena, self.id, &pairs),
+        ))
+    }
+
+    // ---------------- Circuit ----------------
+
+    /// Folds nested `parallel(a, b || c)` into one native `Parallel` node.
+    #[wasm_bindgen(js_name = foldParallel)]
+    pub fn fold_parallel(&self) -> Result<ZymExpr> {
+        self.rewrite_mut(zym_rules::fold_parallel)
+    }
+
+    /// Expands `Parallel` into the rational `N / D` form.
+    #[wasm_bindgen(js_name = expandParallel)]
+    pub fn expand_parallel(&self, cancel: Option<bool>) -> Result<ZymExpr> {
+        let cancel = cancel.unwrap_or(false);
+        self.rewrite_mut(move |a, id| {
+            if cancel {
+                zym_rules::expand_parallel_cancel(a, id)
+            } else {
+                zym_rules::expand_parallel(a, id)
+            }
+        })
+    }
+
+    // ---------------- Calculus ----------------
+
+    /// `order`-th derivative with respect to `var` (default 1).
+    pub fn diff(&self, var: &ZymExpr, order: Option<u32>) -> Result<ZymExpr> {
+        self.diff_native(var, order.unwrap_or(1))
+    }
+
+    /// Taylor expansion around `x0` (default `0`) up to `order` (default 6).
+    pub fn series(&self, var: &ZymExpr, x0: JsValue, order: Option<u32>) -> Result<ZymExpr> {
+        let point = if x0.is_undefined() || x0.is_null() {
+            None
+        } else {
+            let arena = self.ctx.read()?;
+            Some(ZymExpr::new(
+                Arc::clone(&self.ctx),
+                coerce(&arena, &self.ctx, &x0, "series() expansion point")?,
+            ))
+        };
+        self.series_native(var, point.as_ref(), order.unwrap_or(6))
+    }
+
+    /// One-sided (`"+"` / `"-"`) or two-sided (`"+-"`, default) limit.
+    pub fn limit(&self, var: &ZymExpr, x0: JsValue, dir: Option<String>) -> Result<ZymExpr> {
+        let point = {
+            let arena = self.ctx.read()?;
+            ZymExpr::new(
+                Arc::clone(&self.ctx),
+                coerce(&arena, &self.ctx, &x0, "limit() point")?,
+            )
+        };
+        self.limit_native(var, &point, dir.as_deref())
+    }
+
+    /// Antiderivative, or the definite integral when both bounds are given.
+    pub fn integrate(&self, var: &ZymExpr, lo: JsValue, hi: JsValue) -> Result<ZymExpr> {
+        let has_lo = !(lo.is_undefined() || lo.is_null());
+        let has_hi = !(hi.is_undefined() || hi.is_null());
+        match (has_lo, has_hi) {
+            (true, true) => {
+                let (lo, hi) = {
+                    let arena = self.ctx.read()?;
+                    (
+                        ZymExpr::new(
+                            Arc::clone(&self.ctx),
+                            coerce(&arena, &self.ctx, &lo, "integrate() lower bound")?,
+                        ),
+                        ZymExpr::new(
+                            Arc::clone(&self.ctx),
+                            coerce(&arena, &self.ctx, &hi, "integrate() upper bound")?,
+                        ),
+                    )
+                };
+                self.integrate_native(var, Some((&lo, &hi)))
+            }
+            (false, false) => self.integrate_native(var, None),
+            _ => Err(invalid("integrate() takes both bounds or neither")),
+        }
+    }
+
+    /// Closed form of `sum(self, var = lo..hi)`.
+    pub fn summation(&self, var: &ZymExpr, lo: JsValue, hi: JsValue) -> Result<ZymExpr> {
+        let (lo, hi) = {
+            let arena = self.ctx.read()?;
+            (
+                ZymExpr::new(
+                    Arc::clone(&self.ctx),
+                    coerce(&arena, &self.ctx, &lo, "summation() lower bound")?,
+                ),
+                ZymExpr::new(
+                    Arc::clone(&self.ctx),
+                    coerce(&arena, &self.ctx, &hi, "summation() upper bound")?,
+                ),
+            )
+        };
+        self.summation_native(var, &lo, &hi)
+    }
+
+    /// Solutions of `self = 0` for `var`.
+    pub fn solve(&self, var: &ZymExpr) -> Result<Vec<ZymExpr>> {
+        let var = self.symbol_id_of(var, "solve() variable")?;
+        let arena = self.ctx.read()?;
+        Ok(zym_rules::solve_expr(&arena, self.id, var)
+            .into_iter()
+            .map(|id| ZymExpr::new(Arc::clone(&self.ctx), id))
+            .collect())
+    }
+}
+
+impl ZymExpr {
+    /// A second handle to the same expression (native helper).
+    #[doc(hidden)]
+    pub fn dup(&self) -> ZymExpr {
+        ZymExpr::new(Arc::clone(&self.ctx), self.id)
+    }
+
+    /// Interns a small integer in this expression's context (native helper).
+    #[doc(hidden)]
+    pub fn int_val(&self, v: i64) -> Result<ZymExpr> {
+        let arena = self.ctx.read()?;
+        Ok(ZymExpr::new(
+            Arc::clone(&self.ctx),
+            arena.int(RegionKind::Base, v),
+        ))
+    }
+
+    /// The `SymbolId` of a `Sym` expression (native helper).
+    #[doc(hidden)]
+    pub fn symbol_id(&self) -> Result<SymbolId> {
+        let arena = self.ctx.read()?;
+        expr_symbol(&arena, self.id)
+    }
+
+    fn symbol_id_of(&self, var: &ZymExpr, what: &str) -> Result<SymbolId> {
+        self.ensure_same_ctx(var)?;
+        let arena = self.ctx.read()?;
+        expr_symbol(&arena, var.id).map_err(|_| invalid(format!("{what} must be a single symbol")))
+    }
+
+    /// `order`-th derivative (native core).
+    #[doc(hidden)]
+    pub fn diff_native(&self, var: &ZymExpr, order: u32) -> Result<ZymExpr> {
+        let var = self.symbol_id_of(var, "diff() variable")?;
+        let arena = self.ctx.read()?;
+        let mut out = self.id;
+        for _ in 0..order {
+            out = zym_rules::diff(&arena, out, var);
+        }
+        Ok(ZymExpr::new(Arc::clone(&self.ctx), out))
+    }
+
+    /// Taylor expansion (native core); `None` expands around 0.
+    #[doc(hidden)]
+    pub fn series_native(
+        &self,
+        var: &ZymExpr,
+        point: Option<&ZymExpr>,
+        order: u32,
+    ) -> Result<ZymExpr> {
+        let var = self.symbol_id_of(var, "series() variable")?;
+        let arena = self.ctx.read()?;
+        let point = match point {
+            Some(p) => {
+                if !Arc::ptr_eq(&p.ctx, &self.ctx) {
+                    return Err(invalid(
+                        "cannot combine expressions from different ZymContext instances",
+                    ));
+                }
+                p.id
+            }
+            None => arena.int(RegionKind::Base, 0),
+        };
+        Ok(ZymExpr::new(
+            Arc::clone(&self.ctx),
+            zym_calculus::series(&arena, self.id, var, point, order),
+        ))
+    }
+
+    /// Limit (native core).
+    #[doc(hidden)]
+    pub fn limit_native(
+        &self,
+        var: &ZymExpr,
+        point: &ZymExpr,
+        dir: Option<&str>,
+    ) -> Result<ZymExpr> {
+        let direction = match dir.unwrap_or("+-") {
+            "+" => zym_calculus::Direction::Right,
+            "-" => zym_calculus::Direction::Left,
+            "+-" | "-+" | "both" => zym_calculus::Direction::Both,
+            other => {
+                return Err(invalid(format!(
+                    "dir must be \"+\", \"-\" or \"+/-\", got {other:?}"
+                )))
+            }
+        };
+        let var = self.symbol_id_of(var, "limit() variable")?;
+        self.ensure_same_ctx(point)?;
+        let arena = self.ctx.read()?;
+        Ok(ZymExpr::new(
+            Arc::clone(&self.ctx),
+            zym_calculus::limit(&arena, self.id, var, point.id, direction),
+        ))
+    }
+
+    /// Antiderivative / definite integral (native core).
+    #[doc(hidden)]
+    pub fn integrate_native(
+        &self,
+        var: &ZymExpr,
+        bounds: Option<(&ZymExpr, &ZymExpr)>,
+    ) -> Result<ZymExpr> {
+        let var = self.symbol_id_of(var, "integrate() variable")?;
+        if let Some((lo, hi)) = bounds {
+            self.ensure_same_ctx(lo)?;
+            self.ensure_same_ctx(hi)?;
+            let arena = self.ctx.read()?;
+            return Ok(ZymExpr::new(
+                Arc::clone(&self.ctx),
+                zym_calculus::definite_integrate(&arena, self.id, var, lo.id, hi.id),
+            ));
+        }
+        let arena = self.ctx.read()?;
+        Ok(ZymExpr::new(
+            Arc::clone(&self.ctx),
+            zym_calculus::integrate(&arena, self.id, var),
+        ))
+    }
+
+    /// Closed-form summation (native core).
+    #[doc(hidden)]
+    pub fn summation_native(&self, var: &ZymExpr, lo: &ZymExpr, hi: &ZymExpr) -> Result<ZymExpr> {
+        let var = self.symbol_id_of(var, "summation() variable")?;
+        self.ensure_same_ctx(lo)?;
+        self.ensure_same_ctx(hi)?;
+        let arena = self.ctx.read()?;
+        Ok(ZymExpr::new(
+            Arc::clone(&self.ctx),
+            zym_calculus::summation(&arena, self.id, var, lo.id, hi.id),
+        ))
+    }
+
+    /// Simultaneous substitution (native core).
+    #[doc(hidden)]
+    pub fn subs_native(&self, pairs: &[(&ZymExpr, &ZymExpr)]) -> Result<ZymExpr> {
+        let arena = self.ctx.read()?;
+        let mut resolved = Vec::with_capacity(pairs.len());
+        for (var, val) in pairs {
+            self.ensure_same_ctx(var)?;
+            self.ensure_same_ctx(val)?;
+            let sym = expr_symbol(&arena, var.id)
+                .map_err(|_| invalid("subs() variable must be a single symbol"))?;
+            resolved.push((sym, val.id));
+        }
+        Ok(ZymExpr::new(
+            Arc::clone(&self.ctx),
+            zym_rules::subs(&arena, self.id, &resolved),
+        ))
+    }
+}

@@ -1,0 +1,5 @@
+# Python build/test artefacts (the compiled extension itself is a wheel).
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.so

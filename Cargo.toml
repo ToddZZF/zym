@@ -11,6 +11,8 @@ members = [
     "crates/zym-calculus",
     "crates/zym-groebner",
     "crates/zym-syntax",
+    "crates/zym-py",
+    "crates/zym-wasm",
 ]
 
 [package]

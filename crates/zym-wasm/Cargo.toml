@@ -1,0 +1,35 @@
+[package]
+name = "zym-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Zym WebAssembly bindings: symbolic/circuit algebra with zero-copy Float64Array sweeps and WGSL/WebGPU export"
+publish = false
+
+[lib]
+# `cdylib` is the wasm-bindgen artefact; the `rlib` keeps `cargo test
+# --workspace` able to link the crate and run `tests/native_core.rs` natively.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Exactly the two WebAssembly interop crates. The version pins match the
+# installed `wasm-bindgen` CLI (the emitted JS glue and the Rust ABI must be
+# the same release) and never pull `zym-gpu` / `wgpu` into the Wasm build.
+wasm-bindgen = "=0.2.130"
+js-sys = "=0.3.107"
+smallvec.workspace = true
+malachite-nz.workspace = true
+
+# The nine wasm-clean engine crates. `zym-jit` is taken without its default
+# `gpu` / `linalg` features: shader *text* emission and the SIMD kernels stay
+# available on `wasm32`, while the native wgpu dispatch is compiled out.
+zym-core = { path = "../zym-core" }
+zym-poly = { path = "../zym-poly" }
+zym-factor = { path = "../zym-factor" }
+zym-linalg = { path = "../zym-linalg" }
+zym-jit = { path = "../zym-jit", default-features = false }
+zym-rules = { path = "../zym-rules", default-features = false }
+zym-calculus = { path = "../zym-calculus" }
+zym-groebner = { path = "../zym-groebner" }
+zym-syntax = { path = "../zym-syntax" }

@@ -1,0 +1,424 @@
+//! Symbolic [`Context`]s.
+//!
+//! An [`Arena`] is a single hash-consed expression universe: expression ids are
+//! only meaningful inside the arena that produced them. A [`Context`] therefore
+//! owns one arena behind an `RwLock` (readers dominate: interning is lock-free),
+//! and every [`PyExpr`] carries a cheap `Arc` to its owning context so mixing
+//! two contexts is a clean `ValueError` instead of a dangling id read.
+//!
+//! A process-wide *default* context backs the module-level functions
+//! (`zym.symbols`, `zym.parse`, `zym.simplify_batch`, ...), so interactive use
+//! needs no boilerplate, while `with zym.Context() as ctx:` gives an isolated
+//! universe for tests and for callers that want to drop everything at once.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+use pyo3::prelude::*;
+use pyo3::types::PyDict;
+use zym_core::{Arena, Assumptions, RegionKind, SymbolAttributes, SymbolId};
+
+use crate::error::{runtime, value};
+use crate::expr::PyExpr;
+
+/// Shared, immutable-identity state of one context.
+pub(crate) struct CtxState {
+    /// Unique context identity used to reject cross-context expressions.
+    pub id: u64,
+    /// The expression universe. Cloned `Arc`s let a GIL-released worker lock
+    /// the arena inside the detached closure.
+    pub arena: Arc<RwLock<Arena>>,
+    /// Stack of active `with ctx.assuming(...)` blocks (union of the bits).
+    assumptions: Mutex<Vec<Assumptions>>,
+}
+
+impl CtxState {
+    fn new(shards: usize) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            arena: Arc::new(RwLock::new(Arena::new(shards))),
+            assumptions: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Read guard over the arena.
+    pub(crate) fn read(&self) -> PyResult<RwLockReadGuard<'_, Arena>> {
+        self.arena
+            .read()
+            .map_err(|_| runtime("zym context arena lock was poisoned"))
+    }
+
+    /// Write guard over the arena (batch simplification and circuit folding
+    /// take `&mut Arena`).
+    pub(crate) fn write(&self) -> PyResult<RwLockWriteGuard<'_, Arena>> {
+        self.arena
+            .write()
+            .map_err(|_| runtime("zym context arena lock was poisoned"))
+    }
+
+    /// Assumption bits of every active `assuming(...)` block.
+    pub(crate) fn active_assumptions(&self) -> Assumptions {
+        let stack = self.assumptions.lock().unwrap_or_else(|e| e.into_inner());
+        stack
+            .iter()
+            .fold(Assumptions::NONE, |acc, &a| Assumptions(acc.0 | a.0))
+    }
+
+    /// Registers (or looks up) `name` with the context's active assumptions.
+    ///
+    /// Symbol attributes are immutable after first registration, so requesting
+    /// assumptions for an already-registered symbol raises instead of panicking
+    /// inside the engine.
+    pub(crate) fn symbol(&self, arena: &Arena, name: &str) -> PyResult<SymbolId> {
+        let requested = self.active_assumptions();
+        if requested == Assumptions::NONE {
+            return Ok(arena.symbol(name));
+        }
+        let closed = requested.closed().map_err(|e| value(e.to_string()))?;
+        match arena.symbols.lookup(name) {
+            Some(id) => {
+                let have = SymbolAttributes::assumptions(arena.symbols.attrs(id));
+                if have.contains(closed) {
+                    Ok(id)
+                } else {
+                    Err(value(format!(
+                        "symbol `{name}` is already registered with assumptions {have:?}; \
+                         assumptions are immutable, create it inside the `assuming(...)` block"
+                    )))
+                }
+            }
+            None => Ok(arena.symbols.intern_with_assumptions(name, closed)),
+        }
+    }
+}
+
+/// The process-wide default context.
+static GLOBAL: OnceLock<Arc<CtxState>> = OnceLock::new();
+
+/// Shared handle to the default context (used by the module-level functions).
+pub(crate) fn global_state() -> Arc<CtxState> {
+    GLOBAL.get_or_init(|| Arc::new(CtxState::new(8))).clone()
+}
+
+/// Handle to the default context.
+pub(crate) fn global_context() -> Context {
+    Context {
+        state: global_state(),
+    }
+}
+
+/// An isolated expression universe.
+///
+/// ```python
+/// with zym.Context() as ctx:
+///     x, y = ctx.symbols("x y")
+///     assert ctx.parse("x + y") == x + y
+/// ```
+#[pyclass(name = "Context", frozen, module = "zym", skip_from_py_object)]
+pub struct Context {
+    pub(crate) state: Arc<CtxState>,
+}
+
+impl Context {
+    pub(crate) fn from_state(state: Arc<CtxState>) -> Self {
+        Self { state }
+    }
+}
+
+impl Clone for Context {
+    fn clone(&self) -> Self {
+        Self {
+            state: Arc::clone(&self.state),
+        }
+    }
+}
+
+/// Splits a `symbols("x y, z")` argument into names.
+fn split_names(text: &str) -> Vec<&str> {
+    text.split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Parses an `assuming(...)` keyword into its assumption bit.
+fn assumption_bit(name: &str) -> Option<Assumptions> {
+    Some(match name {
+        "real" => Assumptions::REAL,
+        "complex" => Assumptions::COMPLEX,
+        "integer" => Assumptions::INTEGER,
+        "rational" => Assumptions::RATIONAL,
+        "positive" => Assumptions::POSITIVE,
+        "nonnegative" => Assumptions::NONNEGATIVE,
+        "negative" => Assumptions::NEGATIVE,
+        "nonpositive" => Assumptions::NONPOSITIVE,
+        "nonzero" => Assumptions::NONZERO,
+        "finite" => Assumptions::FINITE,
+        "even" => Assumptions::EVEN,
+        "odd" => Assumptions::ODD,
+        _ => return None,
+    })
+}
+
+/// Assumption bits requested by an `assuming(**kwargs)` call.
+pub(crate) fn assumptions_from_kwargs(kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Assumptions> {
+    let mut bits = Assumptions::NONE;
+    let Some(kwargs) = kwargs else {
+        return Ok(bits);
+    };
+    for (key, val) in kwargs.iter() {
+        let name: String = key.extract()?;
+        let on: bool = val.extract().unwrap_or(true);
+        let Some(bit) = assumption_bit(&name) else {
+            return Err(value(format!(
+                "unknown assumption `{name}`; valid names: real, complex, integer, rational, \
+                 positive, nonnegative, negative, nonpositive, nonzero, finite, even, odd"
+            )));
+        };
+        if on {
+            bits = Assumptions(bits.0 | bit.0);
+        }
+    }
+    Ok(bits)
+}
+
+/// `with ctx.assuming(positive=True): ...`
+#[pyclass(name = "Assuming", module = "zym", unsendable)]
+pub struct Assuming {
+    state: Arc<CtxState>,
+    bits: Assumptions,
+    active: bool,
+}
+
+#[pymethods]
+impl Assuming {
+    fn __enter__(mut slf: PyRefMut<'_, Self>) -> PyRefMut<'_, Self> {
+        slf.push();
+        slf
+    }
+
+    fn __exit__(
+        &mut self,
+        _ty: &Bound<'_, PyAny>,
+        _val: &Bound<'_, PyAny>,
+        _tb: &Bound<'_, PyAny>,
+    ) -> bool {
+        self.pop();
+        false
+    }
+}
+
+impl Assuming {
+    fn push(&mut self) {
+        if self.active {
+            return;
+        }
+        self.state
+            .assumptions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(self.bits);
+        self.active = true;
+    }
+
+    fn pop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut stack = self
+            .state
+            .assumptions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Drop the most recent identical block (nested blocks unwind in order).
+        if let Some(pos) = stack.iter().rposition(|&a| a.0 == self.bits.0) {
+            stack.remove(pos);
+        }
+        self.active = false;
+    }
+}
+
+impl Drop for Assuming {
+    fn drop(&mut self) {
+        self.pop();
+    }
+}
+
+#[pymethods]
+impl Context {
+    /// Creates an isolated expression universe.
+    #[new]
+    #[pyo3(signature = (shards=None))]
+    fn new(shards: Option<usize>) -> Self {
+        let shards = shards.unwrap_or(8).clamp(1, 64);
+        Self::from_state(Arc::new(CtxState::new(shards)))
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __exit__(
+        &self,
+        _ty: &Bound<'_, PyAny>,
+        _val: &Bound<'_, PyAny>,
+        _tb: &Bound<'_, PyAny>,
+    ) -> bool {
+        false
+    }
+
+    fn __repr__(&self) -> String {
+        format!("<zym.Context #{}>", self.state.id)
+    }
+
+    /// `ctx.symbols("x y")` → `(x, y)`; a single name returns the symbol.
+    fn symbols(&self, py: Python<'_>, names: &str) -> PyResult<Py<PyAny>> {
+        self.symbols_impl(py, names)
+    }
+
+    /// Registers a symbol with explicit assumption keywords.
+    #[pyo3(signature = (name, **kwargs))]
+    fn symbol(&self, name: &str, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<PyExpr> {
+        let bits = assumptions_from_kwargs(kwargs)?;
+        let arena = self.state.read()?;
+        // Apply this call's assumptions on top of the context's active ones.
+        let closed = Assumptions(bits.0 | self.state.active_assumptions().0)
+            .closed()
+            .map_err(|e| value(e.to_string()))?;
+        let id = match arena.symbols.lookup(name) {
+            Some(existing) => {
+                let have = SymbolAttributes::assumptions(arena.symbols.attrs(existing));
+                if have.contains(closed) {
+                    existing
+                } else {
+                    return Err(value(format!(
+                        "symbol `{name}` is already registered with assumptions {have:?}"
+                    )));
+                }
+            }
+            None => arena.symbols.intern_with_assumptions(name, closed),
+        };
+        Ok(PyExpr::new(
+            Arc::clone(&self.state),
+            arena.intern_sym(RegionKind::Base, id),
+        ))
+    }
+
+    /// Parses infix text inside this context.
+    #[pyo3(signature = (text, *, circuit=false, implicit_mul=true))]
+    fn parse(&self, text: &str, circuit: bool, implicit_mul: bool) -> PyResult<PyExpr> {
+        self.parse_impl(text, circuit, implicit_mul)
+    }
+
+    /// Parses LaTeX inside this context.
+    #[pyo3(signature = (text, *, split_multichar_vars=true))]
+    fn parse_latex(&self, text: &str, split_multichar_vars: bool) -> PyResult<PyExpr> {
+        self.parse_latex_impl(text, split_multichar_vars)
+    }
+
+    /// Deep-copies an expression (from any context) into this one.
+    fn import_expr(&self, expr: &PyExpr) -> PyResult<PyExpr> {
+        if Arc::ptr_eq(&self.state, expr.state()) {
+            return Ok(expr.clone());
+        }
+        let src = expr.state().read()?;
+        let dst = self.state.write()?;
+        let id = dst
+            .copy_expr_from(&src, expr.id(), RegionKind::Base)
+            .ok_or_else(|| value("expression could not be copied into the target context"))?;
+        Ok(PyExpr::new(Arc::clone(&self.state), id))
+    }
+
+    /// `with ctx.assuming(positive=True, real=True): ...`
+    #[pyo3(signature = (**kwargs))]
+    fn assuming(&self, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Assuming> {
+        let bits = assumptions_from_kwargs(kwargs)?;
+        // Validate the set eagerly so a contradictory request fails at the
+        // `with` line rather than on the first symbol lookup.
+        bits.closed().map_err(|e| value(e.to_string()))?;
+        Ok(Assuming {
+            state: Arc::clone(&self.state),
+            bits,
+            active: false,
+        })
+    }
+
+    /// Lightweight accounting used by the zero-leak tests.
+    ///
+    /// `base_big` counts the arbitrary-precision coefficient pool; a batch of
+    /// pure rewrites must leave the delta at zero.
+    fn stats(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let arena = self.state.read()?;
+        let d = PyDict::new(py);
+        d.set_item("base_nodes", arena.region(RegionKind::Base).node_count())?;
+        d.set_item(
+            "scratch_nodes",
+            arena.region(RegionKind::Scratch).node_count(),
+        )?;
+        d.set_item("base_big", arena.base_big.len())?;
+        d.set_item("symbols", arena.symbols.len())?;
+        Ok(d.into_any().unbind())
+    }
+}
+
+impl Context {
+    /// Shared body of `Context.symbols` and the module-level `zym.symbols`.
+    pub(crate) fn symbols_impl(&self, py: Python<'_>, names: &str) -> PyResult<Py<PyAny>> {
+        let names = split_names(names);
+        if names.is_empty() {
+            return Err(value("symbols() needs at least one name"));
+        }
+        let mut exprs = Vec::with_capacity(names.len());
+        {
+            let arena = self.state.read()?;
+            for name in &names {
+                let sym = self.state.symbol(&arena, name)?;
+                let id = arena.intern_sym(RegionKind::Base, sym);
+                exprs.push(
+                    Bound::new(py, PyExpr::new(Arc::clone(&self.state), id))?
+                        .into_any()
+                        .unbind(),
+                );
+            }
+        }
+        if exprs.len() == 1 {
+            Ok(exprs.pop().expect("one element"))
+        } else {
+            Ok(pyo3::types::PyTuple::new(py, exprs)?.into_any().unbind())
+        }
+    }
+
+    /// Shared body of `Context.parse`.
+    pub(crate) fn parse_impl(
+        &self,
+        text: &str,
+        circuit: bool,
+        implicit_mul: bool,
+    ) -> PyResult<PyExpr> {
+        let arena = self.state.read()?;
+        let cfg = zym_syntax::ParseConfig {
+            implicit_mul,
+            circuit_parallel_op: circuit,
+            ..zym_syntax::ParseConfig::default()
+        };
+        let id = zym_syntax::parse_infix_with_config(&arena, text, &cfg)
+            .map_err(crate::error::from_parse)?;
+        Ok(PyExpr::new(Arc::clone(&self.state), id))
+    }
+
+    /// Shared body of `Context.parse_latex`.
+    pub(crate) fn parse_latex_impl(
+        &self,
+        text: &str,
+        split_multichar_vars: bool,
+    ) -> PyResult<PyExpr> {
+        let arena = self.state.read()?;
+        let cfg = zym_syntax::LatexConfig {
+            split_multichar_vars,
+            ..zym_syntax::LatexConfig::default()
+        };
+        let id = zym_syntax::parse_latex_with_config(&arena, text, &cfg)
+            .map_err(crate::error::from_parse)?;
+        Ok(PyExpr::new(Arc::clone(&self.state), id))
+    }
+}

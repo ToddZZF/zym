@@ -1,0 +1,33 @@
+[package]
+name = "zym-py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Zym Python bindings: SymPy-ergonomic symbolic/circuit APIs with lock-free zero-copy Buffer Protocol evaluation"
+publish = false
+
+[lib]
+# `import zym` loads this cdylib; the `rlib` keeps `cargo test` able to link the
+# crate (and its `buffer_check` unit tests) without a Python build backend.
+name = "zym"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# NEVER enable `extension-module` by default: doing so leaves `Py_*` symbols
+# undefined for the `cargo test --workspace` binaries on Linux. It is switched
+# on exclusively by `pyproject.toml` (`[tool.maturin] features`).
+default = []
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+pyo3 = "0.29"
+smallvec.workspace = true
+malachite-nz.workspace = true
+zym-core = { path = "../zym-core" }
+zym-jit = { path = "../zym-jit" }
+zym-rules = { path = "../zym-rules" }
+zym-syntax = { path = "../zym-syntax" }
+zym-calculus = { path = "../zym-calculus" }
+zym-groebner = { path = "../zym-groebner" }
+zym-linalg = { path = "../zym-linalg" }

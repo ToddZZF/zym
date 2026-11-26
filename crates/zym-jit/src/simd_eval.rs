@@ -1055,15 +1055,25 @@ fn run_complex_range(
             return;
         }
     }
+    // See `wasm_simd2`: `wide::f64x4` lowers to scalar f64 on Wasm, so the
+    // 2-lane `f64x2` kernel is the `+simd128` vector path.
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm_simd2::eval_range_complex2(program, in_re, in_im, params, out, start, end, sre, sim);
+        return;
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     eval_complex_range_wide4(program, in_re, in_im, params, out, start, end, sre, sim);
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 #[inline(always)]
 fn cmul4(ar: f64x4, ai: f64x4, br: f64x4, bi: f64x4) -> (f64x4, f64x4) {
     // re = ar*br - ai*bi, im = ar*bi + ai*br (FMA throughout).
     (ar.mul_add(br, -(ai * bi)), ar.mul_add(bi, ai * br))
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 fn cdiv4(ar: f64x4, ai: f64x4, br: f64x4, bi: f64x4) -> (f64x4, f64x4) {
     let den = br.mul_add(br, bi * bi);
     let lanes = den.to_array();
@@ -1114,6 +1124,7 @@ fn cdiv_smith(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
     }
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 fn cpowi4(mut bre: f64x4, mut bim: f64x4, k: i32) -> (f64x4, f64x4) {
     if k == 0 {
         return (f64x4::splat(1.0), f64x4::splat(0.0));
@@ -1142,6 +1153,7 @@ fn cpowi4(mut bre: f64x4, mut bim: f64x4, k: i32) -> (f64x4, f64x4) {
     }
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 fn unary_complex4(op: Opcode, re: f64x4, im: f64x4) -> (f64x4, f64x4) {
     let rv = re.to_array();
     let iv = im.to_array();
@@ -1155,12 +1167,14 @@ fn unary_complex4(op: Opcode, re: f64x4, im: f64x4) -> (f64x4, f64x4) {
     (f64x4::new(out_re), f64x4::new(out_im))
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 #[inline(always)]
 fn load_plane4(plane: &[f64], slot: u16) -> f64x4 {
     let b = slot as usize * CSTRIDE;
     f64x4::new([plane[b], plane[b + 1], plane[b + 2], plane[b + 3]])
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 #[inline(always)]
 fn store_plane4(plane: &mut [f64], slot: u16, v: f64x4) {
     let b = slot as usize * CSTRIDE;
@@ -1168,6 +1182,7 @@ fn store_plane4(plane: &mut [f64], slot: u16, v: f64x4) {
     plane[b..b + 4].copy_from_slice(&a);
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 fn eval_complex_range_wide4(
     program: &FlatProgram,
     in_re: &[&[f64]],
@@ -1202,6 +1217,7 @@ fn eval_complex_range_wide4(
     }
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 fn exec_complex_wide4(
     program: &FlatProgram,
     ins: &Instr8,
@@ -2482,4 +2498,285 @@ pub fn eval_batch_f32_reference(
         }
     }
     Ok(())
+}
+
+// ----------------------------------------------------------------------
+// `wasm32` + `simd128` two-lane `f64x2` complex kernel
+// ----------------------------------------------------------------------
+
+/// Two-lane `f64x2` complex fast path for `wasm32` with
+/// `-C target-feature=+simd128`.
+///
+/// `wide::f64x4` has no `simd128` implementation, so the portable 4-lane
+/// complex kernel lowers to four scalar `f64` operations per instruction visit
+/// on Wasm. `simd128` registers hold exactly two `f64` lanes, and a complex
+/// value already needs two planes (re/im), so this kernel evaluates two points
+/// per visit with real vector arithmetic: the A/B in
+/// `crates/zym-wasm/tests/node_suite.mjs` measures ~1.3-1.4x on a 100k-point
+/// three-output Bode sweep, while the *real* 2-lane variant measured slower
+/// than the 4-lane scalar kernel and is therefore not wired in.
+///
+/// The scratch layout is the existing `CSTRIDE = 8` complex stride; lanes 0/1
+/// hold the two live points, so the scalar tail reuses
+/// [`eval_point_complex_soa`] unchanged. Transcendental opcodes route through
+/// the same per-lane helpers as the scalar kernel; `Mul`/`FmaAcc` use two
+/// roundings instead of a fused multiply-add (Wasm SIMD has no FMA).
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod wasm_simd2 {
+    use super::*;
+    use core::arch::wasm32::{
+        f64x2_add, f64x2_div, f64x2_extract_lane, f64x2_mul, f64x2_neg, f64x2_replace_lane,
+        f64x2_splat, f64x2_sub, v128, v128_load, v128_store,
+    };
+
+    /// Points evaluated per instruction visit.
+    const PAIR: usize = 2;
+
+    #[inline(always)]
+    fn lane0(v: v128) -> f64 {
+        f64x2_extract_lane::<0>(v)
+    }
+
+    #[inline(always)]
+    fn lane1(v: v128) -> f64 {
+        f64x2_extract_lane::<1>(v)
+    }
+
+    #[inline(always)]
+    fn pair(a: f64, b: f64) -> v128 {
+        f64x2_replace_lane::<1>(f64x2_splat(a), b)
+    }
+
+    #[inline(always)]
+    fn splat(x: f64) -> v128 {
+        f64x2_splat(x)
+    }
+
+    /// Loads lanes 0..2 of `slot` (stride-aware, unaligned).
+    #[inline(always)]
+    fn load2(plane: &[f64], slot: u16) -> v128 {
+        let at = slot as usize * CSTRIDE;
+        // SAFETY: `with_complex_scratch` sizes every slot to `CSTRIDE` lanes,
+        // so `at + 1` is in bounds; `v128_load` is an unaligned load.
+        unsafe { v128_load(plane.as_ptr().add(at).cast::<v128>()) }
+    }
+
+    /// Stores lanes 0..2 of `slot`.
+    #[inline(always)]
+    fn store2(plane: &mut [f64], slot: u16, v: v128) {
+        let at = slot as usize * CSTRIDE;
+        // SAFETY: as `load2`; `slot` is a validated destination.
+        unsafe { v128_store(plane.as_mut_ptr().add(at).cast::<v128>(), v) }
+    }
+
+    fn cmul2(ar: v128, ai: v128, br: v128, bi: v128) -> (v128, v128) {
+        (
+            f64x2_sub(f64x2_mul(ar, br), f64x2_mul(ai, bi)),
+            f64x2_add(f64x2_mul(ar, bi), f64x2_mul(ai, br)),
+        )
+    }
+
+    fn cdiv2(ar: v128, ai: v128, br: v128, bi: v128) -> (v128, v128) {
+        let den = f64x2_add(f64x2_mul(br, br), f64x2_mul(bi, bi));
+        if [lane0(den), lane1(den)]
+            .iter()
+            .all(|&d| d.is_finite() && d >= f64::MIN_POSITIVE)
+        {
+            let inv = f64x2_div(splat(1.0), den);
+            (
+                f64x2_mul(f64x2_add(f64x2_mul(br, ar), f64x2_mul(ai, bi)), inv),
+                f64x2_mul(f64x2_sub(f64x2_mul(br, ai), f64x2_mul(ar, bi)), inv),
+            )
+        } else {
+            // Smith's overflow/underflow-safe fallback, per lane.
+            let z0 = super::cdiv_smith([lane0(ar), lane0(ai)], [lane0(br), lane0(bi)]);
+            let z1 = super::cdiv_smith([lane1(ar), lane1(ai)], [lane1(br), lane1(bi)]);
+            (pair(z0[0], z1[0]), pair(z0[1], z1[1]))
+        }
+    }
+
+    #[inline(always)]
+    fn crecip2(br: v128, bi: v128) -> (v128, v128) {
+        let den = f64x2_add(f64x2_mul(br, br), f64x2_mul(bi, bi));
+        (f64x2_div(br, den), f64x2_div(f64x2_neg(bi), den))
+    }
+
+    fn cpowi2(mut bre: v128, mut bim: v128, k: i32) -> (v128, v128) {
+        if k == 0 {
+            return (splat(1.0), splat(0.0));
+        }
+        let neg = k < 0;
+        let mut e = k.unsigned_abs();
+        let (mut acc_re, mut acc_im) = (splat(1.0), splat(0.0));
+        while e > 0 {
+            if e & 1 == 1 {
+                let (r, i) = cmul2(acc_re, acc_im, bre, bim);
+                acc_re = r;
+                acc_im = i;
+            }
+            e >>= 1;
+            if e > 0 {
+                let (r, i) = cmul2(bre, bim, bre, bim);
+                bre = r;
+                bim = i;
+            }
+        }
+        if neg {
+            crecip2(acc_re, acc_im)
+        } else {
+            (acc_re, acc_im)
+        }
+    }
+
+    /// One complex instruction for points `p` and `p + 1`.
+    fn exec_complex2(
+        program: &FlatProgram,
+        ins: &Instr8,
+        in_re: &[&[f64]],
+        in_im: &[&[f64]],
+        params: ParamPlanes<'_>,
+        p: usize,
+        sre: &mut [f64],
+        sim: &mut [f64],
+    ) {
+        let dst = ins.dst;
+        let s0 = ins.src0;
+        let s1 = ins.src1;
+        let op = ins.op_kind().expect("validated opcode");
+        match op {
+            Opcode::LoadInput => {
+                let col = s0 as usize;
+                let (re, im) = (in_re[col], in_im[col]);
+                store2(sre, dst, pair(re[p], re[p + 1]));
+                store2(sim, dst, pair(im[p], im[p + 1]));
+            }
+            Opcode::LoadParam => {
+                let j = s0 as usize;
+                store2(sre, dst, splat(params.re[j]));
+                store2(sim, dst, splat(params.im[j]));
+            }
+            Opcode::LoadConst => {
+                store2(sre, dst, splat(program.consts[s0 as usize]));
+                store2(sim, dst, splat(0.0));
+            }
+            Opcode::LoadComplexConst => {
+                let c = program.complex_consts[s0 as usize];
+                store2(sre, dst, splat(c[0]));
+                store2(sim, dst, splat(c[1]));
+            }
+            Opcode::Add => {
+                store2(sre, dst, f64x2_add(load2(sre, s0), load2(sre, s1)));
+                store2(sim, dst, f64x2_add(load2(sim, s0), load2(sim, s1)));
+            }
+            Opcode::Sub => {
+                store2(sre, dst, f64x2_sub(load2(sre, s0), load2(sre, s1)));
+                store2(sim, dst, f64x2_sub(load2(sim, s0), load2(sim, s1)));
+            }
+            Opcode::Mul => {
+                let (re, im) = cmul2(
+                    load2(sre, s0),
+                    load2(sim, s0),
+                    load2(sre, s1),
+                    load2(sim, s1),
+                );
+                store2(sre, dst, re);
+                store2(sim, dst, im);
+            }
+            Opcode::Div => {
+                let (re, im) = cdiv2(
+                    load2(sre, s0),
+                    load2(sim, s0),
+                    load2(sre, s1),
+                    load2(sim, s1),
+                );
+                store2(sre, dst, re);
+                store2(sim, dst, im);
+            }
+            Opcode::Recip => {
+                let (re, im) = crecip2(load2(sre, s0), load2(sim, s0));
+                store2(sre, dst, re);
+                store2(sim, dst, im);
+            }
+            Opcode::FmaAcc => {
+                let (ar, ai) = (load2(sre, s0), load2(sim, s0));
+                let (br, bi) = (load2(sre, s1), load2(sim, s1));
+                let dr = load2(sre, dst);
+                let di = load2(sim, dst);
+                let re = f64x2_add(f64x2_sub(f64x2_mul(ar, br), f64x2_mul(ai, bi)), dr);
+                let im = f64x2_add(f64x2_add(f64x2_mul(ar, bi), f64x2_mul(ai, br)), di);
+                store2(sre, dst, re);
+                store2(sim, dst, im);
+            }
+            Opcode::Powi => {
+                let (re, im) = cpowi2(load2(sre, s0), load2(sim, s0), ins.exponent() as i32);
+                store2(sre, dst, re);
+                store2(sim, dst, im);
+            }
+            _ => {
+                // Per-lane scalar complex path for `Hypot2`, `LogSumExp2`,
+                // `Powf` and transcendental unary opcodes.
+                let ar = load2(sre, s0);
+                let ai = load2(sim, s0);
+                let br = load2(sre, s1);
+                let bi = load2(sim, s1);
+                let (z0, z1) = match op {
+                    Opcode::Hypot2 => (
+                        hypot2_complex([lane0(ar), lane0(ai)], [lane0(br), lane0(bi)]),
+                        hypot2_complex([lane1(ar), lane1(ai)], [lane1(br), lane1(bi)]),
+                    ),
+                    Opcode::LogSumExp2 => (
+                        logsumexp2_complex([lane0(ar), lane0(ai)], [lane0(br), lane0(bi)]),
+                        logsumexp2_complex([lane1(ar), lane1(ai)], [lane1(br), lane1(bi)]),
+                    ),
+                    Opcode::Powf => (
+                        crate::interp::cpowf([lane0(ar), lane0(ai)], [lane0(br), lane0(bi)]),
+                        crate::interp::cpowf([lane1(ar), lane1(ai)], [lane1(br), lane1(bi)]),
+                    ),
+                    other => (
+                        crate::interp::eval_unary_complex(other, [lane0(ar), lane0(ai)]),
+                        crate::interp::eval_unary_complex(other, [lane1(ar), lane1(ai)]),
+                    ),
+                };
+                store2(sre, dst, pair(z0[0], z1[0]));
+                store2(sim, dst, pair(z0[1], z1[1]));
+            }
+        }
+    }
+
+    /// Complex tile range using the 2-lane kernel.
+    pub(super) fn eval_range_complex2(
+        program: &FlatProgram,
+        in_re: &[&[f64]],
+        in_im: &[&[f64]],
+        params: ParamPlanes<'_>,
+        out: &OutComplexCols,
+        start: usize,
+        end: usize,
+        sre: &mut [f64],
+        sim: &mut [f64],
+    ) {
+        let mut p = start;
+        while p + PAIR <= end {
+            for ins in &program.instrs {
+                exec_complex2(program, ins, in_re, in_im, params, p, sre, sim);
+            }
+            for (o, &slot) in program.output_slots.iter().enumerate() {
+                let re = load2(sre, slot);
+                let im = load2(sim, slot);
+                let a = [lane0(re), lane1(re)];
+                let b = [lane0(im), lane1(im)];
+                // SAFETY: `p + PAIR <= end <= n_pts` and chunks are disjoint.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(a.as_ptr(), out.re[o].add(p), PAIR);
+                    std::ptr::copy_nonoverlapping(b.as_ptr(), out.im[o].add(p), PAIR);
+                }
+            }
+            p += PAIR;
+        }
+        if p < end {
+            for q in p..end {
+                super::eval_point_complex_soa(program, in_re, in_im, params, q, out, sre, sim);
+            }
+        }
+    }
 }
