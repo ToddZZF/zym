@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# Wrapper for the giac leg of the cross-library benchmark.
+#
+# Contract (benchmarks/compare/run_full_landscape.sh):
+#   * accept `--only-case <family>` and `--tag <tag>`
+#   * write JSONL only on stdout (build progress goes to stderr)
+#   * exit 0 on success
+#
+# Every (family, params) spec is run in its own process under `timeout`, so a
+# pathological case emits an explicit skip with the measured timeout instead
+# of hanging the campaign.  Within the process the driver does one untimed
+# warm-up and then the timed reps; the campaign's five fresh processes give
+# the minimum-over-processes number.
+#
+# Environment:
+#   GIAC_ROOT         giac source/build tree (default /home/todd/Code/giac-2.1.0)
+#   GIAC_CASE_TIMEOUT per-spec wall clock limit in seconds (default 120)
+set -euo pipefail
+
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+GIAC_ROOT="${GIAC_ROOT:-/home/todd/Code/giac-2.1.0}"
+CASE_TIMEOUT="${GIAC_CASE_TIMEOUT:-120}"
+BIN="$DIR/build/giac-bench"
+
+ONLY=""
+TAG="giac"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --only-case) ONLY="${2:-}"; shift 2 ;;
+        --only-case=*) ONLY="${1#*=}"; shift ;;
+        --tag) TAG="${2:-giac}"; shift 2 ;;
+        --tag=*) TAG="${1#*=}"; shift ;;
+        -h|--help)
+            echo "usage: $0 [--only-case <family>] [--tag giac]" >&2
+            exit 0 ;;
+        *) echo "giac harness: unknown argument '$1'" >&2; exit 2 ;;
+    esac
+done
+
+if [ ! -f "$GIAC_ROOT/src/.libs/libgiac.so" ]; then
+    echo "giac harness: missing $GIAC_ROOT/src/.libs/libgiac.so" >&2
+    echo "  build giac in $GIAC_ROOT first (see this directory's README)" >&2
+    exit 1
+fi
+
+if [ ! -x "$BIN" ] || [ "$DIR/driver.cc" -nt "$BIN" ] || \
+   [ "$DIR/Makefile" -nt "$BIN" ]; then
+    make -C "$DIR" -j4 GIAC="$GIAC_ROOT" >&2
+fi
+
+list_args=(--list)
+if [ -n "$ONLY" ]; then
+    list_args+=(--only-case "$ONLY")
+fi
+mapfile -t specs < <("$BIN" "${list_args[@]}")
+
+if [ "${#specs[@]}" -eq 0 ]; then
+    echo "giac harness: no specs for --only-case '$ONLY'" >&2
+    exit 0
+fi
+
+# A libtool-linked libgiac has DT_RUNPATH for the build tree and the private
+# GMP/MPFR; keep both on the loader path as a belt-and-braces measure.
+SYSROOT="${SYSROOT:-/tmp/full_landscape/sysroot}"
+export LD_LIBRARY_PATH="$GIAC_ROOT/src/.libs:$SYSROOT/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+emit_skip() {
+    local cse="$1" params="$2" reason="$3"
+    printf '{"lib":"giac","case":"%s","params":%s,"skipped":"%s"}\n' \
+        "$cse" "$params" "$reason"
+}
+
+while IFS=$'\t' read -r idx cse params; do
+    [ -n "${idx:-}" ] || continue
+    out="$(mktemp)"
+    set +e
+    timeout --signal=TERM --kill-after=10 "$CASE_TIMEOUT" \
+        "$BIN" --one "$idx" >"$out" 2>/dev/null
+    rc=$?
+    set -e
+    if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+        emit_skip "$cse" "$params" "timeout after ${CASE_TIMEOUT}s (giac case limit)"
+    elif [ "$rc" -ne 0 ]; then
+        emit_skip "$cse" "$params" "giac driver failed with exit code $rc"
+    elif ! grep -q '^{' "$out"; then
+        emit_skip "$cse" "$params" "giac driver produced no JSONL record"
+    else
+        grep '^{' "$out"
+    fi
+    rm -f "$out"
+done <<< "$(printf '%s\n' "${specs[@]}")"
+
+exit 0

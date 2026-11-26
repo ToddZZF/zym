@@ -13,15 +13,16 @@ use std::sync::Arc;
 use symbolica::domains::float::FloatField;
 use symbolica::domains::rational::{Rational, RationalField};
 use symbolica::evaluate::ExpressionEvaluator;
-use symbolica::poly::groebner::GroebnerBasis;
+use symbolica::poly::groebner::{GroebnerBasis, PolynomialSolution};
 use symbolica::poly::polynomial::MultivariatePolynomial;
 use symbolica::poly::series::SeriesDepth;
-use symbolica::poly::{GrevLexOrder, PolyVariable};
+use symbolica::poly::{GrevLexOrder, LexOrder, PolyVariable};
 use symbolica::prelude::*;
 
 type ZPoly = MultivariatePolynomial<IntegerRing, u16>;
 type FpPoly = MultivariatePolynomial<Zp, u16>;
 type QGrev = MultivariatePolynomial<RationalField, u16, GrevLexOrder>;
+type QLex = MultivariatePolynomial<RationalField, u16, LexOrder>;
 type FpGrev = MultivariatePolynomial<Zp, u16, GrevLexOrder>;
 
 const P: u32 = 998_244_353;
@@ -858,6 +859,46 @@ fn p51_katsura(n: usize) -> Vec<Vec<(Vec<u32>, i64)>> {
     out
 }
 
+/// `katsura(n)` exactly as the `solve_poly_system` contract states it:
+/// `f0 = u0 + 2*u1 + ... + 2*un - 1` and
+/// `f_i = sum_{j=-n..n} u_|j| * u_|i-j| - u_i` for `i = 1..=n`.
+/// This is deliberately not the older [`p51_katsura`] fixture used by the
+/// `groebner_*` families, whose equations are indexed `0..n-1`.
+fn p51_katsura_std(n: usize) -> Vec<Vec<(Vec<u32>, i64)>> {
+    let nv = n + 1;
+    let mut out = Vec::new();
+    let mut terms = vec![(vec![0u32; nv], -1i64)];
+    for i in 0..nv {
+        let mut ex = vec![0u32; nv];
+        ex[i] = 1;
+        terms.push((ex, if i == 0 { 1 } else { 2 }));
+    }
+    out.push(terms);
+    for i in 1..=n {
+        let mut acc: Vec<(Vec<u32>, i64)> = Vec::new();
+        for j in -(n as i64)..=(n as i64) {
+            let a = j.unsigned_abs() as usize;
+            let b = (i as i64 - j).unsigned_abs() as usize;
+            if a > n || b > n {
+                continue;
+            }
+            let mut ex = vec![0u32; nv];
+            ex[a] += 1;
+            ex[b] += 1;
+            if let Some(slot) = acc.iter_mut().find(|(e, _)| *e == ex) {
+                slot.1 += 1;
+            } else {
+                acc.push((ex, 1));
+            }
+        }
+        let mut ex = vec![0u32; nv];
+        ex[i] = 1;
+        acc.push((ex, -1));
+        out.push(acc);
+    }
+    out
+}
+
 fn p51_cyclic(n: usize) -> Vec<Vec<(Vec<u32>, i64)>> {
     let mut out = Vec::new();
     for d in 1..=n {
@@ -878,6 +919,10 @@ fn p51_cyclic(n: usize) -> Vec<Vec<(Vec<u32>, i64)>> {
 }
 
 fn p51_expr(terms: &[(Vec<u32>, i64)], n: usize) -> String {
+    p51_expr_named(terms, n, "x")
+}
+
+fn p51_expr_named(terms: &[(Vec<u32>, i64)], n: usize, prefix: &str) -> String {
     let mut parts = Vec::new();
     for (ex, c) in terms {
         if *c == 0 {
@@ -889,9 +934,9 @@ fn p51_expr(terms: &[(Vec<u32>, i64)], n: usize) -> String {
         }
         for (i, &e) in ex.iter().enumerate().take(n) {
             if e == 1 {
-                factors.push(format!("x{i}"));
+                factors.push(format!("{prefix}{i}"));
             } else if e > 1 {
-                factors.push(format!("x{i}^{e}"));
+                factors.push(format!("{prefix}{i}^{e}"));
             }
         }
         let body = if factors.is_empty() {
@@ -908,6 +953,15 @@ fn p51_vars(n: usize) -> Arc<Vec<PolyVariable>> {
     Arc::new(
         (0..n)
             .map(|i| parse_atom(&format!("x{i}")).try_into().unwrap())
+            .collect(),
+    )
+}
+
+fn p51_vars_named(names: &[&str]) -> Arc<Vec<PolyVariable>> {
+    Arc::new(
+        names
+            .iter()
+            .map(|n| parse_atom(n).try_into().unwrap())
             .collect(),
     )
 }
@@ -973,8 +1027,398 @@ fn p51_basis_sig<F: Ring>(
         .join("|")
 }
 
+// ----------------------------------------------------------------------
+// Phase 5D.2: zero-dimensional polynomial systems over Q
+//
+// Symbolica's public Gröbner API is exact: F4 over GRevLex, FGLM to Lex,
+// then `GroebnerBasis::solve`, which returns every solution in an algebraic
+// extension of Q. There is no numeric evaluator for `root(...)` atoms, so
+// the checksum evaluates each returned algebraic number here by finding the
+// roots of its minimal polynomial (the same Aberth solver the numerical
+// roots family uses) and selecting the embedding index in Symbolica's
+// canonical order: real roots increasing, then nonreal by (Re, Im).
+// ----------------------------------------------------------------------
+
+/// Exact solutions of a zero-dimensional system over Q.
+fn symbolica_solve_exact(
+    gens: &[Atom],
+    names: &[&str],
+) -> Result<Vec<PolynomialSolution<RationalField>>, String> {
+    let vars = p51_vars_named(names);
+    let ideal: Vec<QGrev> = gens
+        .iter()
+        .map(|g| {
+            g.to_polynomial(&Q, Some(vars.clone()))
+                .reorder::<GrevLexOrder>()
+        })
+        .collect();
+    let lex = GroebnerBasis::new(&ideal, false).change_order::<LexOrder>()?;
+    lex.solve()
+}
+
+fn canonical_root_key(re: f64, im: f64) -> (u8, f64, f64) {
+    let nonreal = im.abs() > 1e-6 * (1.0 + re.abs());
+    (u8::from(nonreal), re, im)
+}
+
+/// Numeric value of an exact algebraic number produced by
+/// `AlgebraicExtension::element_to_atom_simplified`.
+fn algebraic_atom_numeric(atom: &Atom) -> Result<(f64, f64), String> {
+    if let Some(r) = atom_rational(atom) {
+        return Ok((r.to_f64(), 0.0));
+    }
+    let root = Root::<RationalField>::try_from(atom.as_view())
+        .map_err(|e| format!("not a rational or root-of atom: {e}"))?;
+    let (poly, index) = root.into_parts();
+    let active: Vec<usize> = (0..poly.nvars()).filter(|&i| poly.degree(i) > 0).collect();
+    if active.len() != 1 {
+        return Err(format!(
+            "root polynomial has {} active variables",
+            active.len()
+        ));
+    }
+    let u = poly.to_univariate_from_univariate(active[0]);
+    let mut max_c = 0.0f64;
+    for c in u.coefficients() {
+        let v = c.to_f64().abs();
+        if !v.is_finite() {
+            return Err("minimal-polynomial coefficient does not fit f64".to_string());
+        }
+        max_c = max_c.max(v);
+    }
+    if max_c == 0.0 {
+        return Err("zero minimal polynomial".to_string());
+    }
+    // Scale to unit max coefficient: the roots are unchanged and the Aberth
+    // iteration avoids overflow for primitive elements with large heights.
+    let uf = u.map_coeff(
+        |c| Complex::new(F64(c.to_f64() / max_c), F64(0.0)),
+        FloatField::<Complex<F64>>::new(),
+    );
+    let roots = uf.roots(2000, &F64(1e-16)).unwrap_or_else(|r| r);
+    let mut found: Vec<(f64, f64)> = roots.iter().map(|z| (z.re.0, z.im.0)).collect();
+    found.sort_by(|a, b| {
+        canonical_root_key(a.0, a.1)
+            .partial_cmp(&canonical_root_key(b.0, b.1))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    if found.len() != u.degree() as usize {
+        return Err(format!(
+            "expected {} roots of the minimal polynomial, found {}",
+            u.degree(),
+            found.len()
+        ));
+    }
+    found
+        .get(index)
+        .copied()
+        .ok_or_else(|| format!("root index {index} out of bounds for {} roots", found.len()))
+}
+
+/// `n_real=<distinct real solutions>;r0=...;r1=...` in ascending
+/// lexicographic order of the solution tuples, coordinates flattened.
+/// Mirrors zym's `solve_poly_system_sig`: complex tuples are dropped,
+/// branches whose relative residual exceeds 1e-6 are dropped, and near-equal
+/// tuples collapse to one solution.
+fn solve_poly_checksum(
+    solutions: &[PolynomialSolution<RationalField>],
+    names: &[&str],
+    polys: &[QLex],
+) -> Result<String, String> {
+    let vars: Vec<PolyVariable> = names
+        .iter()
+        .map(|n| parse_atom(n).try_into().unwrap())
+        .collect();
+    let mut points: Vec<Vec<f64>> = Vec::new();
+    for sol in solutions {
+        let field = sol.field();
+        let mut coords = Vec::with_capacity(vars.len());
+        let mut is_real = true;
+        for var in &vars {
+            let value = sol
+                .get(var)
+                .ok_or_else(|| format!("solution has no value for {var}"))?;
+            let atom = field.element_to_atom_simplified(value);
+            let (re, im) = algebraic_atom_numeric(&atom)?;
+            if !re.is_finite() || !im.is_finite() || im.abs() > 1e-9 * (1.0 + re.abs()) {
+                is_real = false;
+                break;
+            }
+            coords.push(re);
+        }
+        if !is_real {
+            continue;
+        }
+        let residual = polys
+            .iter()
+            .map(|p| poly_relative_residual(p, &coords))
+            .fold(0.0f64, f64::max);
+        if !(residual <= 1e-6) {
+            continue;
+        }
+        points.push(coords);
+    }
+    points.sort_by(|a, b| {
+        for (x, y) in a.iter().zip(b.iter()) {
+            let ord = x.total_cmp(y);
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        std::cmp::Ordering::Equal
+    });
+    let mut distinct: Vec<Vec<f64>> = Vec::new();
+    for p in points {
+        let duplicate = distinct
+            .last()
+            .map(|q| {
+                q.iter()
+                    .zip(p.iter())
+                    .all(|(a, b)| (a - b).abs() <= 1e-9 * (1.0 + a.abs().max(b.abs())))
+            })
+            .unwrap_or(false);
+        if !duplicate {
+            distinct.push(p);
+        }
+    }
+    let mut out = format!("n_real={}", distinct.len());
+    let mut index = 0usize;
+    for p in &distinct {
+        for &v in p {
+            out.push_str(&format!(";r{index}={}", fmt_sig15(v)));
+            index += 1;
+        }
+    }
+    Ok(out)
+}
+
+/// 15 significant digits in the same shape zym's fixture emits
+/// (`{:.14e}`, with exact zero printed as `0`).
+fn fmt_sig15(v: f64) -> String {
+    if v == 0.0 {
+        "0".to_string()
+    } else {
+        format!("{v:.14e}")
+    }
+}
+
+/// Scale-free residual `|sum a_i x^e| / sum |a_i x^e|` of a Q-polynomial.
+fn poly_relative_residual(p: &QLex, point: &[f64]) -> f64 {
+    let mut sum = 0.0f64;
+    let mut scale = 0.0f64;
+    for t in p {
+        let mut term = t.coefficient.to_f64();
+        for (j, &e) in t.exponents.iter().enumerate() {
+            for _ in 0..e {
+                term *= point[j];
+            }
+        }
+        sum += term;
+        scale += term.abs();
+    }
+    if scale == 0.0 {
+        0.0
+    } else {
+        sum.abs() / scale
+    }
+}
+
+// ----------------------------------------------------------------------
+// Phase 5D.2: simplify_fast_10k over the shared prefix corpus
+//
+// The corpus is the file every leg must consume,
+// benchmarks/compare/harnesses/corpus/simplify_10k.txt: the 10,000 prefix
+// token streams of benchmarks/p45_simplipy/src/main.rs (single SplitMix64
+// stream, seed 0x5EED5EED, depth 6), one token per line. Symbolica has no
+// general `simplify` front end; its atoms are canonicalized by construction,
+// so the measured pass is token -> Atom construction (constant folding and
+// like-term collection happen here) followed by `Atom::expand_num`, which
+// distributes numeric factors. `nodes` counts the resulting Atom tree.
+// ----------------------------------------------------------------------
+
+fn corpus_path() -> std::path::PathBuf {
+    match std::env::var("SIMPLIFY_10K_CORPUS") {
+        Ok(p) => std::path::PathBuf::from(p),
+        Err(_) => std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../compare/harnesses/corpus/simplify_10k.txt"
+        )),
+    }
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xCBF2_9CE4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
+}
+
+const SIMPLIFY_FUNS: [&str; 11] = [
+    "sin", "cos", "tan", "exp", "log", "abs", "sinh", "cosh", "tanh", "asin", "atan",
+];
+
+fn prefix_arity(tok: &str) -> usize {
+    match tok {
+        "+" | "*" | "pow" => 2,
+        t if SIMPLIFY_FUNS.contains(&t) => 1,
+        _ => 0,
+    }
+}
+
+/// Group a flat prefix token stream into (start, end) expression spans.
+fn prefix_groups(tokens: &[&str]) -> Result<Vec<(usize, usize)>, String> {
+    let mut out = Vec::new();
+    let mut need = 0i64;
+    let mut start = 0usize;
+    for (i, tok) in tokens.iter().enumerate() {
+        if need == 0 {
+            start = i;
+            need = 1;
+        }
+        need -= 1;
+        need += prefix_arity(tok) as i64;
+        if need == 0 {
+            out.push((start, i + 1));
+        }
+    }
+    if need != 0 {
+        return Err("truncated prefix stream".to_string());
+    }
+    Ok(out)
+}
+
+fn simplify_fun_atom(name: &str, arg: Atom) -> Atom {
+    match name {
+        "sin" => function!(symbol!("sin"), arg),
+        "cos" => function!(symbol!("cos"), arg),
+        "tan" => function!(symbol!("tan"), arg),
+        "exp" => function!(symbol!("exp"), arg),
+        "log" => function!(symbol!("log"), arg),
+        "abs" => function!(symbol!("abs"), arg),
+        "sinh" => function!(symbol!("sinh"), arg),
+        "cosh" => function!(symbol!("cosh"), arg),
+        "tanh" => function!(symbol!("tanh"), arg),
+        "asin" => function!(symbol!("asin"), arg),
+        "atan" => function!(symbol!("atan"), arg),
+        _ => unreachable!("unknown corpus function {name}"),
+    }
+}
+
+fn build_prefix_atom(
+    tokens: &[&str],
+    pos: &mut usize,
+    vars: &mut HashMap<String, Atom>,
+) -> Result<Atom, String> {
+    let tok = *tokens
+        .get(*pos)
+        .ok_or_else(|| "token stream ended early".to_string())?;
+    *pos += 1;
+    match tok {
+        "+" => {
+            let a = build_prefix_atom(tokens, pos, vars)?;
+            let b = build_prefix_atom(tokens, pos, vars)?;
+            Ok(a + b)
+        }
+        "*" => {
+            let a = build_prefix_atom(tokens, pos, vars)?;
+            let b = build_prefix_atom(tokens, pos, vars)?;
+            Ok(a * b)
+        }
+        "pow" => {
+            let a = build_prefix_atom(tokens, pos, vars)?;
+            let b = build_prefix_atom(tokens, pos, vars)?;
+            Ok(a.pow(b))
+        }
+        t if SIMPLIFY_FUNS.contains(&t) => {
+            let a = build_prefix_atom(tokens, pos, vars)?;
+            Ok(simplify_fun_atom(t, a))
+        }
+        t if t.starts_with('x') => Ok(vars
+            .entry(t.to_string())
+            .or_insert_with(|| parse_atom(t))
+            .clone()),
+        t if t.contains('/') => {
+            let (num, den) = t
+                .split_once('/')
+                .ok_or_else(|| format!("bad rational token {t}"))?;
+            let n: i64 = num.parse().map_err(|_| format!("bad numerator {t}"))?;
+            let d: i64 = den.parse().map_err(|_| format!("bad denominator {t}"))?;
+            Ok(Atom::num((n, d)))
+        }
+        t => {
+            let v: i64 = t.parse().map_err(|_| format!("bad token {t}"))?;
+            Ok(Atom::num(v))
+        }
+    }
+}
+
+fn atom_nodes(expr: &Atom) -> usize {
+    match expr.as_view() {
+        AtomView::Num(_) | AtomView::Var(_) => 1,
+        AtomView::Add(a) => 1 + a.iter().map(|c| atom_nodes(&c.to_owned())).sum::<usize>(),
+        AtomView::Mul(m) => 1 + m.iter().map(|c| atom_nodes(&c.to_owned())).sum::<usize>(),
+        AtomView::Pow(p) => {
+            let (base, exp) = p.get_base_exp();
+            1 + atom_nodes(&base.to_owned()) + atom_nodes(&exp.to_owned())
+        }
+        AtomView::Fun(f) => 1 + f.iter().map(|c| atom_nodes(&c.to_owned())).sum::<usize>(),
+    }
+}
+
+/// Process every expression span once; returns (processed, node total).
+fn run_simplify_corpus(tokens: &[&str], groups: &[(usize, usize)]) -> (usize, u64) {
+    let mut vars: HashMap<String, Atom> = HashMap::new();
+    let mut ok = 0usize;
+    let mut nodes = 0u64;
+    for &(start, end) in groups {
+        let mut pos = start;
+        if let Ok(expr) = build_prefix_atom(tokens, &mut pos, &mut vars) {
+            if pos == end {
+                let out = expr.expand_num();
+                nodes += atom_nodes(&out) as u64;
+                ok += 1;
+            }
+        }
+    }
+    (ok, nodes)
+}
+
+/// The shared `bigint_mul` fixture: little-endian 64-bit limbs
+/// `seed*(i+1) + 0x9E3779B97F4A7C15 | 1`, `ceil(bits/64)` of them.
+fn symbolica_big_int(bits: usize, seed: u64) -> Integer {
+    let mut value = Integer::from(0u64);
+    for i in 0..bits.div_ceil(64) {
+        let limb = seed
+            .wrapping_mul(i as u64 + 1)
+            .wrapping_add(0x9E37_79B9_7F4A_7C15)
+            | 1;
+        value = (value << 64u32) + Integer::from(limb);
+    }
+    value
+}
+
 fn main() {
     let zp = Zp::new(P);
+
+    // ------------------------------------------------------------------
+    // Phase 5D.2: big integers
+    // ------------------------------------------------------------------
+    if enabled("bigint_mul") {
+        for bits in [1024usize, 16_384, 131_072] {
+            let a = symbolica_big_int(bits, 0x1234_5678);
+            let b = symbolica_big_int(bits, 0x9abc_def0);
+            timed(
+                "bigint_mul",
+                &format!("{{\"bits\":{bits}}}"),
+                if bits < 4096 { 20 } else { 10 },
+                || &a * &b,
+                |c| format!("{}", c.to_string().len()),
+                "Symbolica Integer (malachite backend) multiply",
+            );
+        }
+    }
 
     if enabled("fateman_z") {
         for d in [8u32, 10, 12, 14] {
@@ -1022,55 +1466,68 @@ fn main() {
     }
 
     if enabled("sparse_mul_zp") {
-        let a = parse_fp(&sparse_string(1000, 0xA1), &zp);
-        let b = parse_fp(&sparse_string(1000, 0xB2), &zp);
-        timed(
-            "sparse_mul_zp",
-            &format!("{{\"vars\":3,\"terms\":1000,\"p\":{P}}}"),
-            5,
-            || &a * &b,
-            |c| format!("{}", c.nterms()),
-            "Symbolica sparse finite-field multiply",
-        );
+        for (terms, seed_a, seed_b, base) in [
+            (1000usize, 0xA1u64, 0xB2u64, 5usize),
+            (4000, 0xC3, 0xD4, 2),
+        ] {
+            let a = parse_fp(&sparse_string(terms, seed_a), &zp);
+            let b = parse_fp(&sparse_string(terms, seed_b), &zp);
+            timed(
+                "sparse_mul_zp",
+                &format!("{{\"vars\":3,\"terms\":{terms},\"p\":{P}}}"),
+                base,
+                || &a * &b,
+                |c| format!("{}", c.nterms()),
+                "Symbolica sparse finite-field multiply",
+            );
+        }
     }
 
     if enabled("gcd_z") || enabled("gcd_zp") {
-        let g_str = "x^2*y+y^2*z+z^2*x+x*y*z+x+y+z+1";
-        let p_str = "x^2*z+y^2*x+z^2+x*y+3";
-        let q_str = "x*y^2+y*z^2+x*z+y+5";
-        let g = parse_z(g_str);
-        let a = &g * &parse_z(p_str);
-        let b = &g * &parse_z(q_str);
-        if enabled("gcd_z") {
-            timed(
-                "gcd_z",
-                &format!(
-                    "{{\"size\":\"medium\",\"vars\":3,\"a_terms\":{},\"b_terms\":{}}}",
-                    a.nterms(),
-                    b.nterms()
-                ),
-                5,
-                || a.gcd(&b),
-                |d| format!("{}", d.nterms()),
-                "Symbolica integer GCD",
-            );
-        }
-        let gf = parse_fp(g_str, &zp);
-        let af = &gf * &parse_fp(p_str, &zp);
-        let bf = &gf * &parse_fp(q_str, &zp);
-        if enabled("gcd_zp") {
-            timed(
-                "gcd_zp",
-                &format!(
-                    "{{\"size\":\"medium\",\"vars\":3,\"p\":{P},\"a_terms\":{},\"b_terms\":{}}}",
-                    af.nterms(),
-                    bf.nterms()
-                ),
-                5,
-                || af.gcd(&bf),
-                |d| format!("{}", d.nterms()),
-                "Symbolica finite-field GCD",
-            );
+        let fixtures = [
+            ("small", "x+y+z+1", "x^2*y+y*z^2+3", "x*y*z+z^2+5"),
+            (
+                "medium",
+                "x^2*y+y^2*z+z^2*x+x*y*z+x+y+z+1",
+                "x^2*z+y^2*x+z^2+x*y+3",
+                "x*y^2+y*z^2+x*z+y+5",
+            ),
+        ];
+        for (label, g_str, p_str, q_str) in fixtures {
+            let g = parse_z(g_str);
+            let a = &g * &parse_z(p_str);
+            let b = &g * &parse_z(q_str);
+            if enabled("gcd_z") {
+                timed(
+                    "gcd_z",
+                    &format!(
+                        "{{\"size\":\"{label}\",\"vars\":3,\"a_terms\":{},\"b_terms\":{}}}",
+                        a.nterms(),
+                        b.nterms()
+                    ),
+                    if label == "small" { 10 } else { 5 },
+                    || a.gcd(&b),
+                    |d| format!("{}", d.nterms()),
+                    "Symbolica integer GCD",
+                );
+            }
+            let gf = parse_fp(g_str, &zp);
+            let af = &gf * &parse_fp(p_str, &zp);
+            let bf = &gf * &parse_fp(q_str, &zp);
+            if enabled("gcd_zp") {
+                timed(
+                    "gcd_zp",
+                    &format!(
+                        "{{\"size\":\"{label}\",\"vars\":3,\"p\":{P},\"a_terms\":{},\"b_terms\":{}}}",
+                        af.nterms(),
+                        bf.nterms()
+                    ),
+                    if label == "small" { 20 } else { 5 },
+                    || af.gcd(&bf),
+                    |d| format!("{}", d.nterms()),
+                    "Symbolica finite-field GCD",
+                );
+            }
         }
     }
 
@@ -1431,6 +1888,14 @@ fn main() {
                 "Symbolica scalar evaluator loop",
             );
         }
+        for n_pts in [65_536usize, 1_000_000] {
+            emit_skip(
+                "jit_eval_medium",
+                &format!("{{\"phase\":\"eval\",\"n_pts\":{n_pts},\"tier\":\"gpu-f32\"}}"),
+                "Symbolica 3.0.2 exposes no GPU/WebGPU batch evaluator; only the CPU \
+                 ExpressionEvaluator is available",
+            );
+        }
     }
 
     if enabled("jit_eval_large_dag") {
@@ -1469,14 +1934,36 @@ fn main() {
             },
             "Symbolica scalar evaluator loop on ~1,000 ops",
         );
+        for variant in ["nocpe", "noreuse", "scalar"] {
+            emit_skip(
+                "jit_eval_large_dag",
+                &format!("{{\"phase\":\"compile\",\"variant\":\"{variant}\"}}"),
+                "Symbolica's ExpressionEvaluator has a single compile path; no CPE/reuse/\
+                 scalar variants exist to measure",
+            );
+        }
+        emit_skip(
+            "jit_eval_large_dag",
+            &format!("{{\"phase\":\"eval\",\"n_pts\":{n_pts},\"tier\":\"gpu-f32\"}}"),
+            "Symbolica 3.0.2 exposes no GPU/WebGPU batch evaluator; only the CPU \
+             ExpressionEvaluator is available",
+        );
     }
 
     if enabled("jit_bode_50stage") {
-        emit_skip(
-            "jit_bode_50stage",
+        for params in [
+            "{\"phase\":\"solve\",\"nodes\":50}",
+            "{\"phase\":\"compile\",\"nodes\":50}",
             "{\"phase\":\"sweep\",\"n_freq\":100000}",
-            "Symbolica path does not expose an MNA transfer function or complex batch evaluator",
-        );
+            "{\"phase\":\"end2end\",\"n_freq\":100000}",
+        ] {
+            emit_skip(
+                "jit_bode_50stage",
+                params,
+                "Symbolica path does not expose an MNA ladder builder, a transfer-function \
+                 compiler or a complex batch evaluator",
+            );
+        }
     }
 
     if enabled("solve_univar") {
@@ -2126,6 +2613,7 @@ fn main() {
         let cases = [
             ("katsura4_fp", p51_katsura(4), 5usize),
             ("cyclic4_fp", p51_cyclic(4), 4usize),
+            ("katsura5_fp", p51_katsura(5), 6usize),
         ];
         for (variant, terms, nv) in cases {
             let vars = p51_vars(nv);
@@ -2158,6 +2646,7 @@ fn main() {
         let cases = [
             ("katsura3_q", p51_katsura(3), 4usize),
             ("cyclic4_q", p51_cyclic(4), 4usize),
+            ("katsura4_q", p51_katsura(4), 5usize),
         ];
         for (variant, terms, nv) in cases {
             let vars = p51_vars(nv);
@@ -2186,18 +2675,152 @@ fn main() {
         }
     }
 
-    for variant in ["det_4x4", "solve_4x4", "charpoly_4x4"] {
-        emit_skip(
-            "sym_matrix",
-            &format!("{{\"variant\":\"{variant}\"}}"),
-            "Symbolica 3.0.2 exposes no general symbolic-matrix det/solve/charpoly API in this harness",
-        );
+    if enabled("solve_poly_system") {
+        let mut systems: Vec<(&str, Vec<Atom>, Vec<&'static str>)> = Vec::new();
+        {
+            let n = 3usize;
+            let gens: Vec<Atom> = p51_katsura_std(n)
+                .iter()
+                .map(|t| parse_atom(&p51_expr_named(t, n + 1, "u")))
+                .collect();
+            systems.push(("katsura3", gens, vec!["u0", "u1", "u2", "u3"]));
+        }
+        systems.push((
+            "circle_hyperbola",
+            vec![parse_atom("x^2+y^2-1"), parse_atom("x*y-1")],
+            vec!["x", "y"],
+        ));
+        for (variant, gens, names) in systems {
+            let params = format!("{{\"variant\":\"{variant}\"}}");
+            let vars = p51_vars_named(&names);
+            let polys: Vec<QLex> = gens
+                .iter()
+                .map(|g| g.to_polynomial(&Q, Some(vars.clone())))
+                .collect();
+            match symbolica_solve_exact(&gens, &names) {
+                Err(e) => emit_skip(
+                    "solve_poly_system",
+                    &params,
+                    &format!("Symbolica GroebnerBasis::solve failed: {e}"),
+                ),
+                Ok(sols) => {
+                    if let Err(e) = solve_poly_checksum(&sols, &names, &polys) {
+                        emit_skip(
+                            "solve_poly_system",
+                            &params,
+                            &format!(
+                                "Symbolica 3.0.2 has no numeric evaluator for algebraic \
+                                 solutions; evaluating the returned root(...) atoms failed: {e}"
+                            ),
+                        );
+                        continue;
+                    }
+                    timed(
+                        "solve_poly_system",
+                        &params,
+                        2,
+                        || symbolica_solve_exact(&gens, &names),
+                        |res| match res {
+                            Ok(sols) => solve_poly_checksum(sols, &names, &polys)
+                                .unwrap_or_else(|e| format!("error={e}")),
+                            Err(e) => format!("error={e}"),
+                        },
+                        "Symbolica F4 (GRevLex) + FGLM + exact algebraic solve; \
+                         numeric checksum evaluation untimed; single-threaded \
+                         unlicensed build",
+                    );
+                }
+            }
+        }
     }
-    for variant in ["hnf_8x8", "snf_6x6", "lll_10x10"] {
-        emit_skip(
-            "int_forms",
-            &format!("{{\"variant\":\"{variant}\"}}"),
-            "Symbolica 3.0.2 exposes no integer HNF/SNF/LLL API in this harness",
-        );
+
+    if enabled("simplify_fast_10k") {
+        let params = "{\"variant\":\"splitmix64_d6\"}";
+        let path = corpus_path();
+        match std::fs::read(&path) {
+            Err(e) => emit_skip(
+                "simplify_fast_10k",
+                params,
+                &format!("shared corpus {} is unreadable: {e}", path.display()),
+            ),
+            Ok(bytes) => {
+                let digest = fnv1a64(&bytes);
+                match std::str::from_utf8(&bytes) {
+                    Err(e) => emit_skip(
+                        "simplify_fast_10k",
+                        params,
+                        &format!("shared corpus {} is not UTF-8: {e}", path.display()),
+                    ),
+                    Ok(text) => {
+                        let tokens: Vec<&str> = text.lines().filter(|l| !l.is_empty()).collect();
+                        match prefix_groups(&tokens) {
+                            Err(e) => emit_skip(
+                                "simplify_fast_10k",
+                                params,
+                                &format!("shared corpus {} is malformed: {e}", path.display()),
+                            ),
+                            Ok(groups) => {
+                                let n_expr = groups.len();
+                                timed(
+                                    "simplify_fast_10k",
+                                    params,
+                                    1,
+                                    || run_simplify_corpus(&tokens, &groups),
+                                    |(ok, nodes)| {
+                                        format!(
+                                            "n={n_expr};ok={ok};corpus={digest:016x};nodes={nodes}"
+                                        )
+                                    },
+                                    "Symbolica canonical Atom construction + expand_num over \
+                                     the shared 10k prefix corpus; single-threaded \
+                                     unlicensed build",
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if enabled("det_z") {
+        for n in [8usize, 16, 32, 48, 64, 96, 128] {
+            emit_skip(
+                "det_z",
+                &format!("{{\"n\":{n}}}"),
+                "Symbolica 3.0.2 exposes no matrix type or integer determinant API \
+                 (its public surface has no dense linear algebra; Atom::solve is an \
+                 equation solver, not a determinant kernel)",
+            );
+        }
+    }
+    if enabled("solve_q") {
+        for n in [8usize, 16, 32, 64] {
+            emit_skip(
+                "solve_q",
+                &format!("{{\"n\":{n},\"rhs_cols\":1}}"),
+                "Symbolica 3.0.2 exposes no matrix solve/LU API and no exact \
+                 rational solution certificate; Atom::solve is a symbolic equation \
+                 solver, not the matrix kernel this case measures",
+            );
+        }
+    }
+    if enabled("sym_matrix") {
+        for variant in ["det_4x4", "solve_4x4", "charpoly_4x4"] {
+            emit_skip(
+                "sym_matrix",
+                &format!("{{\"variant\":\"{variant}\"}}"),
+                "Symbolica 3.0.2 exposes no general symbolic-matrix det/solve/charpoly API in this harness",
+            );
+        }
+    }
+    if enabled("int_forms") {
+        for variant in ["hnf_8x8", "snf_6x6", "lll_10x10"] {
+            emit_skip(
+                "int_forms",
+                &format!("{{\"variant\":\"{variant}\"}}"),
+                "Symbolica 3.0.2 exposes no integer HNF/SNF/LLL API in this harness",
+            );
+        }
     }
 }

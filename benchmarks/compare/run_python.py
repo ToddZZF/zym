@@ -14,6 +14,7 @@ Usage:
 import argparse
 import json
 import math
+import os
 import statistics
 import sys
 import time
@@ -217,11 +218,14 @@ P5_RESULTANT_VARIANTS = ("univar_deg8", "bivar_deg5")
 # ----------------------------------------------------------------------
 
 P51_VARIANTS = {
-    "groebner_fp": ["katsura4_fp", "cyclic4_fp"],
-    "groebner_q": ["katsura3_q", "cyclic4_q"],
+    # katsura5_fp is in the matrix because zym's F4 solves it in 3.4 ms
+    # (basis_len=22), far inside the 5 s gate.
+    "groebner_fp": ["katsura4_fp", "cyclic4_fp", "katsura5_fp"],
+    "groebner_q": ["katsura3_q", "cyclic4_q", "katsura4_q"],
     "sym_matrix": ["det_4x4", "solve_4x4", "charpoly_4x4"],
     "int_forms": ["hnf_8x8", "snf_6x6", "lll_10x10"],
 }
+
 
 
 def p51_katsura_q(n: int):
@@ -430,12 +434,249 @@ def p51_skip_all(lib: str, args, reason: str) -> None:
         "sym_matrix": [{"variant": v} for v in P51_VARIANTS["sym_matrix"]],
         "int_forms": [{"variant": v} for v in P51_VARIANTS["int_forms"]],
     }
-    if not enabled(args.only, "groebner_fp") and not enabled(args.only, "groebner_q") \
-            and not enabled(args.only, "sym_matrix") and not enabled(args.only, "int_forms"):
-        return
     for case, plist in params.items():
+        if not enabled(args.only, case):
+            continue
         for p in plist:
             emit_skip(lib, case, p, reason)
+
+
+def p51_skip_one(lib: str, args, case: str, variants, reason: str) -> None:
+    """One skip per variant, with exactly the implementing legs' params."""
+    if not enabled(args.only, case):
+        return
+    for variant in variants:
+        params = {"variant": variant}
+        if case == "groebner_fp":
+            params["p"] = P
+        emit_skip(lib, case, params, reason)
+
+
+# ----------------------------------------------------------------------
+# Phase 5D.2 fixtures: polynomial systems and the simplify_fast corpus
+#
+# Both contracts are fixed by examples/cross_bench.rs (g_katsura_std_q,
+# g_circle_hyperbola_q, solve_poly_system_sig, load_simplify_corpus).
+# ----------------------------------------------------------------------
+
+P52_SYSTEM_VARIANTS = ("katsura3", "circle_hyperbola")
+
+
+def p52_katsura_std_terms(n: int):
+    """`katsura(n)` exactly as the solve_poly_system contract states it.
+
+    f0 = u0 + 2*u1 + ... + 2*un - 1 and, for i = 1..=n,
+    f_i = sum_{j=-n..n} u_|j| * u_|i-j| - u_i with u_k = 0 for k > n.
+    Note the index range starts at 1 (g_katsura_std_q), unlike the older
+    `g_katsura_q` fixture used by the groebner_* families.
+    """
+    nv = n + 1
+    out = []
+    terms = [(tuple([0] * nv), -1)]
+    for i in range(nv):
+        ex = [0] * nv
+        ex[i] = 1
+        terms.append((tuple(ex), 1 if i == 0 else 2))
+    out.append(terms)
+    for i in range(1, n + 1):
+        acc = {}
+        for j in range(-n, n + 1):
+            a = abs(j)
+            b = abs(i - j)
+            if a > n or b > n:
+                continue
+            ex = [0] * nv
+            ex[a] += 1
+            ex[b] += 1
+            acc[tuple(ex)] = acc.get(tuple(ex), 0) + 1
+        ex = [0] * nv
+        ex[i] = 1
+        acc[tuple(ex)] = acc.get(tuple(ex), 0) - 1
+        out.append(list(acc.items()))
+    return out
+
+
+P52_CIRCLE_HYPERBOLA = [
+    [((2, 0), 1), ((0, 2), 1), ((0, 0), -1)],
+    [((1, 1), 1), ((0, 0), -1)],
+]
+
+
+def p52_terms_expr(sp, terms, syms):
+    return sp.expand(sum(c * sp.prod([syms[i] ** e[i] for i in range(len(e))])
+                         for e, c in terms))
+
+
+def p52_sig15(v: float) -> str:
+    """15 significant digits in zym's `{:.14e}` form (0 stays exact)."""
+    if v == 0.0:
+        return "0"
+    mant, exp = ("%.14e" % v).split("e")
+    sign = "-" if exp.startswith("-") else ""
+    return f"{mant}e{sign}{exp.lstrip('+-').lstrip('0') or '0'}"
+
+
+def p52_relative_residual(terms, coords) -> float:
+    """|sum a_i x^e| / sum |a_i x^e| in double, as in cross_bench.rs."""
+    total = 0.0
+    scale = 0.0
+    for exp, c in terms:
+        term = float(c)
+        for j, e in enumerate(exp):
+            for _ in range(int(e)):
+                term *= coords[j]
+        total += term
+        scale += abs(term)
+    return 0.0 if scale == 0.0 else abs(total) / scale
+
+
+def p52_solution_checksum(raw, polys) -> str:
+    """Vet, sort and print solutions exactly like solve_poly_system_sig.
+
+    `raw` is a list of solutions, each a list of complex coordinates (one
+    per variable, in contract variable order); `polys` are the contract's
+    term lists, used for the residual gate.
+    """
+    nv = len(polys[0][0][0])
+    points = []
+    for sol in raw:
+        if len(sol) != nv:
+            raise ValueError(f"solution has {len(sol)} coordinates, want {nv}")
+        coords = []
+        real = True
+        for z in sol:
+            re, im = float(z.real), float(z.imag)
+            if not math.isfinite(re) or not math.isfinite(im):
+                raise ValueError("non-finite solution coordinate")
+            if abs(im) > 1e-9 * (1.0 + abs(re)):
+                real = False
+                break
+            coords.append(re)
+        if not real:
+            continue
+        residual = max(p52_relative_residual(p, coords) for p in polys)
+        if not residual <= 1e-6:
+            continue
+        points.append(coords)
+    points.sort()
+    distinct = []
+    for p in points:
+        if distinct and all(abs(a - b) <= 1e-9 * (1.0 + max(abs(a), abs(b)))
+                            for a, b in zip(distinct[-1], p)):
+            continue
+        distinct.append(p)
+    parts = [f"n_real={len(distinct)}"]
+    index = 0
+    for p in distinct:
+        for v in p:
+            parts.append(f"r{index}={p52_sig15(v)}")
+            index += 1
+    return ";".join(parts)
+
+
+def p52_skip_systems(lib: str, args, reason: str) -> None:
+    """One skip per solve_poly_system variant, with the measured params."""
+    if not enabled(args.only, "solve_poly_system"):
+        return
+    for variant in P52_SYSTEM_VARIANTS:
+        emit_skip(lib, "solve_poly_system", {"variant": variant}, reason)
+
+
+P52_CORPUS_REL = "benchmarks/compare/harnesses/corpus/simplify_10k.txt"
+P52_CORPUS_PARAMS = {"variant": "splitmix64_d6"}
+P52_FNV_OFFSET = 0xCBF2_9CE4_8422_2325
+P52_FNV_PRIME = 0x0000_0100_0000_01B3
+P52_FUN_TOKENS = ("sin", "cos", "tan", "exp", "log", "abs", "sinh", "cosh",
+                  "tanh", "asin", "atan")
+
+
+def p52_corpus_path():
+    here = os.path.dirname(os.path.abspath(__file__))
+    root = os.path.dirname(os.path.dirname(here))
+    return os.path.join(root, P52_CORPUS_REL)
+
+
+def p52_load_corpus():
+    """The shared token-per-line corpus, its FNV-1a digest and parsed ASTs."""
+    path = p52_corpus_path()
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"corpus not found: {path}")
+    with open(path, "rb") as fh:
+        content = fh.read()
+    digest = P52_FNV_OFFSET
+    for byte in content:
+        digest = ((digest ^ byte) * P52_FNV_PRIME) & M64
+    text = content.decode("utf-8")
+    if not text.endswith("\n") or "\r" in text:
+        raise ValueError("corpus must be LF-terminated lines with a trailing "
+                         "newline")
+    tokens = text.split("\n")[:-1]
+    exprs = []
+    i = 0
+    while i < len(tokens):
+        ast, i = p52_parse_prefix(tokens, i)
+        exprs.append(ast)
+    return tokens, digest, exprs
+
+
+def p52_parse_prefix(tokens, i):
+    tok = tokens[i]
+    if tok in ("+", "*", "pow"):
+        left, i = p52_parse_prefix(tokens, i + 1)
+        right, i = p52_parse_prefix(tokens, i)
+        return ({"+": "add", "*": "mul", "pow": "pow"}[tok], left, right), i
+    if tok in P52_FUN_TOKENS:
+        arg, i = p52_parse_prefix(tokens, i + 1)
+        return ("fun", tok, arg), i
+    if len(tok) > 1 and tok[0] == "x" and tok[1:].isdigit():
+        return ("var", int(tok[1:])), i + 1
+    if "/" in tok:
+        num, den = tok.split("/", 1)
+        return ("rat", int(num), int(den)), i + 1
+    return ("int", int(tok)), i + 1
+
+
+def p52_sympy_build(sp, ast, xs, fnmap):
+    kind = ast[0]
+    if kind == "var":
+        return xs[ast[1]]
+    if kind == "int":
+        return sp.Integer(ast[1])
+    if kind == "rat":
+        return sp.Rational(ast[1], ast[2])
+    if kind == "add":
+        return p52_sympy_build(sp, ast[1], xs, fnmap) \
+            + p52_sympy_build(sp, ast[2], xs, fnmap)
+    if kind == "mul":
+        return p52_sympy_build(sp, ast[1], xs, fnmap) \
+            * p52_sympy_build(sp, ast[2], xs, fnmap)
+    if kind == "pow":
+        return p52_sympy_build(sp, ast[1], xs, fnmap) \
+            ** p52_sympy_build(sp, ast[2], xs, fnmap)
+    return fnmap[ast[1]](p52_sympy_build(sp, ast[2], xs, fnmap))
+
+
+def p52_sympy_simplify_checksum(sp, fn) -> str:
+    """n/ok/corpus/nodes over the shared corpus.
+
+    `fn` maps a SymPy expression to the library's fast-simplify result; it is
+    called once per expression and counts as processed only when it returns.
+    """
+    _tokens, digest, asts = p52_load_corpus()
+    n = len(asts)
+    xs = sp.symbols("x0 x1 x2")
+    fnmap = {name: getattr(sp, "Abs" if name == "abs" else name)
+             for name in P52_FUN_TOKENS}
+    ok = 0
+    nodes = 0
+    for ast in asts:
+        try:
+            out = fn(p52_sympy_build(sp, ast, xs, fnmap))
+            nodes += sp.count_ops(out)
+            ok += 1
+        except Exception:  # noqa: BLE001 - counted as not processed
+            continue
+    return f"n={n};ok={ok};corpus={digest:016x};nodes={nodes}"
 
 
 # ----------------------------------------------------------------------
@@ -798,6 +1039,104 @@ def run_gmpy2(args) -> None:
                     lambda c: int(c).bit_length(),
                     "GMP gcd")
 
+    # ---- Phase 5D.2 D-A: exact polynomial multiplication with mpz
+    # coefficients.  gmpy2 exposes no polynomial type, so the convolution
+    # itself is harness code and every coefficient operation is GMP's
+    # arbitrary-precision integer.  The operands and the reported checksums
+    # are the cross_bench fixtures: f*(f+1) for (1+x+y+z)^d, the LCG
+    # coefficient streams for univar_mul_z, and the seeded sparse_terms
+    # polynomials for sparse_mul_zp (duplicate exponents are summed, as
+    # cross_bench's normalize() does).
+    def gmul(a, b, modulus=None):
+        out = {}
+        get = out.get
+        if not a or not b:
+            return out
+        if len(next(iter(a))) == 3:
+            for (x1, y1, z1), c1 in a.items():
+                for (x2, y2, z2), c2 in b.items():
+                    e = (x1 + x2, y1 + y2, z1 + z2)
+                    out[e] = get(e, 0) + c1 * c2
+        else:
+            for (w1, x1, y1, z1), c1 in a.items():
+                for (w2, x2, y2, z2), c2 in b.items():
+                    e = (w1 + w2, x1 + x2, y1 + y2, z1 + z2)
+                    out[e] = get(e, 0) + c1 * c2
+        if modulus is not None:
+            out = {e: c % modulus for e, c in out.items() if c % modulus}
+        return out
+
+    def fateman_pow(d, modulus=None):
+        step = {(0, 0, 0, 0): gmpy2.mpz(1), (1, 0, 0, 0): gmpy2.mpz(1),
+                (0, 1, 0, 0): gmpy2.mpz(1), (0, 0, 1, 0): gmpy2.mpz(1),
+                (0, 0, 0, 1): gmpy2.mpz(1)}
+        f = {(0, 0, 0, 0): gmpy2.mpz(1)}
+        for _ in range(d):
+            f = gmul(f, step, modulus)
+        return f
+
+    def sparse_poly(terms, seed):
+        poly = {}
+        for e, c in sparse_terms(terms, seed):
+            poly[e] = (poly.get(e, gmpy2.mpz(0)) + c) % P
+        return {e: c for e, c in poly.items() if c}
+
+    if enabled(args.only, "univar_mul_z"):
+        for length, base in ((100, 10), (500, 5), (2000, 1)):
+            rng = Lcg(0xC0FF_EE00)
+            vals = [gmpy2.mpz((rng.next() >> 33) % 101 - 50)
+                    for _ in range(2 * length)]
+            a, b = vals[0::2], vals[1::2]
+
+            def umul(a=a, b=b):
+                out = [gmpy2.mpz(0)] * (len(a) + len(b) - 1)
+                for i, ai in enumerate(a):
+                    if not ai:
+                        continue
+                    for j, bj in enumerate(b):
+                        if bj:
+                            out[i + j] = out[i + j] + ai * bj
+                return out
+
+            measure(lib, "univar_mul_z", {"len": length}, base,
+                    args.reps_scale, umul,
+                    lambda c: sum(1 for x in c if x),
+                    "GMP mpz dense coefficient convolution (same LCG stream "
+                    "as cross_bench.rs)")
+
+    if enabled(args.only, "fateman_z"):
+        for d, base in ((8, 3), (10, 2), (12, 1), (14, 1)):
+            f = fateman_pow(d)
+            fp1 = dict(f)
+            fp1[(0, 0, 0, 0)] = fp1[(0, 0, 0, 0)] + 1
+            measure(lib, "fateman_z", {"d": d, "in_terms": len(f)}, base,
+                    args.reps_scale, lambda f=f, fp1=fp1: gmul(f, fp1),
+                    lambda c: len(c),
+                    "GMP mpz coefficient convolution, (1+x+y+z)^d times f+1")
+
+    if enabled(args.only, "fateman_zp"):
+        for d, base in ((10, 2), (15, 1), (20, 1)):
+            f = fateman_pow(d, P)
+            fp1 = dict(f)
+            fp1[(0, 0, 0, 0)] = (fp1[(0, 0, 0, 0)] + 1) % P
+            measure(lib, "fateman_zp", {"d": d, "p": P, "in_terms": len(f)},
+                    base, args.reps_scale,
+                    lambda f=f, fp1=fp1: gmul(f, fp1, P),
+                    lambda c: len(c),
+                    "GMP mpz coefficient convolution over F_p, "
+                    "(1+x+y+z)^d times f+1")
+
+    if enabled(args.only, "sparse_mul_zp"):
+        for terms, sa, sb, base in ((1000, 0xA1, 0xB2, 2),
+                                    (4000, 0xC3, 0xD4, 1)):
+            a = sparse_poly(terms, sa)
+            b = sparse_poly(terms, sb)
+            measure(lib, "sparse_mul_zp",
+                    {"vars": 3, "terms": terms, "p": P}, base,
+                    args.reps_scale, lambda a=a, b=b: gmul(a, b, P),
+                    lambda c: len(c),
+                    "GMP mpz coefficient sparse convolution over F_p")
+
     # ---- Phase 5A/5B: gmpy2 is a bignum library, no polynomial or
     # expression API exists for any catalog case.
     p5_skip_params(lib, args, "factor_fp",
@@ -836,6 +1175,11 @@ def run_gmpy2(args) -> None:
                  "gmpy2 is bignum-only: no rational-function rewriting")
     p5_skip_case(lib, args, "rules_refine", P5_REFINE_VARIANTS,
                  "gmpy2 is bignum-only: no assumptions/refine layer")
+    p52_skip_systems(lib, args, "gmpy2 is bignum-only: no polynomial-system "
+                                "solver")
+    if enabled(args.only, "simplify_fast_10k"):
+        emit_skip(lib, "simplify_fast_10k", dict(P52_CORPUS_PARAMS),
+                  "gmpy2 is bignum-only: no expression simplifier")
     p5c_skip_all(lib, args,
                  "gmpy2 is bignum-only: no symbolic calculus API")
 
@@ -1026,6 +1370,80 @@ def run_flint(args) -> None:
                     lambda r: f"{r[1]}:"
                               f"{sum(1 for row in r[0].tolist() for v in row if v != 0)}",
                     "FLINT fmpz_mat nullspace")
+
+    # ---- Phase 5D.1: integer normal forms -----------------------------
+    if enabled(args.only, "int_forms"):
+        hnf_vals = []
+        for i in range(8):
+            for j in range(8):
+                hnf_vals.append(10000 + i * 37 if i == j
+                                else ((i * 17 + j * 31 + 5) % 97) - 48)
+        A = flint.fmpz_mat([hnf_vals[i * 8:(i + 1) * 8] for i in range(8)])
+
+        def cs_hnf(H):
+            # python-flint's hnf() returns H only; recover U = H * A^-1 with
+            # flint's own fmpq linear algebra and verify U A == H.
+            U = H * A.inv()
+            detu = abs(int(U.det()))
+            ua = 1 if U * A == flint.fmpq_mat(H.tolist()) else 0
+            return f"h={p51_matrix_sig(H.tolist())};detu={detu};ua={ua}"
+
+        measure(lib, "int_forms", {"variant": "hnf_8x8"}, 3,
+                args.reps_scale, lambda: A.hnf(), cs_hnf,
+                "FLINT fmpz_mat hnf; U recovered as H*A^-1 and checked")
+
+        snf_vals = []
+        for i in range(6):
+            for j in range(6):
+                snf_vals.append(((i * 53 + j * 29 + 11) % 211) - 105)
+        S = flint.fmpz_mat([snf_vals[i * 6:(i + 1) * 6] for i in range(6)])
+
+        measure(lib, "int_forms", {"variant": "snf_6x6"}, 3,
+                args.reps_scale, lambda: S.snf(),
+                lambda s: "s=" + ",".join(
+                    str(s[i, i]) for i in range(min(s.nrows(), s.ncols()))) +
+                f";rank={min(s.nrows(), s.ncols())}",
+                "FLINT fmpz_mat snf diagonal")
+
+        lll_vals = []
+        for i in range(10):
+            for j in range(10):
+                lll_vals.append(0 if j > i else
+                                (1_000_000 + i * 1237 if i == j
+                                 else ((i * 37 + j * 11) % 17) - 8))
+        L = flint.fmpz_mat([lll_vals[i * 10:(i + 1) * 10]
+                            for i in range(10)])
+        basis = sp.Matrix(10, 10, lll_vals)
+
+        def run_lll():
+            return L.lll(transform=True, delta=0.75, eta=0.5)
+
+        def cs_lll(result):
+            B, T = result
+            reduced = sp.Matrix(B.tolist())
+            inv = p51_lll_invariants(basis, reduced)
+            inv["detu"] = abs(int(T.det()))
+            return ";".join(f"{k}={inv[k]}" for k in
+                            ("detu", "detb", "size", "lovasz", "rank"))
+
+        measure(lib, "int_forms", {"variant": "lll_10x10"}, 3,
+                args.reps_scale, run_lll, cs_lll,
+                "FLINT fmpz_mat lll(transform=True, delta=3/4, eta=1/2); "
+                "invariants from the returned basis and transform")
+
+    p51_skip_one(lib, args, "sym_matrix", P51_VARIANTS["sym_matrix"],
+                 "python-flint has no symbolic ring: fmpz_mat/fmpq_mat "
+                 "entries are concrete integers/rationals")
+    p51_skip_one(lib, args, "groebner_fp", P51_VARIANTS["groebner_fp"],
+                 "python-flint exposes no Gröbner basis engine")
+    p51_skip_one(lib, args, "groebner_q", P51_VARIANTS["groebner_q"],
+                 "python-flint exposes no Gröbner basis engine")
+    p52_skip_systems(lib, args, "python-flint exposes no polynomial-system "
+                                "solver")
+    if enabled(args.only, "simplify_fast_10k"):
+        emit_skip(lib, "simplify_fast_10k", dict(P52_CORPUS_PARAMS),
+                  "python-flint has no expression simplifier (FLINT kernels "
+                  "only)")
 
     # ---- Phase 5A/5B (catalog C1-C7) --------------------------------
     if enabled(args.only, "factor_fp"):
@@ -1250,6 +1668,18 @@ def run_sympy(args) -> None:
                     args.reps_scale, lambda a=a, b=b: a * b,
                     lambda c: c.degree() + 1, "SymPy Poly over Z multiply")
 
+    if enabled(args.only, "sparse_mul_zp"):
+        # SymPy has no sparse multivariate representation: Poly is a dense
+        # DMP (201**3 coefficients for this fixture) and sympy.polys.rings
+        # is pure Python. Measured here: 434 s for the 1000-term product
+        # (136,985 terms) and ~6,643 s for the 4000-term one.
+        for terms in (1000, 4000):
+            emit_skip(lib, "sparse_mul_zp",
+                      {"vars": 3, "terms": terms, "p": P},
+                      "SymPy's Poly is dense (DMP) and sympy.polys.rings is "
+                      "pure Python: the 1000-term sparse product takes 434 s "
+                      "and the 4000-term one ~6,643 s, out of budget")
+
     if enabled(args.only, "fateman_zp"):
         x, y, z, t = sp.symbols("x y z t")
         # Match the zym/FLINT/Symbolica variant set (d = 10, 15, 20) so the
@@ -1275,6 +1705,11 @@ def run_sympy(args) -> None:
                     lambda f=f: sp.expand(f * (f + 1)),
                     lambda e: len(e.args) if e.is_Add else 1,
                     "SymPy expand")
+        # d = 14 is in zym's/FLINT's variant set, but SymPy's expand of the
+        # 35,960-term product ran for more than 300 s without finishing.
+        emit_skip(lib, "fateman_z", {"d": 14, "in_terms": 3060},
+                  "SymPy expand of the 35,960-term (1+x+y+z+t)^14 product "
+                  "exceeds the budget (>300 s for one pass)")
 
     if enabled(args.only, "gcd_zp") or enabled(args.only, "gcd_z"):
         x, y, z = sp.symbols("x y z")
@@ -1316,7 +1751,7 @@ def run_sympy(args) -> None:
                     lambda c: len(str(c)), "SymPy Matrix.det (Berkowitz)")
 
     if enabled(args.only, "solve_q"):
-        for n, base in ((8, 5), (16, 3), (32, 1)):
+        for n, base in ((8, 5), (16, 3), (32, 1), (64, 1)):
             vals = dense_matrix(n, 0xA11CE + n, True)
             a = sp.Matrix(n, n, vals)
             b = sp.Matrix(n, 1, rhs(n, 0xB0B + n))
@@ -1839,10 +2274,11 @@ def run_sympy(args) -> None:
     # ---- Phase 5D.1: Gröbner, symbolic matrices, integer forms ----
     if enabled(args.only, "groebner_fp"):
         fields = {
-            "katsura4_fp": (p51_katsura_q(4), sp.symbols("x0:5")),
-            "cyclic4_fp": (p51_cyclic_q(4), sp.symbols("x0:4")),
+            "katsura4_fp": (p51_katsura_q(4), sp.symbols("x0:5"), 3),
+            "cyclic4_fp": (p51_cyclic_q(4), sp.symbols("x0:4"), 3),
+            "katsura5_fp": (p51_katsura_q(5), sp.symbols("x0:6"), 1),
         }
-        for variant, (terms, x) in fields.items():
+        for variant, (terms, x, base) in fields.items():
             polys = [
                 sp.expand(sum(c * sp.prod([x[i] ** e[i] for i in range(len(e))])
                               for e, c in poly))
@@ -1850,7 +2286,7 @@ def run_sympy(args) -> None:
             ]
             def run_gb(polys=polys, x=x):
                 return sp.groebner(polys, *x, order="grevlex", modulus=P)
-            measure(lib, "groebner_fp", {"variant": variant, "p": P}, 3,
+            measure(lib, "groebner_fp", {"variant": variant, "p": P}, base,
                     args.reps_scale, run_gb,
                     lambda G: f"sig={p51_basis_sig(G.polys, modulus=P)}",
                     "SymPy groebner over GF(p); canonical term signature",
@@ -1858,10 +2294,11 @@ def run_sympy(args) -> None:
 
     if enabled(args.only, "groebner_q"):
         fields = {
-            "katsura3_q": (p51_katsura_q(3), sp.symbols("x0:4")),
-            "cyclic4_q": (p51_cyclic_q(4), sp.symbols("x0:4")),
+            "katsura3_q": (p51_katsura_q(3), sp.symbols("x0:4"), 2),
+            "cyclic4_q": (p51_cyclic_q(4), sp.symbols("x0:4"), 2),
+            "katsura4_q": (p51_katsura_q(4), sp.symbols("x0:5"), 1),
         }
-        for variant, (terms, xs) in fields.items():
+        for variant, (terms, xs, base) in fields.items():
             polys = [
                 sp.expand(sum(c * sp.prod([xs[i] ** e[i] for i in range(len(e))])
                               for e, c in poly))
@@ -1869,11 +2306,58 @@ def run_sympy(args) -> None:
             ]
             def run_gb(polys=polys, xs=xs):
                 return sp.groebner(polys, *xs, order="grevlex", domain=sp.QQ)
-            measure(lib, "groebner_q", {"variant": variant}, 2,
+            measure(lib, "groebner_q", {"variant": variant}, base,
                     args.reps_scale, run_gb,
                     lambda G: f"sig={p51_basis_sig(G.polys)}",
                     "SymPy groebner over QQ; canonical rational signature",
                     setup=clear_cache)
+
+    # ---- Phase 5D.2: polynomial systems and the shared simplify corpus ----
+    if enabled(args.only, "solve_poly_system"):
+        x, y = sp.symbols("x y")
+        us = sp.symbols("u0:4")
+        system_cases = (
+            ("katsura3",
+             [p52_terms_expr(sp, t, us) for t in p52_katsura_std_terms(3)],
+             us, p52_katsura_std_terms(3)),
+            ("circle_hyperbola",
+             [p52_terms_expr(sp, t, (x, y)) for t in P52_CIRCLE_HYPERBOLA],
+             (x, y), P52_CIRCLE_HYPERBOLA),
+        )
+        for variant, polys, syms, terms in system_cases:
+
+            def solve_system(polys=polys, syms=syms):
+                sols = sp.solve(polys, list(syms), dict=True)
+                raw = []
+                for sol in sols:
+                    coords = []
+                    for v in syms:
+                        if v not in sol:
+                            raise ValueError(f"free variable {v} in solution")
+                        coords.append(complex(sp.N(sol[v], 30)))
+                    raw.append(coords)
+                return raw
+
+            measure(lib, "solve_poly_system", {"variant": variant}, 1,
+                    args.reps_scale, solve_system,
+                    lambda raw, terms=terms: p52_solution_checksum(raw, terms),
+                    "SymPy solve over Q; n_real and flattened real "
+                    "coordinates, 15 significant digits", setup=clear_cache)
+
+    if enabled(args.only, "simplify_fast_10k"):
+        def fast_simplify(e):
+            # SymPy's generic simplify() is not a fast path: it costs
+            # ~0.19 s per expression on this corpus (>30 min per pass).
+            # expand+cancel is SymPy's bounded rational normal form.
+            return sp.cancel(sp.expand(e))
+
+        measure(lib, "simplify_fast_10k", dict(P52_CORPUS_PARAMS), 1,
+                args.reps_scale,
+                lambda: p52_sympy_simplify_checksum(sp, fast_simplify),
+                lambda out: out,
+                "SymPy expand+cancel over the shared SplitMix64 d6 corpus; "
+                "corpus = FNV-1a 64 of the corpus file, nodes informational",
+                setup=clear_cache)
 
     if enabled(args.only, "sym_matrix"):
         a, b, c, d, lam = sp.symbols("a b c d lambda")
@@ -1950,6 +2434,9 @@ def run_sympy(args) -> None:
 def run_symengine(args) -> None:
     import symengine as se
 
+    def se_terms(e):
+        return len(e.args) if type(e).__name__ == "Add" else 1
+
     lib = "symengine"
     if enabled(args.only, "bigint_mul"):
         for bits, base in ((1024, 20), (16384, 10), (131072, 5)):
@@ -1970,13 +2457,73 @@ def run_symengine(args) -> None:
                     lambda e: f"{n}", "SymEngine Add over prebuilt terms")
     if enabled(args.only, "fateman_z"):
         x, y, z, t = se.symbols("x y z t")
-        for d, base in ((8, 3), (10, 2), (12, 1)):
+        for d, base in ((8, 5), (10, 5), (12, 2), (14, 2)):
             f = se.expand((1 + x + y + z + t) ** d)
-            terms = str(f).count(" + ") + 1
+            terms = se_terms(f)
             measure(lib, "fateman_z", {"d": d, "in_terms": terms},
                     base, args.reps_scale,
                     lambda f=f: se.expand(f * (f + 1)),
-                    lambda e: str(e).count("+") + 1, "SymEngine expand")
+                    se_terms, "SymEngine expand")
+    if enabled(args.only, "univar_mul_z"):
+
+        def lcg(state):
+            return (state * 6364136223846793005
+                    + 1442695040888963407) & M64
+
+        x = se.Symbol("x")
+        for length, base in ((100, 20), (500, 20), (2000, 5)):
+            state = 0xC0FF_EE00
+            ca, cb = [], []
+            for _ in range(length):
+                state = lcg(state)
+                ca.append(((state >> 33) % 101) - 50)
+                state = lcg(state)
+                cb.append(((state >> 33) % 101) - 50)
+            a = se.Integer(0)
+            for c in reversed(ca):
+                a = a * x + se.Integer(c)
+            b = se.Integer(0)
+            for c in reversed(cb):
+                b = b * x + se.Integer(c)
+            measure(lib, "univar_mul_z", {"len": length}, base,
+                    args.reps_scale, lambda a=a, b=b: se.expand(a * b),
+                    se_terms,
+                    "SymEngine expand; same LCG coefficients as cross_bench.rs")
+
+    if enabled(args.only, "fateman_zp"):
+        fx, fy, fz, ft = se.symbols("x y z t")
+        for d in (10, 15, 20):
+            f = se.expand((1 + fx + fy + fz + ft) ** d)
+            emit_skip(lib, "fateman_zp",
+                      {"d": d, "p": P, "in_terms": se_terms(f)},
+                      "SymEngine 0.15.0 Python wheel exposes no GF(p) "
+                      "coefficient domain")
+    if enabled(args.only, "sparse_mul_zp"):
+        for terms in (1000, 4000):
+            emit_skip(lib, "sparse_mul_zp",
+                      {"vars": 3, "terms": terms, "p": P},
+                      "SymEngine 0.15.0 Python wheel exposes no GF(p) "
+                      "coefficient domain")
+    if enabled(args.only, "gcd_zp"):
+        gx, gy, gz = se.symbols("x y z")
+
+        def gexpr(terms):
+            return sum(c * gx ** e[0] * gy ** e[1] * gz ** e[2]
+                       for e, c in terms)
+
+        for label, gt, pt, qt in (
+            ("small", G_SMALL, P_SMALL, Q_SMALL),
+            ("medium", G_MEDIUM, P_MEDIUM, Q_MEDIUM),
+        ):
+            g = gexpr(gt)
+            a = se.expand(g * gexpr(pt))
+            b = se.expand(g * gexpr(qt))
+            emit_skip(lib, "gcd_zp",
+                      {"size": label, "vars": 3, "p": P,
+                       "a_terms": se_terms(a), "b_terms": se_terms(b)},
+                      "SymEngine 0.15.0 Python wheel exposes no GF(p) "
+                      "coefficient domain")
+
     if enabled(args.only, "det_z"):
         for n, base in ((8, 10), (16, 5), (32, 2), (48, 1), (64, 1), (96, 1), (128, 1)):
             vals = dense_matrix(n, 0x5EED + n, True)
@@ -2001,6 +2548,52 @@ def run_symengine(args) -> None:
                     lambda m=m: m.inv(),
                     lambda x: str(sum(len(str(x[0, j])) for j in range(n))),
                     "SymEngine inverse")
+
+    if enabled(args.only, "sym_matrix"):
+        a, b, c, d, lam = se.symbols("a b c d lambda")
+        M = se.DenseMatrix(4, 4, [a, 1, 0, 2, 1, b, 3, 0,
+                                  0, 2, c, 1, 3, 0, 1, d])
+        vars4 = (sp.Symbol("a"), sp.Symbol("b"), sp.Symbol("c"),
+                 sp.Symbol("d"))
+        vars5 = vars4 + (sp.Symbol("lambda"),)
+
+        measure(lib, "sym_matrix", {"variant": "det_4x4"}, 5,
+                args.reps_scale, lambda: M.det(),
+                lambda out: f"det={p51_rational_sig(sp.sympify(out), vars4)}",
+                "SymEngine exact determinant signature")
+
+        rhs_gs = se.DenseMatrix(4, 1, [a, 1, b, 2])
+
+        def cs_sym_solve(sol):
+            return "sol=" + "|".join(
+                p51_rational_sig(sp.sympify(v), vars4) for v in sol)
+
+        measure(lib, "sym_matrix", {"variant": "solve_4x4"}, 3,
+                args.reps_scale, lambda: M.solve(rhs_gs), cs_sym_solve,
+                "SymEngine exact symbolic solve signature")
+
+        eye = [[1 if i == j else 0 for j in range(4)] for i in range(4)]
+        Ml = se.DenseMatrix(4, 4, [M[i, j] - lam * eye[i][j]
+                                   for i in range(4) for j in range(4)])
+
+        measure(lib, "sym_matrix", {"variant": "charpoly_4x4"}, 3,
+                args.reps_scale, lambda: se.expand(Ml.det()),
+                lambda out: f"cp={p51_rational_sig(sp.sympify(out), vars5)}",
+                "SymEngine det(M - lambda I) signature (no charpoly API)")
+
+    p51_skip_one(lib, args, "int_forms", P51_VARIANTS["int_forms"],
+                 "SymEngine 0.15.0 Python wheel exposes no integer "
+                 "HNF/SNF/LLL normal forms")
+    p51_skip_one(lib, args, "groebner_fp", P51_VARIANTS["groebner_fp"],
+                 "SymEngine 0.15.0 Python wheel exposes no Gröbner basis "
+                 "engine")
+    p51_skip_one(lib, args, "groebner_q", P51_VARIANTS["groebner_q"],
+                 "SymEngine 0.15.0 Python wheel exposes no Gröbner basis "
+                 "engine")
+    p52_skip_systems(lib, args,
+                     "SymEngine 0.15.0 solve() handles one univariate "
+                     "equation; there is no multivariate polynomial-system "
+                     "solver")
 
     # ---- Phase 5A/5B (catalog C8 only) ------------------------------
     if enabled(args.only, "solve_poly_higher"):
@@ -2063,8 +2656,8 @@ def run_symengine(args) -> None:
                  "SymEngine 0.15.0 Python bindings expose no inequality "
                  "solver")
     p5_skip_case(lib, args, "rules_factor_expr", P5_FACTOR_EXPR_VARIANTS,
-                 "SymEngine 0.15.0 Python bindings expose no expression "
-                 "factor()")
+                 "SymEngine 0.15.0 factor() factorises integers, not "
+                 "expressions (it raises \"Integer required\")")
     p5_skip_case(lib, args, "rules_apart", P5_APART_VARIANTS,
                  "SymEngine 0.15.0 Python bindings expose no apart()")
     p5_skip_case(lib, args, "rules_collect", P5_COLLECT_VARIANTS,
@@ -2074,6 +2667,10 @@ def run_symengine(args) -> None:
     p5_skip_case(lib, args, "rules_refine", P5_REFINE_VARIANTS,
                  "SymEngine 0.15.0 Python bindings expose no assumptions/"
                  "refine layer")
+    if enabled(args.only, "simplify_fast_10k"):
+        emit_skip(lib, "simplify_fast_10k", dict(P52_CORPUS_PARAMS),
+                  "SymEngine 0.15.0 Python wheel exposes no simplify()/"
+                  "rewrite engine")
 
     # ---- Phase 5C.1: series only (SymEngine has no limit/integrate/
     # summation front end in the Python bindings).
@@ -2118,24 +2715,54 @@ def run_symengine(args) -> None:
 # GinacSym (GiNaC + FLINT; Cython bindings)
 # ----------------------------------------------------------------------
 
-def univar_expr(length: int, mult: int, add: int) -> str:
-    out = []
-    for i in range(length):
-        c = (i * mult + add) % 201 - 100
-        if i == 0:
-            out.append(f"{c}")
-        elif c >= 0:
-            out.append(f"+{c}*x^{i}")
+def ginac_asc(gs, var, coeffs):
+    """Ex for the ascending coefficient list `coeffs` (c0 + c1*x + ...)."""
+    out = gs.Ex(0)
+    for c in reversed(coeffs):
+        out = out * var + gs.Ex(int(c))
+    return out
+
+
+def ginac_sp(gs, value):
+    """SymPy view of a ginacsympy Ex.
+
+    Checksums are read off the object the library returned (its printed
+    form), then canonicalised with SymPy exactly like the SymEngine series
+    leg does through ``p5c_se_series_checksum``. No mathematics is redone
+    here: factor multiplicities, degrees and evaluations all come from
+    ginac's own result tree. ``gs.expand`` returns an expression sequence
+    (``lst``); its SymPy view is the sum of that sequence.
+    """
+    if type(value).__name__ == "lst":
+        value = sum(value)
+    return sp.sympify(str(value))
+
+
+def ginac_factors(gs, factored):
+    """(unit, [(base, multiplicity)]) of a ginac factor() result."""
+    parsed = ginac_sp(gs, factored)
+    unit = sp.Integer(1)
+    factors = []
+    for f in sp.Mul.make_args(parsed):
+        if f.is_Number:
+            unit = unit * f
+            continue
+        if f.is_Pow and f.exp.is_Integer and f.exp > 0:
+            factors.append((f.base, int(f.exp)))
         else:
-            out.append(f"{c}*x^{i}")
-    return "".join(out)
+            factors.append((f, 1))
+    return unit, factors
 
 
 def run_ginacsym(args) -> None:
     import ginacsympy as gs
 
     lib = "ginacsym"
+    if hasattr(sys, "set_int_max_str_digits"):
+        # ginac bignums are constructed from decimal strings.
+        sys.set_int_max_str_digits(0)
 
+    # ---- Phase 4: expression building and matrix ops -------------------
     if enabled(args.only, "expr_build_sum"):
         x, y = gs.symbol("x"), gs.symbol("y")
         for n, base in ((256, 10), (2048, 3), (8192, 1)):
@@ -2145,35 +2772,168 @@ def run_ginacsym(args) -> None:
                     lambda e: f"{n}:{e.nops()}",
                     "GinacSym Add over prebuilt terms")
 
+    # ---- Phase 5D.2 D-A: big-integer and polynomial multiplication -----
+    if enabled(args.only, "bigint_mul"):
+        for bits, base in ((1024, 20), (16384, 10), (131072, 5)):
+            a = gs.Ex(str(big_int(bits, 0x1234_5678)))
+            b = gs.Ex(str(big_int(bits, 0x9ABC_DEF0)))
+            measure(lib, "bigint_mul", {"bits": bits}, base, args.reps_scale,
+                    lambda a=a, b=b: a * b,
+                    lambda c: len(str(c)),
+                    "Ginac numeric bignum (CLN); decimal digit count as in "
+                    "cross_bench.rs")
+
     if enabled(args.only, "univar_mul_z"):
-        for length, base in ((100, 20), (500, 5), (2000, 1)):
-            a = gs.Ex(univar_expr(length, 37, 11))
-            b = gs.Ex(univar_expr(length, 91, 7))
+
+        def lcg(state):
+            return (state * 6364136223846793005
+                    + 1442695040888963407) & M64
+
+        x = gs.symbol("x")
+        for length, base in ((100, 20), (500, 20), (2000, 5)):
+            state = 0xC0FF_EE00
+            ca, cb = [], []
+            for _ in range(length):
+                state = lcg(state)
+                ca.append(((state >> 33) % 101) - 50)
+                state = lcg(state)
+                cb.append(((state >> 33) % 101) - 50)
+            a = ginac_asc(gs, x, ca)
+            b = ginac_asc(gs, x, cb)
             measure(lib, "univar_mul_z", {"len": length}, base,
                     args.reps_scale, lambda a=a, b=b: gs.expand(a * b),
-                    lambda h: str(h.nops()), "GinacSym expand")
+                    lambda h: str(h.nops()),
+                    "GinacSym expand; same LCG coefficients as cross_bench.rs")
 
     if enabled(args.only, "fateman_z"):
-        for d, base in ((8, 5), (10, 3), (12, 2), (14, 1)):
-            f = sum(gs.expand(gs.Ex(f"(1+x+y+z+t)^{d}")))
+        x, y, z, t = (gs.symbol(n) for n in ("x", "y", "z", "t"))
+        for d, base in ((8, 5), (10, 5), (12, 2), (14, 2)):
+            f = gs.expand((1 + x + y + z + t) ** d)
+            fp1 = f + 1
             measure(lib, "fateman_z", {"d": d, "in_terms": f.nops()},
                     base, args.reps_scale,
-                    lambda f=f: gs.expand(f * (f + 1)),
+                    lambda f=f, fp1=fp1: gs.expand(f * fp1),
                     lambda h: str(h.nops()), "GinacSym expand")
 
-    if enabled(args.only, "gcd_z"):
-        g = gs.Ex("x^2*y+y^2*z+z^2*x+x*y*z+x+y+z+1")
-        a = sum(gs.expand(g * gs.Ex("x^2*z+y^2*x+z^2+x*y+3")))
-        b = sum(gs.expand(g * gs.Ex("x*y^2+y*z^2+x*z+y+5")))
-        measure(lib, "gcd_z",
-                {"size": "medium", "vars": 3, "a_terms": a.nops(),
-                 "b_terms": b.nops()},
-                5, args.reps_scale, lambda a=a, b=b: gs.gcd([a, b]),
-                lambda d: str(sum(gs.expand(d)).nops()),
-                "GinacSym gcd over Z")
+    if enabled(args.only, "fateman_zp"):
+        fx, fy, fz, ft = (gs.symbol(n) for n in ("x", "y", "z", "t"))
+        for d in (10, 15, 20):
+            f = gs.expand((1 + fx + fy + fz + ft) ** d)
+            emit_skip(lib, "fateman_zp",
+                      {"d": d, "p": P, "in_terms": f.nops()},
+                      "ginacsympy has no GF(p) coefficient domain; only exact "
+                      "integer/rational arithmetic is exposed")
+    if enabled(args.only, "sparse_mul_zp"):
+        for terms in (1000, 4000):
+            emit_skip(lib, "sparse_mul_zp",
+                      {"vars": 3, "terms": terms, "p": P},
+                      "ginacsympy has no GF(p) coefficient domain; only exact "
+                      "integer/rational arithmetic is exposed")
 
+    # ---- Phase 5D.2 D-B: polynomial algorithms -------------------------
+    p5_skip_params(lib, args, "factor_fp",
+                   [{"variant": v, "p": p} for v, p, _ in P5_FACTOR_FP],
+                   "ginacsympy factor() is GiNaC's integer/rational "
+                   "factorisation; there is no GF(p) domain")
+
+    x = gs.symbol("x")
+    # ginac's factor() picks the sign distribution of its factors from an
+    # iteration over hash-ordered containers, so `unit` and the per-factor
+    # evaluations differ between processes on the same input (observed for
+    # non_monic_prod: unit=1 with evals=25,29,37,486,1051 and unit=-1 with
+    # evals=-486,-29,25,37,1051; both products are exact). No reproducible
+    # checksum exists, so factor_z/factor_mpoly are skipped with the
+    # evidence instead of recording a coin flip.
+    p5_skip_case(lib, args, "factor_z", [f[0] for f in P5_FACTOR_Z],
+                 "ginac's factor() sign distribution is nondeterministic "
+                 "across processes (unit=1 evals=25,29,37,486,1051 vs "
+                 "unit=-1 evals=-486,-29,25,37,1051 for non_monic_prod); "
+                 "the products are exact but no reproducible unit/evals "
+                 "checksum exists")
+    p5_skip_case(lib, args, "factor_mpoly", P5_FACTOR_MPOLY_VARIANTS,
+                 "ginac's factor() sign distribution is nondeterministic "
+                 "across processes (the leading sign and the negated factor "
+                 "swap for bivar_deg6/trivar_lcc); the products are exact "
+                 "but no reproducible unit/evals checksum exists")
+
+    if enabled(args.only, "gcd_z") or enabled(args.only, "gcd_zp"):
+        gx, gy, gz = (gs.symbol(n) for n in ("x", "y", "z"))
+
+        def gexpr(terms):
+            return sum(c * gx ** e[0] * gy ** e[1] * gz ** e[2]
+                       for e, c in terms)
+
+        for label, gt, pt, qt in (
+            ("small", G_SMALL, P_SMALL, Q_SMALL),
+            ("medium", G_MEDIUM, P_MEDIUM, Q_MEDIUM),
+        ):
+            g = gexpr(gt)
+            a = sum(gs.expand(g * gexpr(pt)))
+            b = sum(gs.expand(g * gexpr(qt)))
+            a_terms, b_terms = a.nops(), b.nops()
+            reason = ("ginacsympy.gcd returns 1 for gcd(G*P, G*Q) on both "
+                      "fixtures while gcd(X, X) = X, so no gcd value can be "
+                      "read from the library")
+            if enabled(args.only, "gcd_z"):
+                emit_skip(lib, "gcd_z",
+                          {"size": label, "vars": 3, "a_terms": a_terms,
+                           "b_terms": b_terms}, reason)
+            if enabled(args.only, "gcd_zp"):
+                emit_skip(lib, "gcd_zp",
+                          {"size": label, "vars": 3, "p": P,
+                           "a_terms": a_terms, "b_terms": b_terms},
+                          "ginacsympy has no GF(p) coefficient domain")
+
+    if enabled(args.only, "resultant_z"):
+        uf = ginac_asc(gs, x, P5_RESULTANT_F)
+        ug = ginac_asc(gs, x, P5_RESULTANT_G)
+
+        def cs_resultant_univar(res):
+            res = int(str(res))
+            return (f"sign={p5_sign(res)};bits={abs(res).bit_length()};"
+                    f"modp={res % P5_P};res={res}")
+
+        measure(lib, "resultant_z", {"variant": "univar_deg8", "p": 0}, 3,
+                args.reps_scale, lambda: gs.resultant(uf, ug, x),
+                cs_resultant_univar, "GinacSym resultant (univariate Z)")
+
+        rx, ry = gs.symbol("x"), gs.symbol("y")
+        bf = rx ** 5 + rx ** 3 * ry ** 2 - 2 * rx * ry ** 4 + ry ** 5 \
+            + rx ** 2 + 3 * ry - 1
+        bg = rx ** 4 * ry + 2 * rx ** 3 - rx * ry ** 3 + ry ** 4 \
+            + rx * ry - 2
+
+        def cs_resultant_bivar(res):
+            poly_y = sp.Poly(sp.expand(ginac_sp(gs, res)), sp.Symbol("y"))
+            bits = max((abs(int(c)).bit_length()
+                        for c in poly_y.all_coeffs()), default=0)
+            return (f"deg={poly_y.degree()};bits={bits};"
+                    f"eval5={int(poly_y.eval(5))};"
+                    f"n_terms={len(poly_y.terms())}")
+
+        measure(lib, "resultant_z", {"variant": "bivar_deg5", "p": 0}, 3,
+                args.reps_scale, lambda: gs.resultant(bf, bg, rx),
+                cs_resultant_bivar, "GinacSym resultant (bivariate Z, elim x)")
+
+    p5_skip_case(lib, args, "discriminant_z",
+                 [d[0] for d in P5_DISCRIMINANT_Z],
+                 "ginacsympy exposes no polynomial discriminant")
+    p5_skip_case(lib, args, "isolate_real_roots",
+                 [f[0] for f in P5_ISOLATE],
+                 "ginacsympy exposes no real-root isolation")
+    p5_skip_case(lib, args, "numerical_roots",
+                 [f[0] for f in P5_NUMERICAL_ROOTS],
+                 "ginacsympy exposes fsolve (one root in a numeric bracket) "
+                 "but no all-roots numerical solver")
+    p5_skip_case(lib, args, "solve_poly_higher", P5_SOLVE_VARIANTS,
+                 "ginacsympy.solve returns an empty solution list for every "
+                 "input tested (2*x-6, x^2-1, x^4-5x^2+4 and the Katsura "
+                 "system); only the linear lsolve front end works")
+
+    # ---- Phase 5D.1/5D.2 D-D: exact matrices ---------------------------
     if enabled(args.only, "det_z"):
-        for n, base in ((8, 10), (16, 5), (32, 2), (48, 1)):
+        for n, base in ((8, 20), (16, 10), (32, 5), (48, 3), (64, 2),
+                        (96, 2), (128, 2)):
             vals = dense_matrix(n, 0x5EED + n, True)
             m = gs.matrix([vals[i * n:(i + 1) * n] for i in range(n)])
             measure(lib, "det_z", {"n": n}, base, args.reps_scale,
@@ -2181,7 +2941,7 @@ def run_ginacsym(args) -> None:
                     lambda d: str(len(str(d))), "GinacSym matrix determinant")
 
     if enabled(args.only, "solve_q"):
-        for n, base in ((8, 5), (16, 3), (32, 1)):
+        for n, base in ((8, 5), (16, 5), (32, 3), (64, 1)):
             vals = dense_matrix(n, 0xA11CE + n, True)
             m = gs.matrix([vals[i * n:(i + 1) * n] for i in range(n)])
             b = rhs(n, 0xB0B + n)
@@ -2196,6 +2956,277 @@ def run_ginacsym(args) -> None:
                     args.reps_scale, lambda eqs=eqs, vs=vs: gs.lsolve(eqs, vs),
                     lambda r: "true:" + str(len(str(r[0].rhs()))),
                     "GinacSym lsolve")
+
+    if enabled(args.only, "sym_matrix"):
+        a, b, c, d = (gs.symbol(n) for n in ("a", "b", "c", "d"))
+        # `lambda` is a Python keyword, so the ginac symbol is called `lam`;
+        # p51_rational_sig only depends on the variable positions.
+        lam = gs.symbol("lam")
+        M = gs.matrix([[a, 1, 0, 2], [1, b, 3, 0],
+                       [0, 2, c, 1], [3, 0, 1, d]])
+        vars4 = (sp.Symbol("a"), sp.Symbol("b"), sp.Symbol("c"),
+                 sp.Symbol("d"))
+        vars5 = vars4 + (sp.Symbol("lam"),)
+
+        measure(lib, "sym_matrix", {"variant": "det_4x4"}, 5,
+                args.reps_scale, lambda: M.determinant(),
+                lambda out: f"det={p51_rational_sig(ginac_sp(gs, out), vars4)}",
+                "GinacSym exact determinant signature")
+
+        rhs_gs = gs.matrix([[a], [1], [b], [2]])
+
+        def sym_solve():
+            # ginac's matrix `*` builds a symbolic Mul, so accumulate the
+            # inverse-times-rhs product from the returned matrix entries.
+            inv = M.inverse()
+            return [sum(inv[i, j] * rhs_gs[j, 0] for j in range(4))
+                    for i in range(4)]
+
+        def cs_sym_solve(sol):
+            return "sol=" + "|".join(p51_rational_sig(ginac_sp(gs, v), vars4)
+                                     for v in sol)
+
+        measure(lib, "sym_matrix", {"variant": "solve_4x4"}, 3,
+                args.reps_scale, sym_solve, cs_sym_solve,
+                "GinacSym exact symbolic solve (inverse, then a 4x4 entry "
+                "accumulation) signature")
+
+        eye = [[1 if i == j else 0 for j in range(4)] for i in range(4)]
+        Ml = gs.matrix([[M[i, j] - lam * eye[i][j] for j in range(4)]
+                        for i in range(4)])
+
+        measure(lib, "sym_matrix", {"variant": "charpoly_4x4"}, 3,
+                args.reps_scale, lambda: Ml.determinant(),
+                lambda out: f"cp={p51_rational_sig(ginac_sp(gs, out), vars5)}",
+                "GinacSym det(M - lambda I) signature (no charpoly API)")
+
+    p51_skip_one(lib, args, "int_forms", P51_VARIANTS["int_forms"],
+                 "ginacsympy exposes no integer HNF/SNF/LLL normal forms")
+
+    # ---- Phase 5D.2 D-E: expression rules ------------------------------
+    if enabled(args.only, "rules_expand"):
+        rx, ry, rz = (gs.symbol(n) for n in ("x", "y", "z"))
+        base_expr = 1 + rx + ry + rz
+        for d, base in ((8, 10), (12, 3)):
+            expr = base_expr ** d
+
+            def cs_expand(out):
+                parsed = ginac_sp(gs, out)
+                return (f"{p4_sympy_checksum(sp, parsed, P4_POINTS_3)}"
+                        f";ops={sp.count_ops(parsed)}"
+                        f";terms={p4_sympy_terms(parsed)}")
+
+            measure(lib, "rules_expand", {"d": d, "vars": 4}, base,
+                    args.reps_scale, lambda expr=expr: gs.expand(expr),
+                    cs_expand, "GinacSym expand")
+
+    if enabled(args.only, "rules_cancel"):
+        rx, ry, rz = (gs.symbol(n) for n in ("x", "y", "z"))
+        g = rx ** 3 + ry ** 3 + rz ** 3 + 1
+        p = rx ** 2 * ry + rz ** 2 + 3
+        q = rx * ry ** 2 + rz ** 3 + 5
+        expr = (p * g) / (q * g)
+
+        def cs_cancel(out):
+            parsed = ginac_sp(gs, out)
+            return (f"{p4_sympy_checksum(sp, parsed, P4_POINTS_3)}"
+                    f";ops={sp.count_ops(parsed)}"
+                    f";terms={p4_sympy_terms(parsed)}")
+
+        measure(lib, "rules_cancel", {"vars": 3, "deg": 6}, 1,
+                args.reps_scale, lambda: expr.normal(), cs_cancel,
+                "GinacSym normal() (cancels the common factor)")
+
+    p5_skip_case(lib, args, "rules_apart", P5_APART_VARIANTS,
+                 "ginacsympy.apart returns the input unchanged for both "
+                 "fixtures (no partial-fraction decomposition)")
+
+    if enabled(args.only, "rules_together"):
+        rx = gs.symbol("x")
+        expr = 1 / (rx - 1) + 1 / (rx + 1) + 1 / (rx - 2) \
+            + rx / (rx ** 2 + 3)
+        points = ({"x": 0.5}, {"x": 1.5}, {"x": 3.0})
+
+        def cs_together(out):
+            parsed = ginac_sp(gs, out)
+            return (f"terms={p4_sympy_terms(parsed)};"
+                    f"{p4_sympy_checksum(sp, parsed, points)}")
+
+        measure(lib, "rules_together", {"variant": "four_terms", "p": 0}, 5,
+                args.reps_scale, lambda: expr.normal(), cs_together,
+                "GinacSym normal() over the four-term sum")
+
+    if enabled(args.only, "rules_factor_expr"):
+        rx, ry = gs.symbol("x"), gs.symbol("y")
+        factor_cases = (
+            ("x12_minus_1", rx ** 12 - 1),
+            ("xy_squared_diff", (rx + ry) ** 2 * (rx - ry)),
+        )
+        for variant, expr in factor_cases:
+
+            def cs_factor_expr(out):
+                unit, factors = ginac_factors(gs, out)
+                pairs = [(sp.Poly(b, sp.Symbol("x"), sp.Symbol("y"))
+                          .total_degree(), m) for b, m in factors]
+                val = int(ginac_sp(gs, out).subs({sp.Symbol("x"): 2,
+                                                  sp.Symbol("y"): 3}))
+                return (f"n_factors={len(pairs)};sig={p5_sig(sorted(pairs))};"
+                        f"val={val};terms={p4_sympy_terms(ginac_sp(gs, out))}")
+
+            measure(lib, "rules_factor_expr", {"variant": variant, "p": 0}, 5,
+                    args.reps_scale, lambda expr=expr: gs.factor(expr),
+                    cs_factor_expr, "GinacSym factor over the expression tree")
+
+    if enabled(args.only, "trig_morrie"):
+        for func in ("fu", "trigsimp"):
+            emit_skip(lib, "trig_morrie", {"func": func},
+                      "ginacsympy exposes no canonicaliser/trigsimp rule "
+                      "engine (Simplify is a different algorithm, not "
+                      "fu/trigsimp)")
+
+    if enabled(args.only, "diff_nested"):
+        rx, ry, rz = (gs.symbol(n) for n in ("x", "y", "z"))
+        inner = gs.sin(rx * ry) + gs.log(1 + rx ** 2 + rz ** 2)
+        expr = gs.exp(inner) / gs.sqrt(1 + gs.cos(ry * rz) ** 2)
+        points = ({"x": 0.31, "y": 0.47, "z": 0.29},
+                  {"x": 0.13, "y": -0.27, "z": 0.62})
+        for order, base in ((1, 5), (2, 2)):
+
+            def cs_diff(out, points=points):
+                parsed = ginac_sp(gs, out)
+                return (f"{p4_sympy_checksum(sp, parsed, points)}"
+                        f";ops={sp.count_ops(parsed)}")
+
+            measure(lib, "diff_nested", {"order": order, "var": "x"}, base,
+                    args.reps_scale,
+                    lambda order=order: gs.diff(expr, rx, order), cs_diff,
+                    "GinacSym diff")
+
+    if enabled(args.only, "jacobian_5var"):
+        u, v, w, p, q = (gs.symbol(n) for n in ("u", "v", "w", "p", "q"))
+        fs = [
+            u * v + gs.sin(u * w) + gs.exp(gs.Ex(3) / 10 * p)
+            - gs.log(q + 3) + w ** 3 + gs.tanh(u + q),
+            gs.cos(u * v) + gs.sinh(w) + p ** 2 * q + 1 / (1 + q ** 2),
+            gs.exp(-u ** 2) * gs.cos(p * q) + gs.log(2 + v ** 2),
+            gs.sqrt(1 + u ** 2 + v ** 2) + gs.arctan(w * p) + q ** 3,
+            gs.tanh(u * v * w) + gs.sin(p + q) + gs.exp(q / 5) + u ** 2,
+        ]
+        vars_ = (u, v, w, p, q)
+        point = {"u": 0.37, "v": 0.83, "w": 1.21, "p": 0.64, "q": 0.52}
+
+        def jac():
+            return [[gs.diff(f, var) for var in vars_] for f in fs]
+
+        def cs_jac(jac_entries):
+            vals = []
+            ops = 0
+            for row in jac_entries:
+                for entry in row:
+                    parsed = ginac_sp(gs, entry)
+                    vals.append(float(sp.N(parsed.subs(point), 20)))
+                    ops += sp.count_ops(parsed)
+            body = ";".join(f"j{i}={v:.12e}" for i, v in enumerate(vals))
+            return f"{body};ops={ops}"
+
+        measure(lib, "jacobian_5var", {"vars": 5, "entries": 25}, 5,
+                args.reps_scale, jac, cs_jac, "GinacSym entrywise diff")
+
+    if enabled(args.only, "simplify_fast_10k"):
+        emit_skip(lib, "simplify_fast_10k", dict(P52_CORPUS_PARAMS),
+                  "ginacsympy.simplify segfaults (SIGSEGV) partway through "
+                  "the 10,000-expression corpus; the crash point is not "
+                  "deterministic (observed between expressions 400 and 600, "
+                  "single-expression replays of the same inputs succeed), so "
+                  "no full-corpus timing can be produced")
+
+    # ---- Phase 5D.2 D-F: calculus --------------------------------------
+    if enabled(args.only, "calc_series"):
+        rx = gs.symbol("x")
+        a, b = gs.symbol("a"), gs.symbol("b")
+        series_cases = (
+            ("exp_sin_12", 12, gs.exp(gs.sin(rx)), None),
+            ("tan_16", 16, gs.tan(rx), None),
+            ("inv_sin_laurent_12", 12, 1 / gs.sin(rx), None),
+            ("log_cos_12", 12, gs.log(gs.cos(rx)), None),
+            ("sqrt_1_plus_sin_10", 10, gs.sqrt(1 + gs.sin(rx)), None),
+            ("symbolic_param_8", 8, gs.exp(a * rx) * gs.sin(b * rx),
+             {sp.Symbol("a"): sp.Rational(17, 10),
+              sp.Symbol("b"): sp.Rational(9, 10)}),
+        )
+        for variant, order, expr, subs in series_cases:
+
+            def cs_series(out, subs=subs, order=order):
+                parsed = ginac_sp(gs, out)
+                trunc = parsed.removeO() if parsed.has(sp.Order) else parsed
+                return p5c_series_checksum(sp, trunc, sp.Symbol("x"), subs,
+                                           P5C_SERIES_POINTS, order)
+
+            measure(lib, "calc_series", {"variant": variant}, 5,
+                    args.reps_scale,
+                    lambda expr=expr, order=order: gs.series(expr, rx, order),
+                    cs_series,
+                    "GinacSym series; exact coefficients and 3-point evals")
+
+    if enabled(args.only, "calc_limit"):
+        rx = gs.symbol("x")
+        limit_cases = (
+            ("sin_over_x", gs.sin(rx) / rx, gs.Ex(0)),
+            ("tan_minus_sin", (gs.tan(rx) - gs.sin(rx)) / rx ** 3, gs.Ex(0)),
+            ("euler_e", (1 + 1 / rx) ** rx, gs.Infinity),
+            ("gruntz_exp_ratio",
+             gs.exp(rx + gs.exp(-rx)) - gs.exp(rx), gs.Infinity),
+            ("x_log_x", rx * gs.log(rx), gs.Ex(0)),
+        )
+        def cs_limit(out):
+            parsed = ginac_sp(gs, out)
+            try:
+                return p5c_limit_checksum(sp, parsed)
+            except (TypeError, ValueError):
+                return "v0=inert"
+
+        for variant, expr, point in limit_cases:
+            if variant != "euler_e":
+                # GinacSym's limit() is a substitution-based front end: for
+                # the 0/0 cases it returns 0 instead of the series/L'Hopital
+                # value, and it leaves the exp/log cases unevaluated.  Probed
+                # directly against ginacsympy for dir="+-", "+" and "-":
+                #   sin(x)/x              -> 0  (true limit 1)
+                #   (tan(x)-sin(x))/x^3   -> 0  (true limit 1/2)
+                #   exp(x+exp(-x))-exp(x) -> unevaluated Limit at oo (true 0)
+                #   x*log(x) at 0         -> x*-Infinity                (true 0)
+                # Only (1+1/x)^x at oo is computed (exp(1)).  An exact skip is
+                # recorded instead of a wrong measurement.
+                emit_skip(lib, "calc_limit", {"variant": variant},
+                          "ginacsympy.limit is substitution-based: it returns "
+                          "0 for sin(x)/x and (tan(x)-sin(x))/x^3 at x=0 in "
+                          "all directions dir=+-/+/- (true limits 1 and 1/2), "
+                          "leaves exp(x+exp(-x))-exp(x) an unevaluated Limit "
+                          "at oo and returns -Infinity*x for x*log(x) at 0 "
+                          "(true limits are 0 and 0); no series-based limit "
+                          "entry point is exposed")
+                continue
+            measure(lib, "calc_limit", {"variant": variant}, 5,
+                    args.reps_scale,
+                    lambda expr=expr, point=point: gs.limit(expr, rx, point),
+                    cs_limit,
+                    "ginacsympy limit (substitution front end; unevaluated "
+                    "limits are reported as inert)")
+
+    p5c_skip_case(lib, args, "calc_integrate", P5C_INTEGRATE_VARIANTS,
+                  "ginacsympy.integrate is not an antiderivative: x^2 maps to "
+                  "x^3 (the 1/(n+1) factor is missing) and products keep only "
+                  "the boundary term, so no integral checksum can be formed")
+    p5c_skip_case(lib, args, "calc_sum", P5C_SUM_VARIANTS,
+                  "ginacsympy exposes no summation/Gosper API")
+
+    p51_skip_one(lib, args, "groebner_fp", P51_VARIANTS["groebner_fp"],
+                 "ginacsympy exposes no Gröbner basis engine")
+    p51_skip_one(lib, args, "groebner_q", P51_VARIANTS["groebner_q"],
+                 "ginacsympy exposes no Gröbner basis engine")
+    p52_skip_systems(lib, args,
+                     "ginacsympy.solve returns an empty solution list for "
+                     "every input tested, including the Katsura system")
 
     if enabled(args.only, "inv_z"):
         for n, base in ((16, 3), (32, 1)):
@@ -3148,6 +4179,9 @@ def main() -> int:
                     help="exact case-name filter, comma separated; "
                          "takes precedence over --only")
     ap.add_argument("--reps-scale", type=float, default=1.0)
+    ap.add_argument("--tag", default=None,
+                    help="accepted for harness compatibility; this runner's "
+                         "JSONL records carry no tag field")
     ap.add_argument("--p4-only", action="store_true",
                     help="run only the Phase 4 zym-rules/zym-jit parity cases")
     args = ap.parse_args()
@@ -3182,13 +4216,16 @@ def main() -> int:
         "ginacsym": run_ginacsym,
         "numpy": run_numpy,
     }
+    # Libraries that emit their own Phase 5D.1 records (measurements or
+    # per-case skips) must not also get the generic fallback skips.
+    p51_own = {"sympy", "symengine", "flint", "ginacsym"}
     if args.lib == "all":
         for name, fn in runners.items():
             try:
                 fn(args)
             except Exception as exc:  # noqa: BLE001
                 emit_skip(name, "*", {}, f"runner failed: {type(exc).__name__}: {exc}")
-            if name != "sympy":
+            if name not in p51_own:
                 p51_skip_all(name, args,
                              f"{name} has no exact Gröbner/symbolic-matrix/"
                              "integer-normal-form API in this harness")
@@ -3198,7 +4235,7 @@ def main() -> int:
         except Exception as exc:  # noqa: BLE001
             emit_skip(args.lib, "*", {}, f"runner failed: {type(exc).__name__}: {exc}")
             return 1
-        if args.lib != "sympy":
+        if args.lib not in p51_own:
             p51_skip_all(args.lib, args,
                          f"{args.lib} has no exact Gröbner/symbolic-matrix/"
                          "integer-normal-form API in this harness")

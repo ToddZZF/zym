@@ -33,6 +33,7 @@ benchmarks/compare/results-*/**/*.run[0-9].jsonl
 
 # Other standalone harness build dirs under benchmarks/
 benchmarks/**/target/
+benchmarks/compare/harnesses/*/build/
 
 # Rust profiling / coverage outputs
 *.profraw

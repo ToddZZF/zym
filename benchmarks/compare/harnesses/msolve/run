@@ -1,0 +1,617 @@
+#!/usr/bin/env python3
+"""msolve leg of the cross-library benchmark.
+
+Contract (benchmarks/compare/run_full_landscape.sh):
+
+  * accept ``--only-case <family>`` (comma separated) and ``--tag <tag>``
+  * write JSONL only on stdout (diagnostics go to stderr)
+  * exit 0 on success, including when a variant is skipped
+
+Families emitted: groebner_fp, groebner_q, solve_poly_system.  Every checksum
+is derived from msolve's own output file; nothing is imported from the zym
+records.  Input and output files live in a fresh directory under /tmp and are
+removed before the process exits.
+
+The three system fixtures are the ones written down in examples/cross_bench.rs:
+the older katsura/cyclic inputs for the Groebner families and the square
+Katsura(n) / circle_hyperbola systems for solve_poly_system.
+"""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from fractions import Fraction
+
+P = 998_244_353
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_BIN = "/tmp/full_landscape/msolve-install/bin/msolve"
+FALLBACK_BINS = ["/tmp/full_landscape/build/msolve/msolve"]
+BUILD_SCRIPT = os.path.join(HERE, "build.sh")
+
+NOTES = {
+    "groebner_fp": "F4 reduced monic basis over F_p; canonical term signature",
+    "groebner_q": "reduced monic Gröbner basis over Q; canonical rational signature",
+    "solve_katsura3": (
+        "exact zero-dimensional solve over Q (GRevLex -> Lex); checksum = n_real "
+        "and flattened real coordinates of the lexicographically sorted solutions, "
+        "15 s.d."
+    ),
+    "solve_circle_hyperbola": (
+        "exact zero-dimensional solve over Q; x^2+y^2-1 and x*y-1 have four "
+        "complex solutions and no real one (n_real=0)"
+    ),
+}
+
+
+# ----------------------------------------------------------------------
+# Fixtures (examples/cross_bench.rs: g_katsura_q, g_cyclic_q,
+# g_katsura_std_q, g_circle_hyperbola_q)
+# ----------------------------------------------------------------------
+
+def g_katsura(n):
+    """Old katsura fixture used by the groebner_* families (indices 0..n-1)."""
+    nv = n + 1
+    out = [[((0,) * nv, -1)]]
+    for i in range(nv):
+        ex = [0] * nv
+        ex[i] = 1
+        out[0].append((tuple(ex), 1 if i == 0 else 2))
+    for i in range(n):
+        acc = []
+        for j in range(-n, n + 1):
+            a, b = abs(j), abs(i - j)
+            if a > n or b > n:
+                continue
+            ex = [0] * nv
+            ex[a] += 1
+            ex[b] += 1
+            t = tuple(ex)
+            for k, (e, c) in enumerate(acc):
+                if e == t:
+                    acc[k] = (e, c + 1)
+                    break
+            else:
+                acc.append((t, 1))
+        ex = [0] * nv
+        ex[i] = 1
+        t = tuple(ex)
+        for k, (e, c) in enumerate(acc):
+            if e == t:
+                acc[k] = (e, c - 1)
+                break
+        else:
+            acc.append((t, -1))
+        out.append([x for x in acc if x[1] != 0])
+    return out
+
+
+def g_katsura_std(n):
+    """Square Katsura(n) system f0..fn over u0..un (contract formulation)."""
+    nv = n + 1
+    out = [[((0,) * nv, -1)]]
+    for i in range(nv):
+        ex = [0] * nv
+        ex[i] = 1
+        out[0].append((tuple(ex), 1 if i == 0 else 2))
+    for i in range(1, n + 1):
+        acc = []
+        for j in range(-n, n + 1):
+            a, b = abs(j), abs(i - j)
+            if a > n or b > n:
+                continue
+            ex = [0] * nv
+            ex[a] += 1
+            ex[b] += 1
+            t = tuple(ex)
+            for k, (e, c) in enumerate(acc):
+                if e == t:
+                    acc[k] = (e, c + 1)
+                    break
+            else:
+                acc.append((t, 1))
+        ex = [0] * nv
+        ex[i] = 1
+        t = tuple(ex)
+        for k, (e, c) in enumerate(acc):
+            if e == t:
+                acc[k] = (e, c - 1)
+                break
+        else:
+            acc.append((t, -1))
+        out.append([x for x in acc if x[1] != 0])
+    return out
+
+
+def g_cyclic(n):
+    out = []
+    for d in range(1, n + 1):
+        terms = []
+        for start in range(n):
+            ex = [0] * n
+            for k in range(d):
+                ex[(start + k) % n] = 1
+            terms.append((tuple(ex), 1))
+        if d == n:
+            terms = [((1,) * n, 1), ((0,) * n, -1)]
+        out.append(terms)
+    return out
+
+
+def g_circle_hyperbola():
+    return [
+        [((2, 0), 1), ((0, 2), 1), ((0, 0), -1)],
+        [((1, 1), 1), ((0, 0), -1)],
+    ]
+
+
+def render_system(terms_list, names):
+    """Render a fixture in msolve's input syntax."""
+    parts_polys = []
+    for terms in terms_list:
+        pieces = []
+        for ex, c in terms:
+            sign = "-" if c < 0 else "+"
+            mag = abs(c)
+            mono = ""
+            for i, e in enumerate(ex):
+                if e:
+                    mono += ("*" if mono else "") + names[i]
+                    if e > 1:
+                        mono += "^%d" % e
+            if mag == 1 and mono:
+                body = mono
+            elif mono:
+                body = "%d*%s" % (mag, mono)
+            else:
+                body = "%d" % mag
+            pieces.append((sign, body))
+        text = ""
+        for idx, (sign, body) in enumerate(pieces):
+            if idx == 0:
+                text = ("-" if sign == "-" else "") + body
+            else:
+                text += sign + body
+        parts_polys.append(text)
+    return parts_polys
+
+
+def write_input(path, names, characteristic, terms_list):
+    polys = render_system(terms_list, names)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(",".join(names) + "\n")
+        f.write("%d\n" % characteristic)
+        f.write(",\n".join(polys) + "\n")
+
+
+# ----------------------------------------------------------------------
+# Groebner output parsing and canonical signature
+# ----------------------------------------------------------------------
+
+def _split_terms(poly):
+    out = []
+    cur = ""
+    for i, ch in enumerate(poly):
+        if ch in "+-" and i > 0 and cur:
+            out.append(cur)
+            cur = ch
+        else:
+            cur += ch
+    if cur:
+        out.append(cur)
+    return out
+
+
+def parse_poly(poly, names):
+    terms = {}
+    for tok in _split_terms(poly):
+        sign = 1
+        if tok[0] == "-":
+            sign = -1
+            tok = tok[1:]
+        elif tok[0] == "+":
+            tok = tok[1:]
+        m = re.match(r"^(\d+(?:/\d+)?)", tok)
+        if m:
+            coeff = Fraction(m.group(1))
+            pos = m.end()
+        else:
+            coeff = Fraction(1)
+            pos = 0
+        ex = [0] * len(names)
+        rest = tok[pos:]
+        while rest:
+            if rest[0] == "*":
+                rest = rest[1:]
+            cand = None
+            for i, name in enumerate(names):
+                if rest.startswith(name) and (cand is None or len(name) > len(names[cand])):
+                    cand = i
+            if cand is None:
+                raise ValueError("cannot parse variable at %r" % rest)
+            rest = rest[len(names[cand]):]
+            e = 1
+            if rest.startswith("^"):
+                m = re.match(r"\^(\d+)", rest)
+                e = int(m.group(1))
+                rest = rest[m.end():]
+            ex[cand] += e
+        key = tuple(ex)
+        terms[key] = terms.get(key, Fraction(0)) + sign * coeff
+    return {e: c for e, c in terms.items() if c != 0}
+
+
+def grevlex_lead(terms):
+    """Largest monomial for variables ordered x0 > x1 > ... under GRevLex."""
+    return max(terms, key=lambda e: (sum(e), tuple(-x for x in reversed(e))))
+
+
+def fmt_rational(c):
+    if c.denominator == 1:
+        return str(c.numerator)
+    return "%d/%d" % (c.numerator, c.denominator)
+
+
+def basis_signature(polys, names, characteristic):
+    fp = characteristic != 0
+    rows = []
+    for terms in polys:
+        lm = grevlex_lead(terms)
+        lc = terms[lm]
+        if fp:
+            inv = pow(lc.numerator % characteristic, -1, characteristic)
+            norm = {e: (c.numerator * inv) % characteristic for e, c in terms.items()}
+            sig = "+".join(
+                "%d@%s" % (norm[e], ",".join(str(x) for x in e)) for e in sorted(norm)
+            )
+        else:
+            norm = {e: c / lc for e, c in terms.items()}
+            sig = "+".join(
+                "%s@%s" % (fmt_rational(norm[e]), ",".join(str(x) for x in e))
+                for e in sorted(norm)
+            )
+        rows.append((lm, sig))
+    rows.sort(key=lambda r: r[0])
+    return "sig=" + "|".join(sig for _, sig in rows)
+
+
+def parse_gb_output(path, names, characteristic):
+    data = open(path, "r", encoding="utf-8").read()
+    m = re.search(r"#---\s*\n\[(.*)\]:\s*$", data, re.S)
+    if not m:
+        raise ValueError("no Groebner basis block in output")
+    declared_char = re.search(r"#field characteristic:\s*(\d+)", data)
+    if declared_char and int(declared_char.group(1)) != characteristic:
+        raise ValueError(
+            "msolve reports characteristic %s, expected %d"
+            % (declared_char.group(1), characteristic)
+        )
+    body = re.sub(r"\s+", "", m.group(1))
+    parts = [p for p in body.split(",") if p]
+    if not parts:
+        raise ValueError("empty Groebner basis block")
+    return [parse_poly(p, names) for p in parts]
+
+
+# ----------------------------------------------------------------------
+# Real-root output parsing (default msolve mode over Q)
+# ----------------------------------------------------------------------
+
+def _parse_rational_token(tok):
+    if "/" in tok:
+        num, den = tok.split("/", 1)
+        if "^" in den:
+            base, exp = den.split("^")
+            den = str(int(base) ** int(exp))
+        return Fraction(int(num), int(den))
+    return Fraction(int(tok))
+
+
+def parse_nested(text):
+    s = re.sub(r"\s+", "", text)
+    pos = [0]
+
+    def value():
+        if s[pos[0]] == "[":
+            pos[0] += 1
+            items = []
+            while s[pos[0]] != "]":
+                items.append(value())
+                if s[pos[0]] == ",":
+                    pos[0] += 1
+            pos[0] += 1
+            return items
+        j = pos[0]
+        while j < len(s) and s[j] not in "[],":
+            j += 1
+        tok = s[pos[0]:j]
+        pos[0] = j
+        return _parse_rational_token(tok)
+
+    return value()
+
+
+def fmt_sig15(v):
+    """Same spelling as examples/cross_bench.rs::fmt_sig15."""
+    if v == 0.0:
+        return "0"
+    mant, exp = format(v, ".14e").split("e")
+    return "%se%d" % (mant, int(exp))
+
+
+def real_solution_checksum(path, nvars):
+    data = open(path, "r", encoding="utf-8").read()
+    start = data.find("[")
+    if start < 0:
+        raise ValueError("no output array")
+    tree = parse_nested(data[start:])
+    if not isinstance(tree, list) or len(tree) != 2 or tree[0] != 0:
+        raise ValueError("unexpected msolve output shape: not a zero-dimensional answer")
+    payload = tree[1]
+    if not isinstance(payload, list) or len(payload) != 2 or not isinstance(payload[1], list):
+        raise ValueError("unexpected msolve output shape: missing real-solution list")
+    points = []
+    for sol in payload[1]:
+        if not isinstance(sol, list) or len(sol) != nvars:
+            raise ValueError("unexpected solution arity")
+        coords = []
+        for iv in sol:
+            if not isinstance(iv, list) or len(iv) != 2:
+                raise ValueError("expected an interval per coordinate")
+            coords.append(float((iv[0] + iv[1]) / 2))
+        points.append(tuple(coords))
+    points.sort()
+    distinct = []
+    for p in points:
+        if distinct:
+            q = distinct[-1]
+            duplicate = all(
+                abs(a - b) <= 1e-9 * (1.0 + max(abs(a), abs(b)))
+                for a, b in zip(q, p)
+            )
+            if duplicate:
+                continue
+        distinct.append(p)
+    out = "n_real=%d" % len(distinct)
+    index = 0
+    for p in distinct:
+        for v in p:
+            out += ";r%d=%s" % (index, fmt_sig15(v))
+            index += 1
+    return out
+
+
+# ----------------------------------------------------------------------
+# Case table
+# ----------------------------------------------------------------------
+
+GB_FP = [
+    ("katsura4_fp", '{"variant":"katsura4_fp","p":%d}' % P,
+     g_katsura(4), ["u0", "u1", "u2", "u3", "u4"], P, 3),
+    ("cyclic4_fp", '{"variant":"cyclic4_fp","p":%d}' % P,
+     g_cyclic(4), ["x0", "x1", "x2", "x3"], P, 3),
+    ("katsura5_fp", '{"variant":"katsura5_fp","p":%d}' % P,
+     g_katsura(5), ["u0", "u1", "u2", "u3", "u4", "u5"], P, 1),
+]
+
+GB_Q = [
+    ("katsura3_q", '{"variant":"katsura3_q"}',
+     g_katsura(3), ["u0", "u1", "u2", "u3"], 0, 2),
+    ("cyclic4_q", '{"variant":"cyclic4_q"}',
+     g_cyclic(4), ["x0", "x1", "x2", "x3"], 0, 2),
+    ("katsura4_q", '{"variant":"katsura4_q"}',
+     g_katsura(4), ["u0", "u1", "u2", "u3", "u4"], 0, 1),
+]
+
+SOLVE = [
+    ("katsura3", '{"variant":"katsura3"}',
+     g_katsura_std(3), ["u0", "u1", "u2", "u3"], 4, 1,
+     NOTES["solve_katsura3"]),
+    ("circle_hyperbola", '{"variant":"circle_hyperbola"}',
+     g_circle_hyperbola(), ["x", "y"], 2, 1, NOTES["solve_circle_hyperbola"]),
+]
+
+
+# ----------------------------------------------------------------------
+# Running msolve
+# ----------------------------------------------------------------------
+
+def find_msolve(explicit):
+    candidates = []
+    if explicit:
+        candidates.append(explicit)
+    env_bin = os.environ.get("MSOLVE_BIN")
+    if env_bin:
+        candidates.append(env_bin)
+    candidates.append(DEFAULT_BIN)
+    candidates.extend(FALLBACK_BINS)
+    for path in candidates:
+        if path and os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+def ensure_msolve(explicit):
+    binary = find_msolve(explicit)
+    if binary:
+        return binary
+    if os.path.isfile(BUILD_SCRIPT):
+        print("msolve harness: no msolve binary found, running build.sh", file=sys.stderr)
+        rc = subprocess.call(["bash", BUILD_SCRIPT], stdout=sys.stderr.fileno())
+        if rc != 0:
+            return None
+        return find_msolve(explicit)
+    return None
+
+
+class RunFailure(Exception):
+    pass
+
+
+def invoke_msolve(binary, args, cwd, timeout_ms):
+    """Run one fresh msolve process; return elapsed milliseconds."""
+    t0 = time.perf_counter()
+    try:
+        proc = subprocess.run(
+            [binary] + args,
+            cwd=cwd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout_ms / 1000.0,
+        )
+    except subprocess.TimeoutExpired:
+        elapsed = (time.perf_counter() - t0) * 1000.0
+        raise RunFailure(
+            "timeout: msolve exceeded %d ms (measured %.3f ms)" % (timeout_ms, elapsed)
+        )
+    elapsed = (time.perf_counter() - t0) * 1000.0
+    if proc.returncode != 0:
+        tail = proc.stderr.decode("utf-8", "replace").strip().replace("\n", " ")[:300]
+        raise RunFailure(
+            "msolve_failed: exit %d%s" % (proc.returncode, (": " + tail) if tail else "")
+        )
+    return elapsed
+
+
+def emit_record(tag, case, params, reps, times, checksum, note):
+    times = sorted(times)
+    rec = (
+        '{"lib":%s,"case":%s,"params":%s,"reps":%d,'
+        '"min_ms":%.6f,"median_ms":%.6f,"max_ms":%.6f,'
+        '"checksum":%s,"note":%s}'
+        % (
+            json.dumps(tag, ensure_ascii=False),
+            json.dumps(case, ensure_ascii=False),
+            params,
+            reps,
+            times[0],
+            times[len(times) // 2],
+            times[-1],
+            json.dumps(checksum, ensure_ascii=False),
+            json.dumps(note, ensure_ascii=False),
+        )
+    )
+    print(rec, flush=True)
+
+
+def emit_skip(tag, case, params, reason):
+    print(
+        '{"lib":%s,"case":%s,"params":%s,"skipped":%s}'
+        % (
+            json.dumps(tag, ensure_ascii=False),
+            json.dumps(case, ensure_ascii=False),
+            params,
+            json.dumps(reason.replace('"', "'"), ensure_ascii=False),
+        ),
+        flush=True,
+    )
+
+
+def measure_variant(tag, case, params, binary, names, characteristic, terms_list,
+                    base_reps, scale, timeout_ms, tmpdir, checksum_fn, note):
+    variant = re.search(r'"variant":"([^"]+)"', params).group(1)
+    stem = "%s_%s" % (case, variant)
+    inp = os.path.join(tmpdir, stem + ".ms")
+    out = os.path.join(tmpdir, stem + ".out")
+    write_input(inp, names, characteristic, terms_list)
+    if case == "solve_poly_system":
+        args = ["-f", inp, "-o", out, "-v", "0"]
+    else:
+        args = ["-g", "2", "-f", inp, "-o", out, "-v", "0"]
+    reps = max(1, int(round(base_reps * scale)))
+    try:
+        invoke_msolve(binary, args, tmpdir, timeout_ms)  # untimed warm-up
+        times = []
+        for _ in range(reps):
+            if os.path.exists(out):
+                os.unlink(out)
+            times.append(invoke_msolve(binary, args, tmpdir, timeout_ms))
+        checksum = checksum_fn(out)
+    except RunFailure as exc:
+        emit_skip(tag, case, params, str(exc))
+        return
+    except Exception as exc:  # parse/format failure
+        emit_skip(tag, case, params, "msolve_output_unparsed: %s" % exc)
+        return
+    emit_record(tag, case, params, reps, times, checksum, note)
+
+
+# ----------------------------------------------------------------------
+# Main
+# ----------------------------------------------------------------------
+
+def main(argv):
+    ap = argparse.ArgumentParser(add_help=True)
+    ap.add_argument("--only-case", default=None,
+                    help="comma separated family filter")
+    ap.add_argument("--tag", default="msolve")
+    ap.add_argument("--reps-scale", type=float, default=1.0)
+    ap.add_argument("--timeout-ms", type=int, default=120_000,
+                    help="per msolve invocation timeout in milliseconds")
+    ap.add_argument("--msolve-bin", default=None)
+    args = ap.parse_args(argv)
+
+    wanted = None
+    if args.only_case:
+        wanted = [t.strip() for t in args.only_case.split(",") if t.strip()]
+
+    def enabled(case):
+        return wanted is None or case in wanted
+
+    if not (enabled("groebner_fp") or enabled("groebner_q") or enabled("solve_poly_system")):
+        return 0
+
+    binary = ensure_msolve(args.msolve_bin)
+    if binary is None:
+        reason = (
+            "msolve_binary_missing: built none of %s and build.sh unavailable/failed"
+            % ", ".join([DEFAULT_BIN] + FALLBACK_BINS)
+        )
+        for case, variants in (
+            ("groebner_fp", GB_FP),
+            ("groebner_q", GB_Q),
+            ("solve_poly_system", SOLVE),
+        ):
+            if enabled(case):
+                for entry in variants:
+                    emit_skip(args.tag, case, entry[1], reason)
+        return 0
+
+    tmpdir = tempfile.mkdtemp(prefix="msolve-leg-", dir="/tmp")
+    try:
+        if enabled("groebner_fp"):
+            for variant, params, terms, names, char, base_reps in GB_FP:
+                def checksum_fn(path, names=names, char=char):
+                    return basis_signature(parse_gb_output(path, names, char),
+                                           names, char)
+                measure_variant(args.tag, "groebner_fp", params, binary, names, char,
+                                terms, base_reps, args.reps_scale, args.timeout_ms,
+                                tmpdir, checksum_fn, NOTES["groebner_fp"])
+        if enabled("groebner_q"):
+            for variant, params, terms, names, char, base_reps in GB_Q:
+                def checksum_fn(path, names=names, char=char):
+                    return basis_signature(parse_gb_output(path, names, char),
+                                           names, char)
+                measure_variant(args.tag, "groebner_q", params, binary, names, char,
+                                terms, base_reps, args.reps_scale, args.timeout_ms,
+                                tmpdir, checksum_fn, NOTES["groebner_q"])
+        if enabled("solve_poly_system"):
+            for variant, params, terms, names, nv, base_reps, note in SOLVE:
+                def checksum_fn(path, nv=nv):
+                    return real_solution_checksum(path, nv)
+                measure_variant(args.tag, "solve_poly_system", params, binary, names,
+                                0, terms, base_reps, args.reps_scale,
+                                args.timeout_ms, tmpdir, checksum_fn, note)
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

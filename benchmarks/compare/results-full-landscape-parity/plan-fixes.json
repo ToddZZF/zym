@@ -1,0 +1,23 @@
+{
+ "gmpy2": [
+  "univar_mul_z",
+  "fateman_z",
+  "fateman_zp",
+  "sparse_mul_zp"
+ ],
+ "ginacsym": [
+  "gcd_z",
+  "gcd_zp",
+  "calc_limit"
+ ],
+ "giac": [
+  "groebner_fp",
+  "groebner_q",
+  "numerical_roots",
+  "sparse_mul_zp"
+ ],
+ "numpy": [
+  "jit_eval_medium",
+  "jit_eval_large_dag"
+ ]
+}

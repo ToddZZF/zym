@@ -1,0 +1,19 @@
+[package]
+name = "simplipy-harness"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Standalone build: this crate is deliberately NOT a member of the zym workspace and
+# must never be added to it (HARD RULE 2 of the run brief). The only dependency is the
+# foreign library under test, reached through its own checkout by path.
+[workspace]
+
+[dependencies]
+# Package `simplipy-core`; its [lib] name is `_core`, so the extern crate is `_core`.
+simplipy-core = { path = "/home/todd/Code/simplipy" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

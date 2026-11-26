@@ -23,8 +23,8 @@ use zym_calculus::{
 };
 use zym_core::visitor::count_ops;
 use zym_core::{
-    Arena, Assumptions, BigArena, BigVal, Coeff8, ExprId, ExtKind, FeatFlags, FunKind, Nmod, Op,
-    RegionKind, RelOp, SetOp, SymbolId,
+    Arena, Assumptions, BigArena, BigVal, Coeff8, ConstId, ExprId, ExtKind, FeatFlags, FunKind,
+    Nmod, Op, RegionKind, RelOp, SetOp, SymbolId,
 };
 use zym_factor::{
     factor_multivariate_z, factor_squarefree, factor_univariate_nmod, factor_univariate_z, gcd,
@@ -32,8 +32,8 @@ use zym_factor::{
 };
 use zym_gpu::{batched_lu_cpu, GpuContext};
 use zym_groebner::{
-    groebner_basis_f4_fp, groebner_basis_q, Field as GField, FpField, MonomialOrder, Poly as GPoly,
-    QField,
+    groebner_basis_f4_fp, groebner_basis_q, solve_polynomial_system, Field as GField, FpField,
+    MonomialOrder, Poly as GPoly, QField, SolveStatus,
 };
 use zym_jit::{
     compile, compile_mna_transfer, eval_bode_sweep, CompileOptions, CompiledExpr, CompiledGpuEval,
@@ -55,8 +55,8 @@ use zym_poly::{
 };
 use zym_rules::{
     apart, cancel, collect, diff, expand, factor_expr, fu, jacobian, match_pattern, refine,
-    replace_all, simplify, solve_expr, solve_inequality, solve_linear_system, together, trigsimp,
-    DiscriminationNet, Head, Pattern, RuleGate, DEFAULT_MAX_STEPS,
+    replace_all, simplify, simplify_fast, solve_expr, solve_inequality, solve_linear_system,
+    together, trigsimp, DiscriminationNet, Head, Pattern, RuleGate, DEFAULT_MAX_STEPS,
 };
 
 const LIBMARK: &str = "zym";
@@ -1845,6 +1845,66 @@ fn g_cyclic_q(n: usize, order: MonomialOrder) -> Vec<GPoly<QField>> {
     out
 }
 
+/// `katsura(n)` exactly as the `solve_poly_system` contract states it:
+/// variables `u0..un` and equations
+///
+/// ```text
+/// f0 = u0 + 2*u1 + ... + 2*un - 1
+/// f_i = sum_{j=-n..n} u_|j| * u_|i-j| - u_i,   i = 1..=n
+/// ```
+///
+/// with `u_k = 0` for `k > n`. This is the standard square Katsura system
+/// (n+1 equations in n+1 unknowns); it is deliberately *not* the older
+/// `g_katsura_q` fixture used by the existing `groebner_*` families, whose
+/// equations are indexed `0..n-1`.
+fn g_katsura_std_q(n: usize, order: MonomialOrder) -> Vec<GPoly<QField>> {
+    let nv = n + 1;
+    let mut out = Vec::new();
+    let mut terms = vec![(vec![0u32; nv], -1i64)];
+    for i in 0..nv {
+        let mut ex = vec![0u32; nv];
+        ex[i] = 1;
+        terms.push((ex, if i == 0 { 1 } else { 2 }));
+    }
+    out.push(gq_poly(nv, order, &terms));
+    for i in 1..=n {
+        let mut acc: Vec<(Vec<u32>, i64)> = Vec::new();
+        for j in -(n as i64)..=(n as i64) {
+            let a = j.unsigned_abs() as usize;
+            let d = i as i64 - j;
+            let b = d.unsigned_abs() as usize;
+            if a > n || b > n {
+                continue;
+            }
+            let mut ex = vec![0u32; nv];
+            ex[a] += 1;
+            ex[b] += 1;
+            if let Some(slot) = acc.iter_mut().find(|(e, _)| *e == ex) {
+                slot.1 += 1;
+            } else {
+                acc.push((ex, 1));
+            }
+        }
+        let mut ex = vec![0u32; nv];
+        ex[i] = 1;
+        acc.push((ex, -1));
+        out.push(gq_poly(nv, order, &acc));
+    }
+    out
+}
+
+/// `circle_hyperbola`: `x^2 + y^2 - 1`, `x*y - 1` (no real solution).
+fn g_circle_hyperbola_q(order: MonomialOrder) -> Vec<GPoly<QField>> {
+    vec![
+        gq_poly(
+            2,
+            order,
+            &[(vec![2, 0], 1), (vec![0, 2], 1), (vec![0, 0], -1)],
+        ),
+        gq_poly(2, order, &[(vec![1, 1], 1), (vec![0, 0], -1)]),
+    ]
+}
+
 fn g_q_basis_sig(basis: &[GPoly<QField>]) -> String {
     let mut rows: Vec<(Vec<u32>, String)> = basis
         .iter()
@@ -1925,6 +1985,463 @@ fn int_matrix_sig(m: &IntMatrix) -> String {
         rows.push(vals.join(","));
     }
     rows.join(";")
+}
+
+// ----------------------------------------------------------------------
+// Phase 5D.2: exact-solution checksum for `solve_poly_system`
+// ----------------------------------------------------------------------
+
+type C64 = (f64, f64);
+
+fn cadd(a: C64, b: C64) -> C64 {
+    (a.0 + b.0, a.1 + b.1)
+}
+
+fn cmul(a: C64, b: C64) -> C64 {
+    (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0)
+}
+
+fn cdiv(a: C64, b: C64) -> C64 {
+    let d = b.0 * b.0 + b.1 * b.1;
+    ((a.0 * b.0 + a.1 * b.1) / d, (a.1 * b.0 - a.0 * b.1) / d)
+}
+
+/// Integer power by repeated squaring (exact for the small exponents that
+/// appear in radical roots); `None` on a division by zero.
+fn cpowi(a: C64, e: i64) -> Option<C64> {
+    if e == 0 {
+        return Some((1.0, 0.0));
+    }
+    let mut base = a;
+    let mut exp = e.unsigned_abs();
+    let mut acc = (1.0, 0.0);
+    while exp > 0 {
+        if exp & 1 == 1 {
+            acc = cmul(acc, base);
+        }
+        exp >>= 1;
+        if exp > 0 {
+            base = cmul(base, base);
+        }
+    }
+    if e < 0 {
+        if acc.0 == 0.0 && acc.1 == 0.0 {
+            return None;
+        }
+        Some(cdiv((1.0, 0.0), acc))
+    } else {
+        Some(acc)
+    }
+}
+
+/// Principal-branch complex `a^b = exp(b log a)`.
+fn cpow(a: C64, b: C64) -> C64 {
+    if a.0 == 0.0 && a.1 == 0.0 {
+        if b.1 == 0.0 && b.0 > 0.0 {
+            return (0.0, 0.0);
+        }
+        if b.0 == 0.0 && b.1 == 0.0 {
+            return (1.0, 0.0);
+        }
+    }
+    let r = a.0.hypot(a.1);
+    let th = a.1.atan2(a.0);
+    let lr = r.ln();
+    let er = b.0 * lr - b.1 * th;
+    let ei = b.0 * th + b.1 * lr;
+    let m = er.exp();
+    (m * ei.cos(), m * ei.sin())
+}
+
+/// Numerically evaluates an exact expression returned by the solver.
+///
+/// Radical roots for real algebraic numbers can route through complex
+/// intermediate values (casus irreducibilis), so the walk is complex-valued;
+/// callers decide whether the imaginary part is zero. `None` means the
+/// expression contains a node the numeric walk does not model (a bare
+/// variable, an unevaluated `RootOf`, a transcendental function, ...).
+fn eval_complex(arena: &Arena, root: ExprId) -> Option<C64> {
+    let mut memo: HashMap<ExprId, C64> = HashMap::new();
+    for item in arena.post_order(root) {
+        let (id, _) = item.ok()?;
+        if memo.contains_key(&id) {
+            continue;
+        }
+        let value = match arena.op(id) {
+            Op::Zero => (0.0, 0.0),
+            Op::Int | Op::Rat => (coeff_f64(arena, arena.coeff_of(id)?), 0.0),
+            Op::Sym => return None,
+            Op::Add => {
+                let mut acc = (0.0, 0.0);
+                for &c in arena.children_of(id) {
+                    acc = cadd(acc, *memo.get(&c)?);
+                }
+                acc
+            }
+            Op::Mul => {
+                let mut acc = (1.0, 0.0);
+                for &c in arena.children_of(id) {
+                    acc = cmul(acc, *memo.get(&c)?);
+                }
+                acc
+            }
+            Op::Pow => {
+                let ch = arena.children_of(id);
+                if ch.len() != 2 {
+                    return None;
+                }
+                let base = *memo.get(&ch[0])?;
+                let exp = *memo.get(&ch[1])?;
+                if exp.1 == 0.0 && exp.0.fract() == 0.0 && exp.0.abs() <= 64.0 {
+                    cpowi(base, exp.0 as i64)?
+                } else {
+                    cpow(base, exp)
+                }
+            }
+            Op::Fun => return None,
+            Op::Ext => {
+                let ext = arena.ext_of(id)?;
+                match ext.kind {
+                    ExtKind::Const => match ext.const_id()? {
+                        ConstId::I => (0.0, 1.0),
+                        c => (c.to_f64(), 0.0),
+                    },
+                    ExtKind::Float => (f64::from_bits(ext.aux_u64()), 0.0),
+                    ExtKind::Complex => {
+                        let ch = arena.children_of(id);
+                        if ch.len() != 2 {
+                            return None;
+                        }
+                        (memo.get(&ch[0])?.0, memo.get(&ch[1])?.0)
+                    }
+                    _ => return None,
+                }
+            }
+        };
+        memo.insert(id, value);
+    }
+    memo.get(&root).copied()
+}
+
+fn bigval_f64(v: &BigVal) -> f64 {
+    if let Some(n) = v.num_i32_checked() {
+        if let Some(d) = v.den_u32_checked() {
+            return n as f64 / d as f64;
+        }
+    }
+    let s = v.to_string_value();
+    match s.split_once('/') {
+        Some((n, d)) => {
+            let n: f64 = n.parse().unwrap_or(f64::NAN);
+            let d: f64 = d.parse().unwrap_or(f64::NAN);
+            n / d
+        }
+        None => s.parse().unwrap_or(f64::NAN),
+    }
+}
+
+/// Scale-free residual `|sum a_i x^e| / sum |a_i x^e|` of a `Q`-polynomial.
+fn poly_relative_residual(p: &GPoly<QField>, point: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    let mut scale = 0.0;
+    for t in &p.terms {
+        let mut term = bigval_f64(&t.coeff);
+        for (j, &e) in t.exp.iter().enumerate() {
+            for _ in 0..e {
+                term *= point[j];
+            }
+        }
+        sum += term;
+        scale += term.abs();
+    }
+    if scale == 0.0 {
+        0.0
+    } else {
+        sum.abs() / scale
+    }
+}
+
+/// 15 significant digits, lowercase exponent form (`0` stays exact).
+fn fmt_sig15(v: f64) -> String {
+    if v == 0.0 {
+        "0".to_string()
+    } else {
+        format!("{:.14e}", v)
+    }
+}
+
+/// Checksum fixed by the contract:
+///
+/// ```text
+/// n_real=<distinct real solutions>;
+/// r0=<first coordinate of the lexicographically first solution>; r1=...
+/// ```
+///
+/// Back-substitution branches that do not satisfy the input system are
+/// dropped (the reduced `Lex` basis is not always a triangular set), as are
+/// complex tuples; near-equal tuples are one solution. Coordinates are
+/// printed with 15 significant digits.
+fn solve_poly_system_sig(
+    arena: &Arena,
+    status: &SolveStatus,
+    polys: &[GPoly<QField>],
+    nv: usize,
+) -> String {
+    let solutions = match status {
+        SolveStatus::ZeroDimensional(s) => s,
+        _ => return "n_real=na".to_string(),
+    };
+    let mut points: Vec<Vec<f64>> = Vec::new();
+    for sol in solutions {
+        if sol.len() != nv {
+            return "n_real=na".to_string();
+        }
+        let mut coords = Vec::with_capacity(nv);
+        let mut real = true;
+        for &e in sol {
+            let Some((re, im)) = eval_complex(arena, e) else {
+                return "n_real=na".to_string();
+            };
+            if !re.is_finite() || !im.is_finite() || im.abs() > 1e-9 * (1.0 + re.abs()) {
+                real = false;
+                break;
+            }
+            coords.push(re);
+        }
+        if !real {
+            continue;
+        }
+        let residual = polys
+            .iter()
+            .map(|p| poly_relative_residual(p, &coords))
+            .fold(0.0f64, f64::max);
+        if !(residual <= 1e-6) {
+            continue;
+        }
+        points.push(coords);
+    }
+    points.sort_by(|a, b| {
+        for (x, y) in a.iter().zip(b.iter()) {
+            let ord = x.total_cmp(y);
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        std::cmp::Ordering::Equal
+    });
+    let vetted = points.len();
+    let mut distinct: Vec<Vec<f64>> = Vec::new();
+    for p in points {
+        let duplicate = distinct
+            .last()
+            .map(|q| {
+                q.iter()
+                    .zip(p.iter())
+                    .all(|(a, b)| (a - b).abs() <= 1e-9 * (1.0 + a.abs().max(b.abs())))
+            })
+            .unwrap_or(false);
+        if !duplicate {
+            distinct.push(p);
+        }
+    }
+    if std::env::var_os("ZYM_SOLVE_DEBUG").is_some() {
+        eprintln!(
+            "solve_poly_system: candidates={} real_and_residual_ok={} distinct={}",
+            solutions.len(),
+            vetted,
+            distinct.len()
+        );
+    }
+    let mut out = format!("n_real={}", distinct.len());
+    let mut index = 0usize;
+    for p in &distinct {
+        for &v in p {
+            out.push_str(&format!(";r{index}={}", fmt_sig15(v)));
+            index += 1;
+        }
+    }
+    out
+}
+
+// ----------------------------------------------------------------------
+// Phase 5D.2: `simplify_fast_10k` corpus
+// ----------------------------------------------------------------------
+
+const SIMPLIFY_CORPUS_REL: &str = "benchmarks/compare/harnesses/corpus/simplify_10k.txt";
+const FNV_OFFSET: u64 = 0xCBF2_9CE4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01B3;
+
+fn fnv1a_step(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+fn prefix_arity(tok: &str) -> usize {
+    match tok {
+        "+" | "*" | "pow" => 2,
+        "sin" | "cos" | "tan" | "exp" | "log" | "abs" | "sinh" | "cosh" | "tanh" | "asin"
+        | "atan" => 1,
+        _ => 0,
+    }
+}
+
+fn fun_kind_for_token(tok: &str) -> Option<FunKind> {
+    Some(match tok {
+        "sin" => FunKind::Sin,
+        "cos" => FunKind::Cos,
+        "tan" => FunKind::Tan,
+        "exp" => FunKind::Exp,
+        "log" => FunKind::Log,
+        "abs" => FunKind::Abs,
+        "sinh" => FunKind::Sinh,
+        "cosh" => FunKind::Cosh,
+        "tanh" => FunKind::Tanh,
+        "asin" => FunKind::Asin,
+        "atan" => FunKind::Atan,
+        _ => return None,
+    })
+}
+
+fn is_var_token(tok: &str) -> bool {
+    match tok.strip_prefix('x') {
+        Some(rest) => !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()),
+        None => false,
+    }
+}
+
+/// Builds the arena expression for one rendered prefix expression. The token
+/// slice is fully parenthesised by arity, so a right-to-left walk with an
+/// explicit stack reconstructs the tree without recursion.
+fn build_from_prefix_tokens(arena: &Arena, kind: RegionKind, toks: &[&str]) -> Option<ExprId> {
+    let mut stack: Vec<ExprId> = Vec::with_capacity(8);
+    for tok in toks.iter().rev() {
+        let value = match *tok {
+            "+" => {
+                let b = stack.pop()?;
+                let a = stack.pop()?;
+                arena.add(kind, &[a, b])
+            }
+            "*" => {
+                let b = stack.pop()?;
+                let a = stack.pop()?;
+                arena.mul(kind, &[a, b])
+            }
+            "pow" => {
+                // Right-to-left token order: the base is on top of the stack.
+                let b = stack.pop()?;
+                let e = stack.pop()?;
+                arena.pow(kind, b, e)
+            }
+            t if is_var_token(t) => arena.intern_sym(kind, arena.symbol(t)),
+            t if fun_kind_for_token(t).is_some() => {
+                let a = stack.pop()?;
+                arena.fun(kind, fun_kind_for_token(t)?, &[a])
+            }
+            t => {
+                if let Some((n, d)) = t.split_once('/') {
+                    arena.rat(kind, n.parse().ok()?, d.parse().ok()?)
+                } else {
+                    arena.int(kind, t.parse().ok()?)
+                }
+            }
+        };
+        stack.push(value);
+    }
+    if stack.len() == 1 {
+        stack.pop()
+    } else {
+        None
+    }
+}
+
+fn expr_nodes(arena: &Arena, id: ExprId) -> usize {
+    1 + arena
+        .children_of(id)
+        .iter()
+        .map(|&c| expr_nodes(arena, c))
+        .sum::<usize>()
+}
+
+struct SimplifyCorpus {
+    exprs: Vec<ExprId>,
+    digest: u64,
+}
+
+fn simplify_corpus_path() -> Option<std::path::PathBuf> {
+    if let Ok(p) = std::env::var("ZYM_SIMPLIFY_CORPUS") {
+        return Some(std::path::PathBuf::from(p));
+    }
+    let rel = std::path::Path::new(SIMPLIFY_CORPUS_REL);
+    if rel.exists() {
+        return Some(rel.to_path_buf());
+    }
+    let abs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(SIMPLIFY_CORPUS_REL);
+    if abs.exists() {
+        return Some(abs);
+    }
+    None
+}
+
+fn load_simplify_corpus(arena: &Arena) -> Result<SimplifyCorpus, String> {
+    let path = simplify_corpus_path().ok_or_else(|| {
+        format!("corpus not found: $ZYM_SIMPLIFY_CORPUS, ./{SIMPLIFY_CORPUS_REL} or $CARGO_MANIFEST_DIR/{SIMPLIFY_CORPUS_REL}")
+    })?;
+    let content = std::fs::read_to_string(&path)
+        .map_err(|e| format!("cannot read corpus {}: {e}", path.display()))?;
+    if !content.ends_with('\n') || content.contains('\r') {
+        return Err(format!(
+            "corpus {} must be LF-terminated lines with a trailing newline",
+            path.display()
+        ));
+    }
+    let tokens: Vec<&str> = content.lines().collect();
+    let digest = fnv1a_step(FNV_OFFSET, content.as_bytes());
+    // The contract hashes "every rendered prefix line including its newline";
+    // the file is exactly that stream, so both walks must agree.
+    let mut rendered = FNV_OFFSET;
+    for t in &tokens {
+        rendered = fnv1a_step(rendered, t.as_bytes());
+        rendered = fnv1a_step(rendered, b"\n");
+    }
+    if rendered != digest {
+        return Err(format!(
+            "corpus {} is not a plain token-per-line stream",
+            path.display()
+        ));
+    }
+    let kind = RegionKind::Base;
+    let mut exprs = Vec::new();
+    let mut pending = 0usize;
+    let mut start = 0usize;
+    for (i, tok) in tokens.iter().enumerate() {
+        if pending == 0 {
+            start = i;
+            pending = 1;
+        }
+        pending -= 1;
+        pending += prefix_arity(tok);
+        if pending == 0 {
+            let expr =
+                build_from_prefix_tokens(arena, kind, &tokens[start..=i]).ok_or_else(|| {
+                    format!(
+                        "corpus {} expression ending at line {} is not a valid prefix tree",
+                        path.display(),
+                        i + 1
+                    )
+                })?;
+            exprs.push(expr);
+        }
+    }
+    if pending != 0 {
+        return Err(format!(
+            "corpus {} ends inside an expression",
+            path.display()
+        ));
+    }
+    Ok(SimplifyCorpus { exprs, digest })
 }
 
 fn main() {
@@ -5020,11 +5537,17 @@ fn main() {
         let order = MonomialOrder::GRevLex;
         let kat4 = g_to_fp(&g_katsura_q(4, order), &field);
         let cyc4 = g_to_fp(&g_cyclic_q(4, order), &field);
-        for (variant, gens) in [("katsura4_fp", &kat4), ("cyclic4_fp", &cyc4)] {
+        let kat5 = g_to_fp(&g_katsura_q(5, order), &field);
+        let variants: [(&str, &Vec<GPoly<FpField>>, usize); 3] = [
+            ("katsura4_fp", &kat4, 3),
+            ("cyclic4_fp", &cyc4, 3),
+            ("katsura5_fp", &kat5, 1),
+        ];
+        for (variant, gens, base_reps) in variants {
             report(
                 "groebner_fp",
                 &format!("{{\"variant\":\"{variant}\",\"p\":{P}}}"),
-                3,
+                base_reps,
                 || groebner_basis_f4_fp(std::hint::black_box(gens)),
                 |basis| format!("sig={}", g_fp_basis_sig(basis)),
                 "F4 reduced monic basis over F_p; canonical term signature",
@@ -5036,15 +5559,86 @@ fn main() {
         let order = MonomialOrder::GRevLex;
         let kat3 = g_katsura_q(3, order);
         let cyc4 = g_cyclic_q(4, order);
-        for (variant, gens) in [("katsura3_q", &kat3), ("cyclic4_q", &cyc4)] {
+        let kat4 = g_katsura_q(4, order);
+        let variants: [(&str, &Vec<GPoly<QField>>, usize); 3] = [
+            ("katsura3_q", &kat3, 2),
+            ("cyclic4_q", &cyc4, 2),
+            ("katsura4_q", &kat4, 1),
+        ];
+        for (variant, gens, base_reps) in variants {
             report(
                 "groebner_q",
                 &format!("{{\"variant\":\"{variant}\"}}"),
-                2,
+                base_reps,
                 || groebner_basis_q(std::hint::black_box(gens)),
                 |basis| format!("sig={}", g_q_basis_sig(basis)),
                 "reduced monic Gröbner basis over Q; canonical rational signature",
             );
+        }
+    }
+
+    if enabled(&filter, "solve_poly_system") {
+        let order = MonomialOrder::GRevLex;
+        // katsura(3) over Q: u0..u3, exactly the contract's f0..f3.
+        let kat = g_katsura_std_q(3, order);
+        let kat_vars: Vec<ExprId> = (0..4)
+            .map(|i| {
+                let name = format!("u{i}");
+                arena.intern_sym(RegionKind::Base, arena.symbol(&name))
+            })
+            .collect();
+        report(
+            "solve_poly_system",
+            "{\"variant\":\"katsura3\"}",
+            1,
+            || solve_polynomial_system(std::hint::black_box(kat.as_slice()), &kat_vars, &arena),
+            |status| solve_poly_system_sig(&arena, status, &kat, 4),
+            "exact zero-dimensional solve over Q (GRevLex -> Lex); checksum = n_real and flattened real coordinates of the lexicographically sorted solutions, 15 s.d.",
+        );
+
+        // circle_hyperbola: x^2 + y^2 - 1 = 0, x*y - 1 = 0 (no real point).
+        let ch = g_circle_hyperbola_q(order);
+        let ch_vars: Vec<ExprId> = ["x", "y"]
+            .iter()
+            .map(|name| arena.intern_sym(RegionKind::Base, arena.symbol(name)))
+            .collect();
+        report(
+            "solve_poly_system",
+            "{\"variant\":\"circle_hyperbola\"}",
+            1,
+            || solve_polynomial_system(std::hint::black_box(ch.as_slice()), &ch_vars, &arena),
+            |status| solve_poly_system_sig(&arena, status, &ch, 2),
+            "exact zero-dimensional solve over Q; x^2+y^2-1 and x*y-1 have four complex solutions and no real one (n_real=0)",
+        );
+    }
+
+    if enabled(&filter, "simplify_fast_10k") {
+        const PARAMS: &str = "{\"variant\":\"splitmix64_d6\"}";
+        match load_simplify_corpus(&arena) {
+            Err(reason) => emit_skip("simplify_fast_10k", PARAMS, &reason),
+            Ok(corpus) => {
+                let n = corpus.exprs.len();
+                let digest = corpus.digest;
+                report(
+                    "simplify_fast_10k",
+                    PARAMS,
+                    1,
+                    || {
+                        let mut ok = 0usize;
+                        let mut nodes = 0usize;
+                        for &expr in &corpus.exprs {
+                            let out = simplify_fast(&arena, expr);
+                            nodes += expr_nodes(&arena, out);
+                            ok += 1;
+                        }
+                        (ok, nodes)
+                    },
+                    |&(ok, nodes)| {
+                        format!("n={n};ok={ok};corpus={digest:016x};nodes={nodes}")
+                    },
+                    "simplify_fast over the shared SplitMix64 d6 corpus (10,000 expressions); corpus = FNV-1a 64 of the rendered token lines; nodes informational",
+                );
+            }
         }
     }
 

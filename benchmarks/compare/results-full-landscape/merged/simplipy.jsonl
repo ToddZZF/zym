@@ -1,0 +1,14 @@
+{"lib":"simplipy","case":"diff_nested","params":{"order":1,"var":"x"},"skipped":"simplipy-core has no differentiation entry point"}
+{"lib":"simplipy","case":"diff_nested","params":{"order":2,"var":"x"},"skipped":"simplipy-core has no differentiation entry point"}
+{"lib":"simplipy","case":"jacobian_5var","params":{"vars":5,"entries":25},"skipped":"simplipy-core has no differentiation/Jacobian entry point"}
+{"lib":"simplipy","case":"rules_apart","params":{"variant":"a1","p":0},"skipped":"simplipy-core has no apart()/partial-fraction entry point"}
+{"lib":"simplipy","case":"rules_apart","params":{"variant":"a2","p":0},"skipped":"simplipy-core has no apart()/partial-fraction entry point"}
+{"lib":"simplipy","case":"rules_cancel","params":{"vars":3,"deg":6},"skipped":"simplipy-core has no cancel() entry point; its public API is ac_simplify plus notation conversion"}
+{"lib":"simplipy","case":"rules_expand","params":{"d":12,"vars":4},"skipped":"simplipy-core has no expand() entry point; its public API is ac_simplify plus notation conversion"}
+{"lib":"simplipy","case":"rules_expand","params":{"d":8,"vars":4},"skipped":"simplipy-core has no expand() entry point; its public API is ac_simplify plus notation conversion"}
+{"lib":"simplipy","case":"rules_factor_expr","params":{"variant":"x12_minus_1","p":0},"skipped":"simplipy-core has no factor() entry point; its public API is ac_simplify plus notation conversion"}
+{"lib":"simplipy","case":"rules_factor_expr","params":{"variant":"xy_squared_diff","p":0},"skipped":"simplipy-core has no factor() entry point; its public API is ac_simplify plus notation conversion"}
+{"lib":"simplipy","case":"rules_together","params":{"variant":"four_terms","p":0},"skipped":"simplipy-core has no together() entry point; its public API is ac_simplify plus notation conversion"}
+{"lib":"simplipy","case":"simplify_fast_10k","params":{"variant":"splitmix64_d6"},"reps":3,"min_ms":467.125111,"median_ms":482.897899,"max_ms":495.088459,"checksum":"n=10000;ok=10000;corpus=e4bae59bbc36d9c1;nodes=182122","note":"SimpliPy ac_simplify (acj-4, RuleMode::Default, AcForm::Explicit) over the shared 10k corpus"}
+{"lib":"simplipy","case":"trig_morrie","params":{"func":"fu"},"skipped":"simplipy-core has no fu entry point; the Engine only runs its learned AC rewrite set"}
+{"lib":"simplipy","case":"trig_morrie","params":{"func":"trigsimp"},"skipped":"simplipy-core has no trigsimp entry point; the Engine only runs its learned AC rewrite set"}

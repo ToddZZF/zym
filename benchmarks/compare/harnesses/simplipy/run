@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# SimpliPy leg wrapper for the full-landscape cross-library benchmark.
+#
+# Builds the harness once (cargo -j2 --release), then execs it. Build chatter goes to
+# stderr so stdout carries nothing but the JSONL records.
+#
+#   ./run --only-case simplify_fast_10k --tag simplipy
+#   ./run --tag simplipy                       # all nine domain-E families
+set -euo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+bin="$here/target/release/simplipy-harness"
+
+needs_build=0
+if [[ ! -x "$bin" ]]; then
+  needs_build=1
+elif [[ -n "$(find "$here/src" "$here/Cargo.toml" -newer "$bin" -print -quit 2>/dev/null)" ]]; then
+  needs_build=1
+fi
+
+if [[ "$needs_build" == 1 ]]; then
+  ( cd "$here" && cargo build --release -j2 1>&2 )
+fi
+
+exec "$bin" "$@"

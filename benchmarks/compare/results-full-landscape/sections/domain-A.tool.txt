@@ -1,0 +1,373 @@
+# Full-landscape report
+
+source: `benchmarks/compare/results-full-landscape/pairs.tsv`
+
+reference legs present: flint, symbolica, gmpy2, sympy, symengine, ginacsym, numpy, giac, msolve, alkahest, simplipy
+
+## Domain A — big integers and polynomial arithmetic
+
+families: bigint_mul, univar_mul_z, fateman_z, fateman_zp, sparse_mul_zp
+
+zym-1t timed pairs in this domain: 15; zym timed pairs: 15
+
+| lib | intersection | gm_ratio | zym_wins | intersection_16t | gm_ratio_16t | zym_16t_wins |
+|---|---:|---:|---:|---:|---:|---:|
+| flint | 15 | 1.157 | 5/15 | 15 | 0.606 | 9/15 |
+| symbolica | 15 | 0.521 | 8/15 | 15 | 0.273 | 12/15 |
+| gmpy2 | 15 | 0.013 | 12/15 | 15 | 0.007 | 12/15 |
+| sympy | 12 | 0.181 | 9/12 | 12 | 0.107 | 10/12 |
+| symengine | 10 | 0.007 | 8/10 | 10 | 0.005 | 8/10 |
+| ginacsym | 10 | 0.042 | 8/10 | 10 | 0.026 | 8/10 |
+| numpy | 0 | — | — | 0 | — | — |
+| giac | 15 | 3.529 | 3/15 | 15 | 1.848 | 3/15 |
+| msolve | 0 | — | — | 0 | — | — |
+| alkahest | 0 | — | — | 0 | — | — |
+| simplipy | 0 | — | — | 0 | — | — |
+
+### flint — per-pair detail (15 intersecting pairs)
+
+| case | params | zym-1t ms | flint ms | ratio | zym ms | ratio_16t |
+|---|---:|---:|---:|---:|---:|---:|
+| bigint_mul | `{"bits":1024}` | 0.0002 | 0.00019 | 1.05263 | 0.0002 | 1.05263 |
+| bigint_mul | `{"bits":131072}` | 0.409661 | 0.177953 | 2.30207 | 0.206819 | 1.16221 |
+| bigint_mul | `{"bits":16384}` | 0.018025 | 0.010079 | 1.78837 | 0.018215 | 1.80722 |
+| fateman_z | `{"d":10,"in_terms":1001}` | 0.679281 | 0.396866 | 1.71161 | 0.328093 | 0.82671 |
+| fateman_z | `{"d":12,"in_terms":1820}` | 2.10516 | 1.27921 | 1.64568 | 0.63154 | 0.493696 |
+| fateman_z | `{"d":14,"in_terms":3060}` | 5.38794 | 4.14205 | 1.30079 | 1.36635 | 0.329873 |
+| fateman_z | `{"d":8,"in_terms":495}` | 0.229633 | 0.110684 | 2.07467 | 0.11917 | 1.07667 |
+| fateman_zp | `{"d":10,"in_terms":1001,"p":998244353}` | 0.975602 | 0.971873 | 1.00384 | 0.963331 | 0.991211 |
+| fateman_zp | `{"d":15,"in_terms":3876,"p":998244353}` | 11.2943 | 14.6642 | 0.770195 | 3.14528 | 0.214487 |
+| fateman_zp | `{"d":20,"in_terms":10626,"p":998244353}` | 81.0884 | 108.371 | 0.748251 | 13.2676 | 0.122428 |
+| sparse_mul_zp | `{"p":998244353,"terms":1000,"vars":3}` | 46.4129 | 54.7176 | 0.848225 | 15.7683 | 0.288175 |
+| sparse_mul_zp | `{"p":998244353,"terms":4000,"vars":3}` | 536.261 | 1067.23 | 0.502479 | 211.779 | 0.198438 |
+| univar_mul_z | `{"len":100}` | 0.002545 | 0.002374 | 1.07203 | 0.002575 | 1.08467 |
+| univar_mul_z | `{"len":2000}` | 0.068282 | 0.079754 | 0.856158 | 0.068893 | 0.863819 |
+| univar_mul_z | `{"len":500}` | 0.016702 | 0.013937 | 1.19839 | 0.016953 | 1.2164 |
+
+### symbolica — per-pair detail (15 intersecting pairs)
+
+| case | params | zym-1t ms | symbolica ms | ratio | zym ms | ratio_16t |
+|---|---:|---:|---:|---:|---:|---:|
+| bigint_mul | `{"bits":1024}` | 0.0002 | 0.00018 | 1.11111 | 0.0002 | 1.11111 |
+| bigint_mul | `{"bits":131072}` | 0.409661 | 2.7656 | 0.148127 | 0.206819 | 0.0747827 |
+| bigint_mul | `{"bits":16384}` | 0.018025 | 0.016372 | 1.10097 | 0.018215 | 1.11257 |
+| fateman_z | `{"d":10,"in_terms":1001}` | 0.679281 | 0.484215 | 1.40285 | 0.328093 | 0.677577 |
+| fateman_z | `{"d":12,"in_terms":1820}` | 2.10516 | 1.6522 | 1.27416 | 0.63154 | 0.382242 |
+| fateman_z | `{"d":14,"in_terms":3060}` | 5.38794 | 4.05172 | 1.32979 | 1.36635 | 0.337226 |
+| fateman_z | `{"d":8,"in_terms":495}` | 0.229633 | 0.146753 | 1.56476 | 0.11917 | 0.812045 |
+| fateman_zp | `{"d":10,"in_terms":1001,"p":998244353}` | 0.975602 | 0.812412 | 1.20087 | 0.963331 | 1.18577 |
+| fateman_zp | `{"d":15,"in_terms":3876,"p":998244353}` | 11.2943 | 13.068 | 0.864272 | 3.14528 | 0.240686 |
+| fateman_zp | `{"d":20,"in_terms":10626,"p":998244353}` | 81.0884 | 708.681 | 0.114422 | 13.2676 | 0.0187215 |
+| sparse_mul_zp | `{"p":998244353,"terms":1000,"vars":3}` | 46.4129 | 113.985 | 0.407185 | 15.7683 | 0.138337 |
+| sparse_mul_zp | `{"p":998244353,"terms":4000,"vars":3}` | 536.261 | 1909.45 | 0.280846 | 211.779 | 0.110911 |
+| univar_mul_z | `{"len":100}` | 0.002545 | 0.00548 | 0.464416 | 0.002575 | 0.469891 |
+| univar_mul_z | `{"len":2000}` | 0.068282 | 1.14202 | 0.0597908 | 0.068893 | 0.0603258 |
+| univar_mul_z | `{"len":500}` | 0.016702 | 0.075636 | 0.220821 | 0.016953 | 0.224139 |
+
+### gmpy2 — per-pair detail (15 intersecting pairs)
+
+| case | params | zym-1t ms | gmpy2 ms | ratio | zym ms | ratio_16t |
+|---|---:|---:|---:|---:|---:|---:|
+| bigint_mul | `{"bits":1024}` | 0.0002 | 0.00017 | 1.17647 | 0.0002 | 1.17647 |
+| bigint_mul | `{"bits":131072}` | 0.409661 | 0.177563 | 2.30713 | 0.206819 | 1.16476 |
+| bigint_mul | `{"bits":16384}` | 0.018025 | 0.00998 | 1.80611 | 0.018215 | 1.82515 |
+| fateman_z | `{"d":10,"in_terms":1001}` | 0.679281 | 137.509 | 0.0049399 | 0.328093 | 0.00238598 |
+| fateman_z | `{"d":12,"in_terms":1820}` | 2.10516 | 490.067 | 0.00429567 | 0.63154 | 0.00128868 |
+| fateman_z | `{"d":14,"in_terms":3060}` | 5.38794 | 1476.08 | 0.00365016 | 1.36635 | 0.000925657 |
+| fateman_z | `{"d":8,"in_terms":495}` | 0.229633 | 33.2344 | 0.00690949 | 0.11917 | 0.00358574 |
+| fateman_zp | `{"d":10,"in_terms":1001,"p":998244353}` | 0.975602 | 156.185 | 0.00624646 | 0.963331 | 0.00616789 |
+| fateman_zp | `{"d":15,"in_terms":3876,"p":998244353}` | 11.2943 | 3302.26 | 0.00342018 | 3.14528 | 0.000952463 |
+| fateman_zp | `{"d":20,"in_terms":10626,"p":998244353}` | 81.0884 | 49509.7 | 0.00163783 | 13.2676 | 0.00026798 |
+| sparse_mul_zp | `{"p":998244353,"terms":1000,"vars":3}` | 46.4129 | 811.878 | 0.0571673 | 15.7683 | 0.019422 |
+| sparse_mul_zp | `{"p":998244353,"terms":4000,"vars":3}` | 536.261 | 30588.6 | 0.0175314 | 211.779 | 0.00692348 |
+| univar_mul_z | `{"len":100}` | 0.002545 | 0.604938 | 0.00420704 | 0.002575 | 0.00425663 |
+| univar_mul_z | `{"len":2000}` | 0.068282 | 305.525 | 0.00022349 | 0.068893 | 0.00022549 |
+| univar_mul_z | `{"len":500}` | 0.016702 | 18.054 | 0.000925113 | 0.016953 | 0.000939016 |
+
+### sympy — per-pair detail (12 intersecting pairs)
+
+| case | params | zym-1t ms | sympy ms | ratio | zym ms | ratio_16t |
+|---|---:|---:|---:|---:|---:|---:|
+| bigint_mul | `{"bits":1024}` | 0.0002 | 0.000962 | 0.2079 | 0.0002 | 0.2079 |
+| bigint_mul | `{"bits":131072}` | 0.409661 | 1.82258 | 0.22477 | 0.206819 | 0.113476 |
+| bigint_mul | `{"bits":16384}` | 0.018025 | 0.063122 | 0.285558 | 0.018215 | 0.288568 |
+| fateman_z | `{"d":10,"in_terms":1001}` | 0.679281 | 0.315489 | 2.15311 | 0.328093 | 1.03995 |
+| fateman_z | `{"d":12,"in_terms":1820}` | 2.10516 | 7.476 | 0.281589 | 0.63154 | 0.0844756 |
+| fateman_z | `{"d":8,"in_terms":495}` | 0.229633 | 0.163857 | 1.40142 | 0.11917 | 0.72728 |
+| fateman_zp | `{"d":10,"in_terms":1001,"p":998244353}` | 0.975602 | 166.976 | 0.00584276 | 0.963331 | 0.00576927 |
+| fateman_zp | `{"d":15,"in_terms":3876,"p":998244353}` | 11.2943 | 1991.05 | 0.00567254 | 3.14528 | 0.00157971 |
+| fateman_zp | `{"d":20,"in_terms":10626,"p":998244353}` | 81.0884 | 12782.9 | 0.00634353 | 13.2676 | 0.00103792 |
+| univar_mul_z | `{"len":100}` | 0.002545 | 0.003957 | 0.643164 | 0.002575 | 0.650746 |
+| univar_mul_z | `{"len":2000}` | 0.068282 | 0.088431 | 0.77215 | 0.068893 | 0.779059 |
+| univar_mul_z | `{"len":500}` | 0.016702 | 0.01591 | 1.04978 | 0.016953 | 1.06556 |
+
+### symengine — per-pair detail (10 intersecting pairs)
+
+| case | params | zym-1t ms | symengine ms | ratio | zym ms | ratio_16t |
+|---|---:|---:|---:|---:|---:|---:|
+| bigint_mul | `{"bits":1024}` | 0.0002 | 0.000461 | 0.433839 | 0.0002 | 0.433839 |
+| bigint_mul | `{"bits":131072}` | 0.409661 | 0.182993 | 2.23867 | 0.206819 | 1.1302 |
+| bigint_mul | `{"bits":16384}` | 0.018025 | 0.01046 | 1.72323 | 0.018215 | 1.7414 |
+| fateman_z | `{"d":10,"in_terms":1001}` | 0.679281 | 276.711 | 0.00245484 | 0.328093 | 0.00118569 |
+| fateman_z | `{"d":12,"in_terms":1820}` | 2.10516 | 1197.2 | 0.00175841 | 0.63154 | 0.000527515 |
+| fateman_z | `{"d":14,"in_terms":3060}` | 5.38794 | 4657.83 | 0.00115675 | 1.36635 | 0.000293344 |
+| fateman_z | `{"d":8,"in_terms":495}` | 0.229633 | 61.3987 | 0.00374003 | 0.11917 | 0.00194092 |
+| univar_mul_z | `{"len":100}` | 0.002545 | 2.47851 | 0.00102683 | 0.002575 | 0.00103893 |
+| univar_mul_z | `{"len":2000}` | 0.068282 | 1116.08 | 6.11802e-05 | 0.068893 | 6.17277e-05 |
+| univar_mul_z | `{"len":500}` | 0.016702 | 63.801 | 0.000261783 | 0.016953 | 0.000265717 |
+
+### ginacsym — per-pair detail (10 intersecting pairs)
+
+| case | params | zym-1t ms | ginacsym ms | ratio | zym ms | ratio_16t |
+|---|---:|---:|---:|---:|---:|---:|
+| bigint_mul | `{"bits":1024}` | 0.0002 | 0.00028 | 0.714286 | 0.0002 | 0.714286 |
+| bigint_mul | `{"bits":131072}` | 0.409661 | 0.186751 | 2.19362 | 0.206819 | 1.10746 |
+| bigint_mul | `{"bits":16384}` | 0.018025 | 0.010189 | 1.76906 | 0.018215 | 1.78771 |
+| fateman_z | `{"d":10,"in_terms":1001}` | 0.679281 | 28.3785 | 0.0239365 | 0.328093 | 0.0115613 |
+| fateman_z | `{"d":12,"in_terms":1820}` | 2.10516 | 53.5396 | 0.0393198 | 0.63154 | 0.0117958 |
+| fateman_z | `{"d":14,"in_terms":3060}` | 5.38794 | 109.95 | 0.0490034 | 1.36635 | 0.0124269 |
+| fateman_z | `{"d":8,"in_terms":495}` | 0.229633 | 11.4538 | 0.0200486 | 0.11917 | 0.0104044 |
+| univar_mul_z | `{"len":100}` | 0.002545 | 0.769676 | 0.00330659 | 0.002575 | 0.00334556 |
+| univar_mul_z | `{"len":2000}` | 0.068282 | 87.6528 | 0.000779006 | 0.068893 | 0.000785976 |
+| univar_mul_z | `{"len":500}` | 0.016702 | 6.86073 | 0.00243444 | 0.016953 | 0.00247102 |
+
+### numpy — per-pair detail (0 intersecting pairs)
+
+| case | params | zym-1t ms | numpy ms | ratio | zym ms | ratio_16t |
+|---|---:|---:|---:|---:|---:|---:|
+
+### giac — per-pair detail (15 intersecting pairs)
+
+| case | params | zym-1t ms | giac ms | ratio | zym ms | ratio_16t |
+|---|---:|---:|---:|---:|---:|---:|
+| bigint_mul | `{"bits":1024}` | 0.0002 | 0.00015 | 1.33333 | 0.0002 | 1.33333 |
+| bigint_mul | `{"bits":131072}` | 0.409661 | 0.184587 | 2.21934 | 0.206819 | 1.12044 |
+| bigint_mul | `{"bits":16384}` | 0.018025 | 0.009869 | 1.82643 | 0.018215 | 1.84568 |
+| fateman_z | `{"d":10,"in_terms":1001}` | 0.679281 | 0.114842 | 5.91492 | 0.328093 | 2.85691 |
+| fateman_z | `{"d":12,"in_terms":1820}` | 2.10516 | 0.224553 | 9.37491 | 0.63154 | 2.81243 |
+| fateman_z | `{"d":14,"in_terms":3060}` | 5.38794 | 0.43948 | 12.2598 | 1.36635 | 3.10901 |
+| fateman_z | `{"d":8,"in_terms":495}` | 0.229633 | 0.053473 | 4.29437 | 0.11917 | 2.2286 |
+| fateman_zp | `{"d":10,"in_terms":1001,"p":998244353}` | 0.975602 | 0.062098 | 15.7107 | 0.963331 | 15.5131 |
+| fateman_zp | `{"d":15,"in_terms":3876,"p":998244353}` | 11.2943 | 0.298951 | 37.7798 | 3.14528 | 10.5211 |
+| fateman_zp | `{"d":20,"in_terms":10626,"p":998244353}` | 81.0884 | 0.930615 | 87.1342 | 13.2676 | 14.2568 |
+| sparse_mul_zp | `{"p":998244353,"terms":1000,"vars":3}` | 46.4129 | 96.757 | 0.479685 | 15.7683 | 0.162968 |
+| sparse_mul_zp | `{"p":998244353,"terms":4000,"vars":3}` | 536.261 | 1393.16 | 0.384925 | 211.779 | 0.152014 |
+| univar_mul_z | `{"len":100}` | 0.002545 | 0.002875 | 0.885217 | 0.002575 | 0.895652 |
+| univar_mul_z | `{"len":2000}` | 0.068282 | 0.065005 | 1.05041 | 0.068893 | 1.05981 |
+| univar_mul_z | `{"len":500}` | 0.016702 | 0.014247 | 1.17232 | 0.016953 | 1.18993 |
+
+### msolve — per-pair detail (0 intersecting pairs)
+
+| case | params | zym-1t ms | msolve ms | ratio | zym ms | ratio_16t |
+|---|---:|---:|---:|---:|---:|---:|
+
+### alkahest — per-pair detail (0 intersecting pairs)
+
+| case | params | zym-1t ms | alkahest ms | ratio | zym ms | ratio_16t |
+|---|---:|---:|---:|---:|---:|---:|
+
+### simplipy — per-pair detail (0 intersecting pairs)
+
+| case | params | zym-1t ms | simplipy ms | ratio | zym ms | ratio_16t |
+|---|---:|---:|---:|---:|---:|---:|
+
+```json
+{
+  "pairs_tsv": "benchmarks/compare/results-full-landscape/pairs.tsv",
+  "reference_libraries": [
+    "flint",
+    "symbolica",
+    "gmpy2",
+    "sympy",
+    "symengine",
+    "ginacsym",
+    "numpy",
+    "giac",
+    "msolve",
+    "alkahest",
+    "simplipy"
+  ],
+  "domains": {
+    "A": {
+      "letter": "A",
+      "title": "big integers and polynomial arithmetic",
+      "families": [
+        "bigint_mul",
+        "univar_mul_z",
+        "fateman_z",
+        "fateman_zp",
+        "sparse_mul_zp"
+      ],
+      "libraries": {
+        "flint": {
+          "intersection": 15,
+          "n_ratios": 15,
+          "gm_ratio": 1.157188457789632,
+          "zym_wins": 5,
+          "excluded_nonpositive": 0,
+          "intersection_16t": 15,
+          "n_ratios_16t": 15,
+          "gm_ratio_16t": 0.6058373292299907,
+          "zym_16t_wins": 9,
+          "excluded_nonpositive_16t": 0,
+          "zym_1t_pairs": 15,
+          "zym_pairs": 15,
+          "ref_pairs": 15
+        },
+        "symbolica": {
+          "intersection": 15,
+          "n_ratios": 15,
+          "gm_ratio": 0.5207251223635332,
+          "zym_wins": 8,
+          "excluded_nonpositive": 0,
+          "intersection_16t": 15,
+          "n_ratios_16t": 15,
+          "gm_ratio_16t": 0.2726217283555328,
+          "zym_16t_wins": 12,
+          "excluded_nonpositive_16t": 0,
+          "zym_1t_pairs": 15,
+          "zym_pairs": 15,
+          "ref_pairs": 15
+        },
+        "gmpy2": {
+          "intersection": 15,
+          "n_ratios": 15,
+          "gm_ratio": 0.013393171720649459,
+          "zym_wins": 12,
+          "excluded_nonpositive": 0,
+          "intersection_16t": 15,
+          "n_ratios_16t": 15,
+          "gm_ratio_16t": 0.007011894502176225,
+          "zym_16t_wins": 12,
+          "excluded_nonpositive_16t": 0,
+          "zym_1t_pairs": 15,
+          "zym_pairs": 15,
+          "ref_pairs": 15
+        },
+        "sympy": {
+          "intersection": 12,
+          "n_ratios": 12,
+          "gm_ratio": 0.18107796633061474,
+          "zym_wins": 9,
+          "excluded_nonpositive": 0,
+          "intersection_16t": 12,
+          "n_ratios_16t": 12,
+          "gm_ratio_16t": 0.10688241371768846,
+          "zym_16t_wins": 10,
+          "excluded_nonpositive_16t": 0,
+          "zym_1t_pairs": 15,
+          "zym_pairs": 15,
+          "ref_pairs": 12
+        },
+        "symengine": {
+          "intersection": 10,
+          "n_ratios": 10,
+          "gm_ratio": 0.007431851486304925,
+          "zym_wins": 8,
+          "excluded_nonpositive": 0,
+          "intersection_16t": 10,
+          "n_ratios_16t": 10,
+          "gm_ratio_16t": 0.004692950495888321,
+          "zym_16t_wins": 8,
+          "excluded_nonpositive_16t": 0,
+          "zym_1t_pairs": 15,
+          "zym_pairs": 15,
+          "ref_pairs": 10
+        },
+        "ginacsym": {
+          "intersection": 10,
+          "n_ratios": 10,
+          "gm_ratio": 0.041745307406125344,
+          "zym_wins": 8,
+          "excluded_nonpositive": 0,
+          "intersection_16t": 10,
+          "n_ratios_16t": 10,
+          "gm_ratio_16t": 0.026360680303366912,
+          "zym_16t_wins": 8,
+          "excluded_nonpositive_16t": 0,
+          "zym_1t_pairs": 15,
+          "zym_pairs": 15,
+          "ref_pairs": 10
+        },
+        "numpy": {
+          "intersection": 0,
+          "n_ratios": 0,
+          "gm_ratio": null,
+          "zym_wins": 0,
+          "excluded_nonpositive": 0,
+          "intersection_16t": 0,
+          "n_ratios_16t": 0,
+          "gm_ratio_16t": null,
+          "zym_16t_wins": 0,
+          "excluded_nonpositive_16t": 0,
+          "zym_1t_pairs": 15,
+          "zym_pairs": 15,
+          "ref_pairs": 0
+        },
+        "giac": {
+          "intersection": 15,
+          "n_ratios": 15,
+          "gm_ratio": 3.529389384428137,
+          "zym_wins": 3,
+          "excluded_nonpositive": 0,
+          "intersection_16t": 15,
+          "n_ratios_16t": 15,
+          "gm_ratio_16t": 1.8477853145536105,
+          "zym_16t_wins": 3,
+          "excluded_nonpositive_16t": 0,
+          "zym_1t_pairs": 15,
+          "zym_pairs": 15,
+          "ref_pairs": 15
+        },
+        "msolve": {
+          "intersection": 0,
+          "n_ratios": 0,
+          "gm_ratio": null,
+          "zym_wins": 0,
+          "excluded_nonpositive": 0,
+          "intersection_16t": 0,
+          "n_ratios_16t": 0,
+          "gm_ratio_16t": null,
+          "zym_16t_wins": 0,
+          "excluded_nonpositive_16t": 0,
+          "zym_1t_pairs": 15,
+          "zym_pairs": 15,
+          "ref_pairs": 0
+        },
+        "alkahest": {
+          "intersection": 0,
+          "n_ratios": 0,
+          "gm_ratio": null,
+          "zym_wins": 0,
+          "excluded_nonpositive": 0,
+          "intersection_16t": 0,
+          "n_ratios_16t": 0,
+          "gm_ratio_16t": null,
+          "zym_16t_wins": 0,
+          "excluded_nonpositive_16t": 0,
+          "zym_1t_pairs": 15,
+          "zym_pairs": 15,
+          "ref_pairs": 0
+        },
+        "simplipy": {
+          "intersection": 0,
+          "n_ratios": 0,
+          "gm_ratio": null,
+          "zym_wins": 0,
+          "excluded_nonpositive": 0,
+          "intersection_16t": 0,
+          "n_ratios_16t": 0,
+          "gm_ratio_16t": null,
+          "zym_16t_wins": 0,
+          "excluded_nonpositive_16t": 0,
+          "zym_1t_pairs": 15,
+          "zym_pairs": 15,
+          "ref_pairs": 0
+        }
+      }
+    }
+  },
+  "summary": null,
+  "unassigned_cases": []
+}
+```

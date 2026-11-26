@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Wrapper for the alkahest leg of the cross-library benchmark.
+#
+# Contract (benchmarks/compare/run_full_landscape.sh):
+#   * accept `--only-case <family>` and `--tag <tag>`
+#   * write JSONL only on stdout (build progress goes to stderr)
+#   * exit 0 on success
+#
+# alkahest-cas needs a FLINT with headers at build time. This host only has the
+# runtime libflint.so.22, so the leg links the user-local prefix built by
+# /home/todd/.cache/alkahest-deps/build.sh (GMP 6.3.0 + MPFR 4.2.2 + FLINT
+# 3.7.0-dev). Override the location with ALKAHEST_PREFIX.
+set -euo pipefail
+
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PREFIX="${ALKAHEST_PREFIX:-/home/todd/.cache/alkahest-deps/prefix}"
+BIN="$DIR/target/release/alkahest-bench"
+
+needs_build=0
+if [ ! -x "$BIN" ]; then
+    needs_build=1
+fi
+if [ "$needs_build" = 0 ]; then
+    for f in "$DIR/Cargo.toml" "$DIR/build.rs" "$DIR/src/main.rs"; do
+        if [ -e "$f" ] && [ "$f" -nt "$BIN" ]; then
+            needs_build=1
+        fi
+    done
+fi
+
+if [ "$needs_build" = 1 ]; then
+    if [ ! -f "$PREFIX/lib/libflint.so" ] || [ ! -f "$PREFIX/include/flint/flint.h" ]; then
+        echo "alkahest harness: FLINT prefix missing under $PREFIX" >&2
+        echo "  need \$PREFIX/lib/libflint.so and \$PREFIX/include/flint/flint.h" >&2
+        exit 1
+    fi
+    export ALKAHEST_PREFIX="$PREFIX"
+    export FLINT_LIB_DIR="$PREFIX/lib"
+    export FLINT_INCLUDE_DIR="$PREFIX/include"
+    cargo build -j2 --release --manifest-path "$DIR/Cargo.toml" >&2
+fi
+
+export LD_LIBRARY_PATH="$PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+exec "$BIN" "$@"

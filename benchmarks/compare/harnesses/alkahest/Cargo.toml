@@ -1,0 +1,28 @@
+# Standalone workspace for the alkahest leg of the cross-library benchmark.
+#
+# It links the alkahest-cas crate by path (the checkout at /home/todd/Code/alkahest)
+# and is deliberately outside the zym workspace: no FFI, no new dependency enters
+# crates/. The `cranelift` feature is the CPU JIT backend alkahest's default PyPI
+# wheel ships; `groebner` is the crate default and is kept so the build matches a
+# default `cargo add alkahest-cas` (nothing here calls into it).
+#
+# The crate needs a FLINT with headers. This host only has the runtime
+# libflint.so.22, so `run` builds against the user-local prefix produced by
+# /home/todd/.cache/alkahest-deps/build.sh and supplies FLINT_LIB_DIR,
+# FLINT_INCLUDE_DIR and LD_LIBRARY_PATH.
+[workspace]
+
+[package]
+name = "alkahest-bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+alkahest-cas = { path = "/home/todd/Code/alkahest/alkahest-core", features = ["cranelift"] }
+
+# Same codegen settings as zym's release profile, so the columns are comparable.
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
