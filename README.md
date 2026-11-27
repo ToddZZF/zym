@@ -2,7 +2,7 @@
 
 > **状态：内部开发（未开源）** — 纯 Rust 编写、零 C/C++ FFI 核心依赖的高性能跨平台符号计算库（CAS），原生支持 Native 多核 SIMD、WebGPU (`wgpu`/WGSL) 与 `wasm32`。
 
-Zym 的核心数学内核（Phase 1–6A.2）已全部完工，覆盖表达式规范化、位打包多元多项式、因式分解、模 GCD、精确/符号/稀疏电路线性代数、符号微积分、Gröbner 基与 FGLM、规则重写、多层 JIT 数值求值、中缀/LaTeX 双向语法、电路并联化简及溢出安全的稳定算子。
+Zym 的核心数学内核（Phase 1–6）已全部完工，覆盖表达式规范化、位打包多元多项式、因式分解、模 GCD、精确/符号/稀疏电路线性代数、符号微积分、Gröbner 基与 FGLM、规则重写、多层 JIT 数值求值、中缀/LaTeX 双向语法、电路并联化简及溢出安全的稳定算子。Phase 6 起提供三端统一 API：Rust 门面 `crates/zym`、Python 绑定 `zym-py`（`import zym`）与 WebAssembly 绑定 `zym-wasm`。
 
 ---
 
@@ -14,12 +14,13 @@ Zym 的核心数学内核（Phase 1–6A.2）已全部完工，覆盖表达式�
   - **`Coeff8`（8 B Tagged）**：直接内联 62-bit 有符号整数（±(2^62−1)）与 30/32-bit 小有理数；溢出时自动提升至基于纯 Rust `malachite-nz` 的 `BigArena`，运算结果回落范围后自动降级回内联表示。
   - **零分配规范化与确定性 Hash Consing**：`Add`/`Mul` 的展平、排序与合并在线程本地暂存区原地完成（缓存命中严格 0 次堆分配）；全局规范序由 `(op, hash64, structural_cmp)` 唯一决定，与构造/线程顺序无关。
   - **双区回收与零泄漏保证**：`BaseRegion` / `ScratchRegion` 隔离 + 线程本地可复用私有 Arena 池，在重写、代数、微积分与 Gröbner 管线结束后一键清空临时节点与大数槽位，确保托管调用 `base_big_delta == 0`。
+- **统一 Rust 门面 (`crates/zym`)**：`Context`（隔离 Arena + 假设作用域 + 解析/Gröbner/批量化简/多输出编译）、`Expr`（四组合运算符 + `i32`/`i64` 标量、全套化简/电路折叠/微积分/AST 只读内省）、`Matrix`/`IntMatrix`（含 `eigenvals` 与 HNF/SNF/LLL）、lock-free `CompiledProgram` 与零分配 `RealSweepSession`/`ComplexSweepSession`/`ComplexSoaSweepSession`；`prelude` 一行导入，`raw` 直通 9 个引擎 crate，纯 Rust 零 C/C++ FFI。
 - **可扩展语义侧表 (`Op::Ext`) 与三值假设系统**：不膨胀 8 B `Node8`，通过侧表承载 `Assumptions` / `ask` / `refine`（三值逻辑 `True` / `False` / `Unknown`）、区间/集合，以及严格诚实的惰性微积分节点（`Limit` / `Integral` / `Sum` / `Order`）。
-- **异构算力与无痛跨平台**：核心数据结构均为定长 POD，零指针追逐；CPU 侧结合 AVX2/FMA 与持久工作池，GPU 侧基于 `wgpu`/WGSL 单 `CommandEncoder` 批提交与常驻显存池，12 个 crate 中的 9 个支持 `wasm32-unknown-unknown --no-default-features` 零警告编译（`zym-gpu` 依赖原生 wgpu，`zym-py` 为原生 Python 扩展，`zym-wasm` 为独立的 `wasm-bindgen` 门禁，三者不在 9-crate 门禁之内）。
+- **异构算力与无痛跨平台**：核心数据结构均为定长 POD，零指针追逐；CPU 侧结合 AVX2/FMA 与持久工作池，GPU 侧基于 `wgpu`/WGSL 单 `CommandEncoder` 批提交与常驻显存池，13 个库 crate 中的 10 个支持 `wasm32-unknown-unknown --no-default-features` 零警告编译（`zym-gpu` 依赖原生 wgpu，`zym-py` 为原生 Python 扩展，`zym-wasm` 为独立的 `wasm-bindgen` 门禁，三者不在 10-crate 门禁之内；`zym` 门面默认不链接 `wgpu`）。
 
 ---
 
-## 2. 工作区拓扑（10 Crates）
+## 2. 工作区拓扑（13 个库 crate）
 
 ```text
                     ┌──────────────────┐   ┌──────────────────┐
@@ -64,6 +65,7 @@ Zym 的核心数学内核（Phase 1–6A.2）已全部完工，覆盖表达式�
 | `zym-syntax` | 中缀与 LaTeX 双向解析/打印（无损 round-trip、`||`/`\parallel` 电路并联、`parallel(...)` 结构逃逸、深度/栈预算守卫）、完整 `Op::Ext` 覆盖与 `Pretty`/`Canonical` 显示序 | PASS |
 | `zym-calculus` | 脱离 Arena 的 $O(n^2)$ 递推 Taylor/Laurent/Puiseux 幂级数、记忆化 Gruntz 极限、阶梯式积分（表/$u$-代换/Hermite/Rothstein–Trager/分部/带奇点守卫定积分）、Faulhaber 与 Gosper 求和 | PASS |
 | `zym-groebner` | `Lex`/`GrLex`/`GRevLex`/`Block` 单项式序、Gebauer–Möller 约化 Buchberger、AVX2 Montgomery A/B/C/D 分块 F4（$\mathbb{F}_p$ 与打包原语整数 $\mathbb{Q}$）、FGLM 零维转换与多项式方程组求解 | PASS |
+| `zym` | 统一 Rust 门面（零样板 API）：`Context`（隔离 Arena、假设作用域、解析/Gröbner/批量化简/编译、`stats` 与 `with_arena*` 逃逸口）、`Expr`（四组合运算符 + `i32`/`i64` 标量、全套化简/电路折叠/微积分/AST 只读内省/`evalf`）、`Matrix`（符号矩阵 + `eigenvals`）与 `IntMatrix`（HNF/SNF/LLL）、lock-free `CompiledProgram` 与零分配 `RealSweepSession`/`ComplexSweepSession`/`ComplexSoaSweepSession`、`prelude` 与 `raw`；纯 Rust、默认零 `wgpu` | PASS |
 | `zym-py` | PyO3 Python 绑定（`import zym`）：默认/隔离 `Context`、`Expr` 运算符与 `_repr_latex_`、SymPy 级化简/微积分/Gröbner/矩阵、`compile_multi` 多输出 `CompiledProgram` 与 Buffer Protocol 零拷贝 `eval_into`/`eval_complex_into`/`eval_complex_soa_into`、`SweepSession` 固定缓冲参数扫描；`pyo3/extension-module` 仅由 `pyproject.toml` 开启 | Native only（不参与 `wasm32` 门禁） |
 
 ---
@@ -128,11 +130,17 @@ cargo check --workspace --all-targets
 cargo test --workspace
 cargo test --workspace --release
 
-# 3. 9-Crate WebAssembly 编译检查（必须 0 警告；zym-gpu 与 zym-py 不参与）
+# 3. 10-Crate WebAssembly 编译检查（必须 0 警告；zym-gpu / zym-py / zym-wasm 不参与）
 cargo check --target wasm32-unknown-unknown \
   -p zym-core -p zym-poly -p zym-factor -p zym-linalg \
   -p zym-jit -p zym-rules -p zym-calculus -p zym-groebner \
-  -p zym-syntax --no-default-features
+  -p zym-syntax -p zym --no-default-features
+# `zym` 门面默认（--no-default-features）不得把 wgpu 带入 wasm32 依赖树
+cargo tree --target wasm32-unknown-unknown -p zym --no-default-features | grep -c wgpu  # 0
+
+# 3b. Rust 门面门禁：doc-test + 100k 点 Bode 示例
+cargo test --doc -p zym
+cargo run --release -p zym --example circuit_bode
 
 # 4. zym-wasm 门禁：Go 包 + Node 端到端测试（需 wasm-bindgen CLI 0.2.130 与 Node.js）
 cargo check --target wasm32-unknown-unknown -p zym-wasm
@@ -213,7 +221,7 @@ python3 benchmarks/compare/score_p5ab.py <full_results_dir> <isolated_results_di
 ```text
 zym/
 ├── Cargo.toml                 # Workspace 配置与 release profile
-├── crates/                    # 11 个核心库 crate（10 个 Rust 引擎 crate + 1 个 Python 绑定 crate）
+├── crates/                    # 13 个库 crate（10 个 Rust 引擎 crate + 统一门面 + Python/Wasm 绑定）
 │   ├── zym-core/
 │   ├── zym-poly/
 │   ├── zym-gpu/
@@ -224,7 +232,9 @@ zym/
 │   ├── zym-calculus/
 │   ├── zym-groebner/
 │   ├── zym-syntax/
-│   └── zym-py/                # PyO3 Python 绑定（maturin）
+│   ├── zym/                   # 统一 Rust 门面（examples/circuit_bode.rs、tests/facade_suite.rs）
+│   ├── zym-py/                # PyO3 Python 绑定（maturin）
+│   └── zym-wasm/              # wasm-bindgen WebAssembly 绑定（Float64Array / WebGPU）
 ├── benches/                   # P0–P5D 阶段微基准
 ├── examples/                  # 可运行示例
 │   ├── cross_bench.rs         # 统一跨库对拍入口（Rust）
@@ -247,5 +257,8 @@ zym/
 * [x] **Phase 5D**：`zym-groebner`（Buchberger/F4/FGLM）、`SymMatrix`、`HNF`/`SNF`/`LLL`、11 库全景横评与多核并行路径
 * [x] **Phase 6A.1**：`zym-syntax` 中缀/LaTeX 双向语法层（无损 round-trip、`||`/`\parallel`、电路 `parallel` 预设）；`ExtKind::Parallel` 一等公民与 `expand_parallel`/`fold_parallel` 电路化简；SymPy 级 `powsimp`/`powdenest`/`logcombine`/`expand_log`/`radsimp`/`sqrtdenest`/`nsimplify`
 * [x] **Phase 6A.2**：`zym-jit` 溢出/下溢安全的 `Hypot2` / `LogSumExp2` 降级与全后端求值（标量 / `f64x4` / AVX2+FMA / 复数 SoA / WGSL），并保持 `SkeletonCache` 常量槽位替换的符号安全
-* [ ] **Phase 6B（规划中）**：
-  * Python（PyO3 + `eval_batch` SoA 输出 / Buffer Protocol / DLPack 零拷贝）与 Web（`wasm-bindgen` + `Float64Array` / WebGPU）绑定
+* [x] **Phase 6C**：`zym-jit` 多输出融合、标量参数、L1 分块 `complex128` 与自旋池（6C.1）；lock-free `CompiledProgram` 与零分配 `SweepSession` 绑定层（6C.2）；`Matrix::eigenvals` 的 `charpoly → factor → solve` 精确特征值管线（6C.3）
+* [x] **Phase 6B**：`crates/zym` 统一 Rust 门面（`Context`/`Expr`/`Matrix`/`IntMatrix`/`CompiledProgram`/零分配 `SweepSession`、`prelude` 与 `raw`），9 个引擎 crate + Python + Wasm 三端 API 至此闭合
+* [x] **Phase 6D**：Python（`zym-py`：PyO3 + Buffer Protocol 零拷贝 + `SweepSession`）与 Web（`zym-wasm`：`Float64Array` 零拷贝 + `emitWgsl`/`wgslDescriptor` WebGPU 描述符）绑定
+
+**Phase 6 已完成：Rust（`crates/zym` 门面）、Python（`import zym`）与 WebAssembly（`zym-wasm`）三端统一 API 均已交付。**

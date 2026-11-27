@@ -1683,6 +1683,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
+name = "zym"
+version = "0.1.0"
+dependencies = [
+ "malachite-nz",
+ "parking_lot",
+ "smallvec",
+ "zym-calculus",
+ "zym-core",
+ "zym-factor",
+ "zym-groebner",
+ "zym-jit",
+ "zym-linalg",
+ "zym-poly",
+ "zym-rules",
+ "zym-syntax",
+]
+
+[[package]]
 name = "zym-benches"
 version = "0.1.0"
 dependencies = [

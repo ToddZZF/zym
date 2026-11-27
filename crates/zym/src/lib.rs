@@ -1,0 +1,246 @@
+//! # zym — the unified Zym facade
+//!
+//! `zym` is the idiomatic, zero-boilerplate entry point to the nine Zym engine
+//! crates: a hash-consed symbolic [`Context`], an ergonomic [`Expr`] handle with
+//! fully overloaded arithmetic, dense symbolic [`Matrix`] / exact [`IntMatrix`]
+//! algebra, and lock-free numerical [`CompiledProgram`] evaluation with
+//! zero-allocation sweep sessions.
+//!
+//! Everything here is pure Rust with no C/C++ FFI, and the default feature set
+//! compiles for `wasm32-unknown-unknown` without pulling `wgpu` in.
+//!
+//! ## Quick start
+//!
+//! ```rust
+//! use zym::prelude::*;
+//!
+//! let ctx = Context::new();
+//! let (s, r, c) = (ctx.symbol("s"), ctx.symbol("R"), ctx.symbol("C"));
+//!
+//! // A one-pole RC low-pass in circuit syntax (`||` is a parallel node).
+//! let h = ctx.parse_circuit("R || (1/(s*C))").unwrap();
+//! let h = h.fold_parallel();
+//! assert!(h.is_parallel());
+//!
+//! // Symbolic sensitivity and a compiled Bode sweep.
+//! let dh = h.diff(&r).simplify();
+//! let program = ctx.compile(&[h, dh], &[s], &[r, c]).unwrap();
+//! let mut sweep = program.create_complex_session(3);
+//! for (k, w) in [1.0, 100.0, 10_000.0].iter().enumerate() {
+//!     sweep.var_mut(0)[k] = [0.0, *w];
+//! }
+//! sweep.run_params(&[1e3, 1e-9]).unwrap();
+//! // |H| is R at DC and rolls off above 1/(2*pi*R*C) ~ 159 kHz.
+//! assert!((sweep.out(0)[0][0] - 1e3).abs() < 1e-6);
+//! ```
+//!
+//! ## Layout
+//!
+//! * [`Context`] — an isolated arena plus assumption scopes, parsing, Gröbner
+//!   bases, batches and compilation.
+//! * [`Expr`] — operators, simplifiers, circuit folding, calculus,
+//!   introspection and `evalf`.
+//! * [`Matrix`] / [`IntMatrix`] — symbolic linear algebra (including
+//!   [`Matrix::eigenvals`]) and exact integer normal forms.
+//! * [`CompiledProgram`] — fused multi-output kernels plus
+//!   [`RealSweepSession`], [`ComplexSweepSession`] and
+//!   [`ComplexSoaSweepSession`].
+//! * [`prelude`] — one `use` for the whole ergonomic surface.
+//!
+//! Integer scalars follow the same rules as the rest of the arithmetic:
+//! `expr + 2`, `2 * expr` and `expr / 3` all work with bare literals, the
+//! expression side accepts any integer type convertible to `i64` (`i32`,
+//! `i64`, ...), and a scalar on the left is an `i64` (bare literals resolve
+//! through that single impl, which is what keeps `2 * &x` unambiguous).
+//! * [`raw`] — the underlying engine crates for anything the facade does not
+//!   wrap.
+//!
+//! ```rust
+//! # use zym::prelude::*;
+//! let ctx = Context::new();
+//! let x = ctx.symbol("x");
+//! // Raw arena access when the facade is not enough.
+//! let y = ctx.with_arena_mut(|arena| ctx.wrap_raw(arena.fun(
+//!     zym::raw::zym_core::RegionKind::Base,
+//!     zym::raw::zym_core::FunKind::Sin,
+//!     &[x.raw_id()],
+//! )));
+//! assert_eq!(y, x.sin());
+//! ```
+
+#![forbid(unsafe_code)]
+
+pub mod compiled;
+pub mod context;
+pub mod error;
+pub mod expr;
+pub mod matrix;
+
+use std::borrow::Borrow;
+use std::sync::OnceLock;
+
+pub use compiled::{
+    CompiledProgram, ComplexSoaSweepSession, ComplexSweepSession, RealSweepSession, WgslPrecision,
+};
+pub use context::{AssumptionGuard, Context, ContextStats};
+pub use error::ZymError;
+pub use expr::Expr;
+pub use matrix::{IntMatrix, Matrix};
+
+/// Exact arbitrary-precision integer used by [`IntMatrix`].
+pub use malachite_nz::integer::Integer as BigInt;
+/// Limit direction (`x -> point+`, `x -> point-`, or two-sided).
+pub use zym_calculus::Direction as LimitDir;
+/// Ternary assumption bits used by [`Context::assume`].
+pub use zym_core::Assumptions;
+/// Monomial order for Gröbner bases.
+pub use zym_groebner::MonomialOrder;
+/// Display order for the infix/LaTeX printers.
+pub use zym_syntax::DisplayOrder;
+/// Infix/LaTeX printer configuration.
+pub use zym_syntax::FormatConfig;
+/// LaTeX parser configuration.
+pub use zym_syntax::LatexConfig as LatexParseConfig;
+/// Infix parser configuration.
+pub use zym_syntax::ParseConfig;
+
+/// The process-wide convenience context behind the module-level constructors.
+///
+/// Library code that wants an isolated universe should call [`Context::new`]
+/// instead; this default exists so `zym::symbol("x")` works without a context
+/// parameter.
+pub fn default_context() -> &'static Context {
+    static DEFAULT: OnceLock<Context> = OnceLock::new();
+    DEFAULT.get_or_init(Context::new)
+}
+
+/// `symbol("x")` in the default context.
+pub fn symbol(name: &str) -> Expr {
+    default_context().symbol(name)
+}
+
+/// `symbols("x y, z")` in the default context.
+pub fn symbols(names: &str) -> Vec<Expr> {
+    default_context().symbols(names)
+}
+
+/// `parse("x^2 + 1")` in the default context.
+pub fn parse(text: &str) -> Result<Expr, ZymError> {
+    default_context().parse(text)
+}
+
+/// `parse_circuit("R_1 || R_2")` in the default context.
+pub fn parse_circuit(text: &str) -> Result<Expr, ZymError> {
+    default_context().parse_circuit(text)
+}
+
+/// The exact integer `v` in the default context.
+pub fn int(v: i64) -> Expr {
+    default_context().int(v)
+}
+
+/// The `f64` leaf `v` in the default context.
+pub fn float(v: f64) -> Expr {
+    default_context().float(v)
+}
+
+/// Exact zero in the default context.
+pub fn zero() -> Expr {
+    default_context().zero()
+}
+
+/// Exact one in the default context.
+pub fn one() -> Expr {
+    default_context().one()
+}
+
+/// `pi` in the default context.
+pub fn pi() -> Expr {
+    default_context().pi()
+}
+
+/// Euler's number in the default context.
+pub fn e() -> Expr {
+    default_context().e()
+}
+
+/// The imaginary unit in the default context.
+pub fn i() -> Expr {
+    default_context().i()
+}
+
+/// Positive infinity in the default context.
+pub fn oo() -> Expr {
+    default_context().oo()
+}
+
+/// Negative infinity in the default context.
+pub fn neg_oo() -> Expr {
+    default_context().neg_oo()
+}
+
+/// Not-a-number in the default context.
+pub fn nan() -> Expr {
+    default_context().nan()
+}
+
+macro_rules! unary_fn {
+    ($($name:ident),* $(,)?) => {
+        $(
+            #[doc = concat!("`", stringify!($name), "(x)` — see [`Expr::", stringify!($name), "`].")]
+            pub fn $name(x: impl Borrow<Expr>) -> Expr {
+                x.borrow().$name()
+            }
+        )*
+    };
+}
+
+unary_fn!(sin, cos, tan, cot, sec, csc, exp, log, ln, sqrt, abs, sinh, cosh, tanh, asin, atan);
+
+/// `base ^ exp` — see [`Expr::pow`].
+pub fn pow(base: impl Borrow<Expr>, exp: impl Borrow<Expr>) -> Expr {
+    base.borrow().pow(exp.borrow())
+}
+
+/// The ergonomic surface: one `use zym::prelude::*;` for everything.
+pub mod prelude {
+    pub use crate::compiled::{
+        CompiledProgram, ComplexSoaSweepSession, ComplexSweepSession, RealSweepSession,
+        WgslPrecision,
+    };
+    pub use crate::context::{AssumptionGuard, Context, ContextStats};
+    pub use crate::error::ZymError;
+    pub use crate::expr::Expr;
+    pub use crate::matrix::{IntMatrix, Matrix};
+    pub use crate::{
+        abs, asin, atan, cos, cosh, cot, csc, exp, ln, log, pow, sec, sin, sinh, sqrt, tan, tanh,
+    };
+    pub use crate::{
+        Assumptions, BigInt, DisplayOrder, FormatConfig, LatexParseConfig, LimitDir, MonomialOrder,
+        ParseConfig,
+    };
+}
+
+// Every public handle is thread-safe. `CompiledProgram` and the sweep
+// sessions are checked at their definitions; these are the symbolic types.
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Context>();
+    assert_send_sync::<Expr>();
+    assert_send_sync::<Matrix>();
+    assert_send_sync::<IntMatrix>();
+    assert_send_sync::<ZymError>();
+};
+
+/// The underlying engine crates, for anything the facade does not wrap.
+pub mod raw {
+    pub use zym_calculus;
+    pub use zym_core;
+    pub use zym_factor;
+    pub use zym_groebner;
+    pub use zym_jit;
+    pub use zym_linalg;
+    pub use zym_poly;
+    pub use zym_rules;
+    pub use zym_syntax;
+}

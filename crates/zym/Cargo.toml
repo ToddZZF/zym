@@ -1,0 +1,42 @@
+[package]
+name = "zym"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Zym unified facade: ergonomic symbolic, circuit and numerical APIs over the nine Zym engine crates"
+publish = false
+
+[features]
+# `linalg` enables the exact dense solvers inside `zym-jit` / `zym-rules` (the
+# same toggles `zym-wasm` uses). It is wasm-safe and on by default, so a plain
+# `cargo build -p zym` has the full solver surface.
+default = ["linalg"]
+linalg = ["zym-jit/linalg", "zym-rules/linalg"]
+# `gpu` links the native wgpu Tier-2 dispatch. Never on by default: `wasm32`
+# builds must not see `wgpu` in the dependency tree.
+gpu = ["zym-jit/gpu"]
+
+[dependencies]
+# Pure Rust, no C/C++ FFI. `smallvec` keeps the per-sweep column tables
+# stack-allocated; `malachite-nz` backs arbitrary-precision integer leaves.
+smallvec.workspace = true
+malachite-nz.workspace = true
+parking_lot.workspace = true
+
+# The nine engine crates behind the `raw` escape hatch. `zym-jit` and
+# `zym-rules` are taken without their defaults so `wgpu` is never pulled in
+# unless the caller opts into the `gpu` feature.
+zym-core = { path = "../zym-core" }
+zym-poly = { path = "../zym-poly" }
+zym-factor = { path = "../zym-factor" }
+zym-linalg = { path = "../zym-linalg" }
+zym-jit = { path = "../zym-jit", default-features = false }
+zym-rules = { path = "../zym-rules", default-features = false }
+zym-calculus = { path = "../zym-calculus" }
+zym-groebner = { path = "../zym-groebner" }
+zym-syntax = { path = "../zym-syntax" }
+
+[[example]]
+name = "circuit_bode"
+path = "examples/circuit_bode.rs"
