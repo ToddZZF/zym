@@ -1,0 +1,20 @@
+[project]
+name = "zym-examples"
+version = "0.1.0"
+description = "Runnable Zym Python examples with a uv-managed environment"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "numpy>=1.24",
+    "sympy>=1.12",
+    "zym",
+]
+
+[tool.uv.sources]
+# The bindings are a Maturin project in this repository. uv builds the mixed
+# `zym._zym` package from source, so a first `uv sync` needs Rust + cargo.
+zym = { path = "../../crates/zym-py" }
+
+[tool.uv]
+# Application-style project: the examples are scripts, not a package.
+package = false

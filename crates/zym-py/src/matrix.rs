@@ -4,13 +4,13 @@ use std::sync::Arc;
 
 use malachite_nz::integer::Integer;
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyInt};
-use zym_core::{Arena, ExprId, RegionKind};
+use pyo3::types::{PyAny, PyDict, PyInt, PyList, PyTuple};
+use zym_core::{Arena, ExprId, FunKind, Op, RegionKind, SymbolId};
 use zym_linalg::{IntMatrix, SymMatrix};
 
 use crate::context::CtxState;
 use crate::error::{from_int_forms, type_err, value};
-use crate::expr::{coerce, expr_symbol, PyExpr};
+use crate::expr::{coerce, expr_symbol, parse_subs_pairs, PyExpr};
 
 /// Reads a list of rows (`Matrix([[a, b], [c, d]])`).
 fn read_rows(
@@ -62,24 +62,300 @@ impl PyMatrix {
     }
 }
 
-#[pymethods]
+/// Context of the first `Expr` of a *flat* value sequence, if any.
+fn flat_expr_ctx(data: &Bound<'_, PyAny>) -> Option<Arc<CtxState>> {
+    if !data.is_instance_of::<PyList>() && !data.is_instance_of::<PyTuple>() {
+        return None;
+    }
+    for item in data.try_iter().ok()? {
+        let item = item.ok()?;
+        if let Ok(expr) = item.cast::<PyExpr>() {
+            return Some(Arc::clone(&expr.get().ctx));
+        }
+    }
+    None
+}
+
+/// Grassmann-style polynomial degree in `lam` (0 for constants).
+fn polynomial_degree(arena: &Arena, id: ExprId, lam: SymbolId) -> u32 {
+    match arena.op(id) {
+        Op::Sym => {
+            if arena.node(id).payload == lam.0 {
+                1
+            } else {
+                0
+            }
+        }
+        Op::Zero | Op::Int | Op::Rat => 0,
+        Op::Add => arena
+            .children_of(id)
+            .iter()
+            .map(|&child| polynomial_degree(arena, child, lam))
+            .max()
+            .unwrap_or(0),
+        Op::Mul => arena
+            .children_of(id)
+            .iter()
+            .map(|&child| polynomial_degree(arena, child, lam))
+            .sum(),
+        Op::Pow => {
+            let args = arena.children_of(id);
+            if args.len() != 2 {
+                return 0;
+            }
+            let base = polynomial_degree(arena, args[0], lam);
+            match arena.coeff_of(args[1]).and_then(|c| c.as_small_int()) {
+                Some(k) if k > 0 => base.saturating_mul(k as u32),
+                _ => 0,
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Context of the first `Expr` entry of a matrix literal, if any.
+///
+/// Only list/tuple literals are inspected (an arbitrary iterator must not be
+/// consumed twice); everything else stays in the default context.
+fn first_expr_ctx(data: &Bound<'_, PyAny>) -> Option<Arc<CtxState>> {
+    if !data.is_instance_of::<PyList>() && !data.is_instance_of::<PyTuple>() {
+        return None;
+    }
+    for row in data.try_iter().ok()? {
+        let row = row.ok()?;
+        for item in row.try_iter().ok()? {
+            let item = item.ok()?;
+            if let Ok(expr) = item.cast::<PyExpr>() {
+                return Some(Arc::clone(&expr.get().ctx));
+            }
+        }
+    }
+    None
+}
+
 impl PyMatrix {
-    #[new]
-    fn new(data: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let ctx = crate::context::global_state();
-        let rows = {
-            let arena = ctx.read()?;
-            read_rows(&arena, &ctx, data)?
-        };
-        let (r, c) = (rows.len(), rows[0].len());
-        let entries: Vec<ExprId> = rows.into_iter().flatten().collect();
-        Ok(Self::from_matrix(ctx, SymMatrix::new(r, c, entries)))
+    /// Rejects a foreign context or a shape mismatch between two matrices.
+    fn ensure_same(&self, other: &PyMatrix) -> PyResult<()> {
+        if !Arc::ptr_eq(&self.ctx, &other.ctx) {
+            return Err(value(
+                "cannot combine matrices from different zym.Context instances",
+            ));
+        }
+        if self.m.rows != other.m.rows || self.m.cols != other.m.cols {
+            return Err(value(format!(
+                "matrix shape mismatch: ({}, {}) vs ({}, {})",
+                self.m.rows, self.m.cols, other.m.rows, other.m.cols
+            )));
+        }
+        Ok(())
     }
 
-    /// Builds a matrix from expressions that may live in another context.
+    /// Matrix product `self * rhs` (shared by `*` and `@`).
+    fn mul_matrix(&self, rhs: &PyMatrix) -> PyResult<PyMatrix> {
+        if !Arc::ptr_eq(&self.ctx, &rhs.ctx) {
+            return Err(value(
+                "cannot combine matrices from different zym.Context instances",
+            ));
+        }
+        if self.m.cols != rhs.m.rows {
+            return Err(value(format!(
+                "matrix product shape mismatch: ({}, {}) * ({}, {})",
+                self.m.rows, self.m.cols, rhs.m.rows, rhs.m.cols
+            )));
+        }
+        let arena = self.ctx.read()?;
+        let (rows, inner, cols) = (self.m.rows, self.m.cols, rhs.m.cols);
+        let mut entries = Vec::with_capacity(rows * cols);
+        for i in 0..rows {
+            for j in 0..cols {
+                let mut terms = Vec::with_capacity(inner);
+                for t in 0..inner {
+                    terms.push(arena.mul(RegionKind::Base, &[self.m.get(i, t), rhs.m.get(t, j)]));
+                }
+                entries.push(arena.add(RegionKind::Base, &terms));
+            }
+        }
+        Ok(PyMatrix::from_matrix(
+            Arc::clone(&self.ctx),
+            SymMatrix::new(rows, cols, entries),
+        ))
+    }
+
+    /// Builds a matrix by applying `f` to every entry.
+    fn map_entries(&self, f: impl Fn(ExprId) -> ExprId) -> PyMatrix {
+        let entries = self.m.entries.iter().map(|&e| f(e)).collect();
+        PyMatrix::from_matrix(
+            Arc::clone(&self.ctx),
+            SymMatrix::new(self.m.rows, self.m.cols, entries),
+        )
+    }
+}
+
+/// Coefficients `c0..c_degree` of a polynomial in `lam`, via derivatives at 0.
+fn poly_coeffs(
+    arena: &Arena,
+    factor: ExprId,
+    lam: SymbolId,
+    degree: u32,
+    zero: ExprId,
+) -> Vec<ExprId> {
+    let mut out = Vec::with_capacity(degree as usize + 1);
+    let mut current = factor;
+    let mut factorial: i64 = 1;
+    for k in 0..=degree {
+        let at_zero = zym_rules::subs(arena, current, &[(lam, zero)]);
+        let value = zym_rules::simplify(arena, at_zero);
+        let coeff = if factorial == 1 {
+            value
+        } else {
+            let denom = arena.int(RegionKind::Base, factorial);
+            let inv = arena.pow(RegionKind::Base, denom, arena.int(RegionKind::Base, -1));
+            zym_rules::simplify(arena, arena.mul(RegionKind::Base, &[value, inv]))
+        };
+        out.push(coeff);
+        if k < degree {
+            current = zym_rules::diff(arena, current, lam);
+            factorial *= k as i64 + 1;
+        }
+    }
+    out
+}
+
+/// Closed-form roots of `c2*lam^2 + c1*lam + c0 = 0` (symbolic coefficients).
+fn quadratic_roots(arena: &Arena, coeffs: &[ExprId]) -> Vec<ExprId> {
+    let (c0, c1, c2) = (coeffs[0], coeffs[1], coeffs[2]);
+    let two = arena.int(RegionKind::Base, 2);
+    let four = arena.int(RegionKind::Base, 4);
+    let neg_b = arena.neg(RegionKind::Base, c1);
+    let b_sq = arena.pow(RegionKind::Base, c1, two);
+    let four_ac = arena.mul(RegionKind::Base, &[four, c2, c0]);
+    let disc = arena.sub(RegionKind::Base, b_sq, four_ac);
+    let root = arena.fun(RegionKind::Base, FunKind::Sqrt, &[disc]);
+    let denominator = arena.mul(RegionKind::Base, &[two, c2]);
+    let inv = arena.pow(
+        RegionKind::Base,
+        denominator,
+        arena.int(RegionKind::Base, -1),
+    );
+    let plus = arena.add(RegionKind::Base, &[neg_b, root]);
+    let minus = arena.sub(RegionKind::Base, neg_b, root);
+    vec![
+        arena.mul(RegionKind::Base, &[plus, inv]),
+        arena.mul(RegionKind::Base, &[minus, inv]),
+    ]
+}
+
+/// Walks a factored characteristic polynomial and records
+/// `(irreducible factor, multiplicity)`.
+fn collect_factors(
+    arena: &Arena,
+    id: ExprId,
+    mult: usize,
+    lam: SymbolId,
+    out: &mut Vec<(ExprId, usize)>,
+) {
+    match arena.op(id) {
+        Op::Mul => {
+            for &child in arena.children_of(id) {
+                collect_factors(arena, child, mult, lam, out);
+            }
+        }
+        Op::Pow => {
+            let args = arena.children_of(id);
+            if args.len() == 2 {
+                if let Some(k) = arena
+                    .coeff_of(args[1])
+                    .and_then(|c| c.as_small_int())
+                    .filter(|k| *k > 0)
+                {
+                    collect_factors(arena, args[0], mult.saturating_mul(k as usize), lam, out);
+                    return;
+                }
+            }
+            if zym_rules::depends_on(arena, id, lam) {
+                out.push((id, mult));
+            }
+        }
+        _ => {
+            if zym_rules::depends_on(arena, id, lam) {
+                out.push((id, mult));
+            }
+        }
+    }
+}
+
+#[pymethods]
+impl PyMatrix {
+    /// `Matrix([[a, b], [c, d]])`, `Matrix([a, b])` (column vector),
+    /// `Matrix([], )` (0×0) or `Matrix(rows, cols, flat_values)`.
+    #[new]
+    #[pyo3(signature = (data, cols=None, values=None))]
+    fn new(
+        data: &Bound<'_, PyAny>,
+        cols: Option<usize>,
+        values: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        if let Some(n_cols) = cols {
+            let n_rows: usize = data
+                .extract()
+                .map_err(|_| type_err("Matrix(rows, cols, values) needs integer row count"))?;
+            let values = values
+                .ok_or_else(|| type_err("Matrix(rows, cols, values) needs the value sequence"))?;
+            let ctx = flat_expr_ctx(values).unwrap_or_else(crate::context::global_state);
+            let arena = ctx.read()?;
+            let mut entries = Vec::with_capacity(n_rows * n_cols);
+            for item in values.try_iter()? {
+                entries.push(coerce(&arena, &ctx, &item?)?);
+            }
+            if entries.len() != n_rows * n_cols {
+                return Err(value(format!(
+                    "Matrix({n_rows}, {n_cols}, ...) needs {} value(s), got {}",
+                    n_rows * n_cols,
+                    entries.len()
+                )));
+            }
+            drop(arena);
+            return Ok(Self::from_matrix(
+                ctx,
+                SymMatrix::new(n_rows, n_cols, entries),
+            ));
+        }
+        let ctx = first_expr_ctx(data).unwrap_or_else(crate::context::global_state);
+        // Empty literal -> 0x0 matrix (eigenvals() then returns {}).
+        if (data.is_instance_of::<PyList>() || data.is_instance_of::<PyTuple>())
+            && data.len().unwrap_or(1) == 0
+        {
+            return Ok(Self::from_matrix(ctx, SymMatrix::new(0, 0, Vec::new())));
+        }
+        let nested = data
+            .get_item(0)
+            .ok()
+            .map(|first| first.is_instance_of::<PyList>() || first.is_instance_of::<PyTuple>())
+            .unwrap_or(false);
+        if nested {
+            let rows = {
+                let arena = ctx.read()?;
+                read_rows(&arena, &ctx, data)?
+            };
+            let (r, c) = (rows.len(), rows[0].len());
+            let entries: Vec<ExprId> = rows.into_iter().flatten().collect();
+            return Ok(Self::from_matrix(ctx, SymMatrix::new(r, c, entries)));
+        }
+        // Flat sequence -> column vector.
+        let arena = ctx.read()?;
+        let mut entries = Vec::new();
+        for item in data.try_iter()? {
+            entries.push(coerce(&arena, &ctx, &item?)?);
+        }
+        let rows = entries.len();
+        drop(arena);
+        Ok(Self::from_matrix(ctx, SymMatrix::new(rows, 1, entries)))
+    }
+
+    /// Builds a matrix from nested rows.
     #[staticmethod]
     fn from_rows(rows: &Bound<'_, PyAny>) -> PyResult<Self> {
-        Self::new(rows)
+        Self::new(rows, None, None)
     }
 
     #[getter]
@@ -101,14 +377,25 @@ impl PyMatrix {
         self.m.rows
     }
 
-    fn __getitem__(&self, idx: (usize, usize)) -> PyResult<PyExpr> {
-        let (r, c) = idx;
-        if r >= self.m.rows || c >= self.m.cols {
+    fn __getitem__(&self, idx: (isize, isize)) -> PyResult<PyExpr> {
+        let (mut row, mut col) = idx;
+        let rows = self.m.rows as isize;
+        let cols = self.m.cols as isize;
+        if row < 0 {
+            row += rows;
+        }
+        if col < 0 {
+            col += cols;
+        }
+        if row < 0 || col < 0 || row >= rows || col >= cols {
             return Err(pyo3::exceptions::PyIndexError::new_err(
                 "matrix index out of range",
             ));
         }
-        Ok(PyExpr::new(Arc::clone(&self.ctx), self.m.get(r, c)))
+        Ok(PyExpr::new(
+            Arc::clone(&self.ctx),
+            self.m.get(row as usize, col as usize),
+        ))
     }
 
     fn tolist(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
@@ -258,6 +545,275 @@ impl PyMatrix {
         }
         out.push_str(" \\end{matrix}\\right]");
         Ok(out)
+    }
+
+    // ------------------------------------------------------------------
+    // SymPy-style operators, introspection and eigenvalues
+    // ------------------------------------------------------------------
+
+    /// Transpose (`M.T`).
+    #[getter(T)]
+    fn transpose(&self) -> PyResult<PyMatrix> {
+        let mut entries = Vec::with_capacity(self.m.entries.len());
+        for c in 0..self.m.cols {
+            for r in 0..self.m.rows {
+                entries.push(self.m.get(r, c));
+            }
+        }
+        Ok(PyMatrix::from_matrix(
+            Arc::clone(&self.ctx),
+            SymMatrix::new(self.m.cols, self.m.rows, entries),
+        ))
+    }
+
+    /// Eigenvalues with algebraic multiplicities, as `{eigenvalue: multiplicity}`.
+    ///
+    /// The characteristic polynomial is factored exactly and every
+    /// irreducible factor is solved in closed form; a factor whose roots are
+    /// not representable raises `ValueError`.
+    fn eigenvals(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        if !self.m.is_square() {
+            return Err(value("eigenvals() requires a square matrix"));
+        }
+        let dict = pyo3::types::PyDict::new(py);
+        if self.m.rows == 0 {
+            return Ok(dict.into_any().unbind());
+        }
+        if self.m.rows == 1 {
+            let key = Bound::new(py, PyExpr::new(Arc::clone(&self.ctx), self.m.get(0, 0)))?;
+            dict.set_item(key, 1usize)?;
+            return Ok(dict.into_any().unbind());
+        }
+        let ctx = Arc::clone(&self.ctx);
+        let m = Arc::clone(&self.m);
+        let roots = py.detach(move || -> PyResult<Vec<(ExprId, usize)>> {
+            let arena = ctx.read()?;
+            // A fresh internal variable not present in the matrix.
+            let mut used: Vec<String> = Vec::new();
+            for &entry in &m.entries {
+                for sym in zym_rules::free_symbols(&arena, entry) {
+                    used.push(arena.symbols.name(sym).to_string());
+                }
+            }
+            let mut name = String::from("lambda");
+            let mut suffix = 0usize;
+            while used.iter().any(|existing| *existing == name) {
+                suffix += 1;
+                name = format!("lambda_{suffix}");
+            }
+            let lam_sym = arena.symbol(&name);
+            let lam = arena.intern_sym(RegionKind::Base, lam_sym);
+            let poly = zym_linalg::charpoly(&arena, &m, lam);
+            let factored = zym_rules::factor_expr(&arena, poly);
+            let mut factors: Vec<(ExprId, usize)> = Vec::new();
+            collect_factors(&arena, factored, 1, lam_sym, &mut factors);
+            let mut out: Vec<(ExprId, usize)> = Vec::new();
+            for (factor, mult) in factors {
+                let degree = polynomial_degree(&arena, factor, lam_sym);
+                if degree == 0 {
+                    continue;
+                }
+                if degree > 4 {
+                    return Err(pyo3::exceptions::PyNotImplementedError::new_err(
+                        "irreducible characteristic factor of degree >= 5; \
+                         use charpoly() or to_sympy()",
+                    ));
+                }
+                let mut roots = zym_rules::solve_expr(&arena, factor, lam_sym);
+                if roots.is_empty() {
+                    let zero = arena.int(RegionKind::Base, 0);
+                    roots = match degree {
+                        1 => {
+                            let coeffs = poly_coeffs(&arena, factor, lam_sym, 1, zero);
+                            let inv = arena.pow(
+                                RegionKind::Base,
+                                coeffs[1],
+                                arena.int(RegionKind::Base, -1),
+                            );
+                            vec![arena.neg(
+                                RegionKind::Base,
+                                arena.mul(RegionKind::Base, &[coeffs[0], inv]),
+                            )]
+                        }
+                        2 => {
+                            let coeffs = poly_coeffs(&arena, factor, lam_sym, 2, zero);
+                            quadratic_roots(&arena, &coeffs)
+                        }
+                        _ => {
+                            return Err(value(format!(
+                                "eigenvals() could not solve the characteristic \
+                                 factor {}",
+                                zym_syntax::format_infix(&arena, factor)
+                            )))
+                        }
+                    };
+                }
+                for root in roots {
+                    // Canonicalise the root (e.g. `-a*(-1)^-1` -> `a`).
+                    let root = zym_rules::simplify(&arena, root);
+                    match out.iter_mut().find(|(e, _)| *e == root) {
+                        Some((_, count)) => *count += mult,
+                        None => out.push((root, mult)),
+                    }
+                }
+            }
+            Ok(out)
+        })?;
+        let dict = pyo3::types::PyDict::new(py);
+        for (id, mult) in roots {
+            let key = Bound::new(py, PyExpr::new(Arc::clone(&self.ctx), id))?;
+            dict.set_item(key, mult)?;
+        }
+        Ok(dict.into_any().unbind())
+    }
+
+    /// Applies the full simplifier to every entry.
+    fn simplify(&self, py: Python<'_>) -> PyResult<PyMatrix> {
+        let ctx = Arc::clone(&self.ctx);
+        let m = Arc::clone(&self.m);
+        let entries = py.detach(move || -> PyResult<Vec<ExprId>> {
+            let arena = ctx.read()?;
+            Ok(m.entries
+                .iter()
+                .map(|&e| zym_rules::simplify(&arena, e))
+                .collect())
+        })?;
+        Ok(PyMatrix::from_matrix(
+            self.ctx.clone(),
+            SymMatrix::new(self.m.rows, self.m.cols, entries),
+        ))
+    }
+
+    /// Substitutes variables in every entry (same argument forms as `Expr.subs`).
+    #[pyo3(signature = (*args, **kwargs))]
+    fn subs(
+        &self,
+        py: Python<'_>,
+        args: &Bound<'_, PyTuple>,
+        kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<PyMatrix> {
+        let ctx = Arc::clone(&self.ctx);
+        let m = Arc::clone(&self.m);
+        let pairs = {
+            let arena = ctx.read()?;
+            parse_subs_pairs(&arena, &ctx, args, kwargs)?
+        };
+        let entries = py.detach(move || -> PyResult<Vec<ExprId>> {
+            let arena = ctx.read()?;
+            Ok(m.entries
+                .iter()
+                .map(|&e| zym_rules::subs(&arena, e, &pairs))
+                .collect())
+        })?;
+        Ok(PyMatrix::from_matrix(
+            self.ctx.clone(),
+            SymMatrix::new(self.m.rows, self.m.cols, entries),
+        ))
+    }
+
+    /// Applies a Python callable to every entry (`M.applyfunc(lambda e: ...)`).
+    fn applyfunc(&self, py: Python<'_>, f: &Bound<'_, PyAny>) -> PyResult<PyMatrix> {
+        let mut entries = Vec::with_capacity(self.m.entries.len());
+        for r in 0..self.m.rows {
+            for c in 0..self.m.cols {
+                let arg = Bound::new(py, PyExpr::new(Arc::clone(&self.ctx), self.m.get(r, c)))?;
+                let out = f.call1((arg,))?;
+                let arena = self.ctx.read()?;
+                entries.push(coerce(&arena, &self.ctx, &out)?);
+            }
+        }
+        Ok(PyMatrix::from_matrix(
+            Arc::clone(&self.ctx),
+            SymMatrix::new(self.m.rows, self.m.cols, entries),
+        ))
+    }
+
+    /// Element-wise `A + B`.
+    fn __add__(&self, other: &PyMatrix) -> PyResult<PyMatrix> {
+        self.ensure_same(other)?;
+        let arena = self.ctx.read()?;
+        let entries = self
+            .m
+            .entries
+            .iter()
+            .zip(other.m.entries.iter())
+            .map(|(&a, &b)| arena.add(RegionKind::Base, &[a, b]))
+            .collect();
+        Ok(PyMatrix::from_matrix(
+            Arc::clone(&self.ctx),
+            SymMatrix::new(self.m.rows, self.m.cols, entries),
+        ))
+    }
+
+    /// Element-wise `A - B`.
+    fn __sub__(&self, other: &PyMatrix) -> PyResult<PyMatrix> {
+        self.ensure_same(other)?;
+        let arena = self.ctx.read()?;
+        let entries = self
+            .m
+            .entries
+            .iter()
+            .zip(other.m.entries.iter())
+            .map(|(&a, &b)| arena.sub(RegionKind::Base, a, b))
+            .collect();
+        Ok(PyMatrix::from_matrix(
+            Arc::clone(&self.ctx),
+            SymMatrix::new(self.m.rows, self.m.cols, entries),
+        ))
+    }
+
+    /// `-A`.
+    fn __neg__(&self) -> PyResult<PyMatrix> {
+        let arena = self.ctx.read()?;
+        Ok(self.map_entries(|e| arena.neg(RegionKind::Base, e)))
+    }
+
+    /// `A * B` (matrix product) or `A * scalar` (element-wise scaling).
+    fn __mul__(&self, other: &Bound<'_, PyAny>) -> PyResult<PyMatrix> {
+        if let Ok(rhs) = other.cast::<PyMatrix>() {
+            return self.mul_matrix(&rhs.get());
+        }
+        // Scalar scaling.
+        let arena = self.ctx.read()?;
+        let factor = coerce(&arena, &self.ctx, other)?;
+        let entries = self
+            .m
+            .entries
+            .iter()
+            .map(|&e| arena.mul(RegionKind::Base, &[e, factor]))
+            .collect();
+        Ok(PyMatrix::from_matrix(
+            Arc::clone(&self.ctx),
+            SymMatrix::new(self.m.rows, self.m.cols, entries),
+        ))
+    }
+
+    /// `scalar * A` (element-wise scaling).
+    fn __rmul__(&self, other: &Bound<'_, PyAny>) -> PyResult<PyMatrix> {
+        self.__mul__(other)
+    }
+
+    /// `A @ B` — always the matrix product.
+    fn __matmul__(&self, other: &PyMatrix) -> PyResult<PyMatrix> {
+        self.mul_matrix(other)
+    }
+
+    /// Structural equality over shape and entries.
+    fn __eq__(&self, other: &PyMatrix) -> PyResult<bool> {
+        if self.m.rows != other.m.rows || self.m.cols != other.m.cols {
+            return Ok(false);
+        }
+        if !Arc::ptr_eq(&self.ctx, &other.ctx) {
+            return Err(value(
+                "cannot compare matrices from different zym.Context instances",
+            ));
+        }
+        Ok(self.m.entries == other.m.entries)
+    }
+
+    /// Structural inequality.
+    fn __ne__(&self, other: &PyMatrix) -> PyResult<bool> {
+        Ok(!self.__eq__(other)?)
     }
 }
 

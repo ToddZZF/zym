@@ -289,6 +289,15 @@ fn pool_width() -> usize {
         .min(MAX_WORKERS)
 }
 
+/// Configured pool width (including the dispatching thread), cached once.
+///
+/// Callers use this to decide whether a hand-written split is worth it: with
+/// fewer than three workers the extra sub-products are pure overhead.
+pub(crate) fn worker_count() -> usize {
+    static WIDTH: OnceLock<usize> = OnceLock::new();
+    *WIDTH.get_or_init(pool_width)
+}
+
 fn global_pool() -> Option<Arc<WorkPool>> {
     static POOL: OnceLock<Option<Arc<WorkPool>>> = OnceLock::new();
     POOL.get_or_init(|| {

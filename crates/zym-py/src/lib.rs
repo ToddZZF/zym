@@ -36,8 +36,8 @@
 use std::sync::Arc;
 
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyList, PyTuple};
-use zym_core::RegionKind;
+use pyo3::types::{PyAny, PyDict, PyList, PyTuple};
+use zym_core::{ExtKind, ExtNode, FunKind, RegionKind, RelOp};
 
 mod buffer_check;
 mod compiled;
@@ -236,8 +236,311 @@ fn solve_system(
     })
 }
 
+// ----------------------------------------------------------------------
+// Elementary functions, constants and SymPy-compatible constructors
+// ----------------------------------------------------------------------
+
+/// Context of the first `Expr` operand, else the process-wide default one.
+fn operand_ctx(values: &[&Bound<'_, PyAny>]) -> Arc<CtxState> {
+    values
+        .iter()
+        .find_map(|v| v.cast::<PyExpr>().ok().map(|e| Arc::clone(&e.get().ctx)))
+        .unwrap_or_else(context::global_state)
+}
+
+/// Builds `kind(arg)` in the operand's context (or the default one).
+fn unary_fun(obj: &Bound<'_, PyAny>, kind: FunKind) -> PyResult<PyExpr> {
+    let ctx = operand_ctx(&[obj]);
+    let arena = ctx.read()?;
+    let id = expr::coerce(&arena, &ctx, obj)?;
+    Ok(PyExpr::new(
+        Arc::clone(&ctx),
+        arena.fun(RegionKind::Base, kind, &[id]),
+    ))
+}
+
+/// Declares one elementary function constructor.
+macro_rules! fun_ctor {
+    ($($rust:ident => $py:literal, $kind:ident);* $(;)?) => {
+        $(
+            #[pyfunction]
+            #[pyo3(name = $py)]
+            pub fn $rust(value: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
+                unary_fun(value, FunKind::$kind)
+            }
+        )*
+    };
+}
+
+fun_ctor!(
+    py_sin => "sin", Sin;
+    py_cos => "cos", Cos;
+    py_tan => "tan", Tan;
+    py_cot => "cot", Cot;
+    py_sec => "sec", Sec;
+    py_csc => "csc", Csc;
+    py_exp => "exp", Exp;
+    py_log => "log", Log;
+    py_sqrt => "sqrt", Sqrt;
+    py_abs => "Abs", Abs;
+    py_sinh => "sinh", Sinh;
+    py_cosh => "cosh", Cosh;
+    py_tanh => "tanh", Tanh;
+    py_asin => "asin", Asin;
+    py_atan => "atan", Atan;
+);
+
+/// `ln(x)` — alias of `log(x)` (natural logarithm).
+#[pyfunction]
+#[pyo3(name = "ln")]
+pub fn py_ln(value: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
+    unary_fun(value, FunKind::Log)
+}
+
+/// `abs_(x)` — alias of `Abs(x)` (also reachable through Python `abs()`).
+#[pyfunction]
+#[pyo3(name = "abs_")]
+pub fn py_abs_underscore(value: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
+    unary_fun(value, FunKind::Abs)
+}
+
+/// `Add(*args)` — n-ary canonical sum.
+#[pyfunction]
+#[pyo3(name = "Add", signature = (*args))]
+pub fn py_add(args: &Bound<'_, PyTuple>) -> PyResult<PyExpr> {
+    let items: Vec<Bound<'_, PyAny>> = args.iter().collect();
+    let refs: Vec<&Bound<'_, PyAny>> = items.iter().collect();
+    let ctx = operand_ctx(&refs);
+    let arena = ctx.read()?;
+    let mut ids = Vec::with_capacity(items.len());
+    for item in &items {
+        ids.push(expr::coerce(&arena, &ctx, item)?);
+    }
+    Ok(PyExpr::new(
+        Arc::clone(&ctx),
+        arena.add(RegionKind::Base, &ids),
+    ))
+}
+
+/// `Mul(*args)` — n-ary canonical product.
+#[pyfunction]
+#[pyo3(name = "Mul", signature = (*args))]
+pub fn py_mul(args: &Bound<'_, PyTuple>) -> PyResult<PyExpr> {
+    let items: Vec<Bound<'_, PyAny>> = args.iter().collect();
+    let refs: Vec<&Bound<'_, PyAny>> = items.iter().collect();
+    let ctx = operand_ctx(&refs);
+    let arena = ctx.read()?;
+    let mut ids = Vec::with_capacity(items.len());
+    for item in &items {
+        ids.push(expr::coerce(&arena, &ctx, item)?);
+    }
+    Ok(PyExpr::new(
+        Arc::clone(&ctx),
+        arena.mul(RegionKind::Base, &ids),
+    ))
+}
+
+/// `Pow(base, exp)` — canonical power.
+#[pyfunction]
+#[pyo3(name = "Pow")]
+pub fn py_pow(base: &Bound<'_, PyAny>, exp: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
+    let ctx = operand_ctx(&[base, exp]);
+    let arena = ctx.read()?;
+    let b = expr::coerce(&arena, &ctx, base)?;
+    let e = expr::coerce(&arena, &ctx, exp)?;
+    Ok(PyExpr::new(
+        Arc::clone(&ctx),
+        arena.pow(RegionKind::Base, b, e),
+    ))
+}
+
+/// `Symbol(name, **assumptions)` in the default context.
+#[pyfunction]
+#[pyo3(name = "Symbol", signature = (name, **kwargs))]
+pub fn py_symbol(name: &str, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<PyExpr> {
+    let bits = context::assumptions_from_kwargs(kwargs)?;
+    context::global_context().symbol_with_bits(name, bits)
+}
+
+/// `Eq(lhs, rhs)` — builds an `ExtKind::Relation(RelOp::Eq)` node.
+#[pyfunction]
+#[pyo3(name = "Eq")]
+pub fn py_eq(lhs: &Bound<'_, PyAny>, rhs: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
+    let ctx = operand_ctx(&[lhs, rhs]);
+    let arena = ctx.read()?;
+    let l = expr::coerce(&arena, &ctx, lhs)?;
+    let r = expr::coerce(&arena, &ctx, rhs)?;
+    let id = arena.intern_ext(
+        RegionKind::Base,
+        ExtNode::new(ExtKind::Relation, RelOp::Eq as u16, 0, 0),
+        &[l, r],
+    );
+    Ok(PyExpr::new(Arc::clone(&ctx), id))
+}
+
+/// `custom_fun("f", [x, y])` — an uninterpreted symbolic function call.
+#[pyfunction]
+#[pyo3(name = "custom_fun", signature = (name, args))]
+pub fn py_custom_fun(name: &str, args: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
+    // A list/tuple holds the arguments; anything else is a single argument.
+    let plain = if args.is_instance_of::<PyList>() || args.is_instance_of::<PyTuple>() {
+        args.try_iter()?.collect::<PyResult<Vec<_>>>()?
+    } else {
+        vec![args.clone()]
+    };
+    let refs: Vec<&Bound<'_, PyAny>> = plain.iter().collect();
+    let ctx = operand_ctx(&refs);
+    let arena = ctx.read()?;
+    let sym = ctx.symbol(&arena, name)?;
+    let mut ids = Vec::with_capacity(plain.len());
+    for item in &plain {
+        ids.push(expr::coerce(&arena, &ctx, item)?);
+    }
+    Ok(PyExpr::new(
+        Arc::clone(&ctx),
+        arena.fun_custom(RegionKind::Base, sym, &ids),
+    ))
+}
+
+/// `Integral(body, var[, lo, hi])` — inert integral node.
+#[pyfunction]
+#[pyo3(name = "Integral", signature = (body, var, lo=None, hi=None))]
+pub fn py_integral(
+    body: &Bound<'_, PyAny>,
+    var: &Bound<'_, PyAny>,
+    lo: Option<&Bound<'_, PyAny>>,
+    hi: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyExpr> {
+    let ctx = operand_ctx(&[body, var]);
+    let arena = ctx.read()?;
+    let body = expr::coerce(&arena, &ctx, body)?;
+    let sym = expr::coerce_symbol(&arena, &ctx, var)?;
+    let var_expr = arena.intern_sym(RegionKind::Base, sym);
+    let ext = ExtNode::new(ExtKind::Integral, 0, 0, 0);
+    let id = match (lo, hi) {
+        (Some(lo), Some(hi)) => {
+            let lo = expr::coerce(&arena, &ctx, lo)?;
+            let hi = expr::coerce(&arena, &ctx, hi)?;
+            arena.intern_ext(RegionKind::Base, ext, &[body, var_expr, lo, hi])
+        }
+        (None, None) => arena.intern_ext(RegionKind::Base, ext, &[body, var_expr]),
+        _ => return Err(value("Integral() takes both bounds or neither")),
+    };
+    Ok(PyExpr::new(Arc::clone(&ctx), id))
+}
+
+/// `Sum(body, var, lo, hi)` — inert summation node.
+#[pyfunction]
+#[pyo3(name = "Sum")]
+pub fn py_sum(
+    body: &Bound<'_, PyAny>,
+    var: &Bound<'_, PyAny>,
+    lo: &Bound<'_, PyAny>,
+    hi: &Bound<'_, PyAny>,
+) -> PyResult<PyExpr> {
+    let ctx = operand_ctx(&[body, var, lo, hi]);
+    let arena = ctx.read()?;
+    let body = expr::coerce(&arena, &ctx, body)?;
+    let sym = expr::coerce_symbol(&arena, &ctx, var)?;
+    let var_expr = arena.intern_sym(RegionKind::Base, sym);
+    let lo = expr::coerce(&arena, &ctx, lo)?;
+    let hi = expr::coerce(&arena, &ctx, hi)?;
+    let id = arena.intern_ext(
+        RegionKind::Base,
+        ExtNode::new(ExtKind::Sum, 0, 0, 0),
+        &[body, var_expr, lo, hi],
+    );
+    Ok(PyExpr::new(Arc::clone(&ctx), id))
+}
+
+/// `Product(body, var, lo, hi)` — inert product node.
+#[pyfunction]
+#[pyo3(name = "Product")]
+pub fn py_product(
+    body: &Bound<'_, PyAny>,
+    var: &Bound<'_, PyAny>,
+    lo: &Bound<'_, PyAny>,
+    hi: &Bound<'_, PyAny>,
+) -> PyResult<PyExpr> {
+    let ctx = operand_ctx(&[body, var, lo, hi]);
+    let arena = ctx.read()?;
+    let body = expr::coerce(&arena, &ctx, body)?;
+    let sym = expr::coerce_symbol(&arena, &ctx, var)?;
+    let var_expr = arena.intern_sym(RegionKind::Base, sym);
+    let lo = expr::coerce(&arena, &ctx, lo)?;
+    let hi = expr::coerce(&arena, &ctx, hi)?;
+    let id = arena.intern_ext(
+        RegionKind::Base,
+        ExtNode::new(ExtKind::Product, 0, 0, 0),
+        &[body, var_expr, lo, hi],
+    );
+    Ok(PyExpr::new(Arc::clone(&ctx), id))
+}
+
+/// `Limit(body, var, point, dir="+-")` — inert limit node.
+#[pyfunction]
+#[pyo3(name = "Limit", signature = (body, var, point, dir="+-"))]
+pub fn py_limit(
+    body: &Bound<'_, PyAny>,
+    var: &Bound<'_, PyAny>,
+    point: &Bound<'_, PyAny>,
+    dir: &str,
+) -> PyResult<PyExpr> {
+    let code = match dir {
+        "+" => 1u16,
+        "-" => 2u16,
+        "+-" | "-+" | "both" => 0u16,
+        other => {
+            return Err(value(format!(
+                "Limit() dir must be \"+\", \"-\" or \"+/-\", got {other:?}"
+            )))
+        }
+    };
+    let ctx = operand_ctx(&[body, var, point]);
+    let arena = ctx.read()?;
+    let body = expr::coerce(&arena, &ctx, body)?;
+    let sym = expr::coerce_symbol(&arena, &ctx, var)?;
+    let var_expr = arena.intern_sym(RegionKind::Base, sym);
+    let point = expr::coerce(&arena, &ctx, point)?;
+    let id = arena.intern_ext(
+        RegionKind::Base,
+        ExtNode::new(ExtKind::Limit, code, 0, 0),
+        &[body, var_expr, point],
+    );
+    Ok(PyExpr::new(Arc::clone(&ctx), id))
+}
+
+/// `Order(arg)` — big-O order term.
+#[pyfunction]
+#[pyo3(name = "Order")]
+pub fn py_order(arg: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
+    let ctx = operand_ctx(&[arg]);
+    let arena = ctx.read()?;
+    let arg = expr::coerce(&arena, &ctx, arg)?;
+    let id = arena.intern_ext(
+        RegionKind::Base,
+        ExtNode::new(ExtKind::Order, 0, 0, 0),
+        &[arg],
+    );
+    Ok(PyExpr::new(Arc::clone(&ctx), id))
+}
+
+/// Rebuilds a constant leaf from its [`zym_core::ConstId`] (`Expr.func`).
+#[pyfunction]
+#[pyo3(name = "_const_from_id", signature = (cid, *args))]
+pub fn py_const_from_id(cid: u16, args: &Bound<'_, PyTuple>) -> PyResult<PyExpr> {
+    let _ = args;
+    let ctx = context::global_state();
+    let arena = ctx.read()?;
+    let id = zym_core::ConstId::from_u16(cid).ok_or_else(|| value("invalid constant id"))?;
+    Ok(PyExpr::new(
+        Arc::clone(&ctx),
+        arena.const_in(RegionKind::Base, id),
+    ))
+}
+
 #[pymodule]
-fn zym(m: &Bound<'_, PyModule>) -> PyResult<()> {
+fn _zym(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_class::<PyExpr>()?;
     m.add_class::<Context>()?;
@@ -259,6 +562,35 @@ fn zym(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(expr::py_float, m)?)?;
     m.add_function(wrap_pyfunction!(expr::py_rational, m)?)?;
     m.add_function(wrap_pyfunction!(expr::py_integer, m)?)?;
+    m.add_function(wrap_pyfunction!(py_sin, m)?)?;
+    m.add_function(wrap_pyfunction!(py_cos, m)?)?;
+    m.add_function(wrap_pyfunction!(py_tan, m)?)?;
+    m.add_function(wrap_pyfunction!(py_cot, m)?)?;
+    m.add_function(wrap_pyfunction!(py_sec, m)?)?;
+    m.add_function(wrap_pyfunction!(py_csc, m)?)?;
+    m.add_function(wrap_pyfunction!(py_exp, m)?)?;
+    m.add_function(wrap_pyfunction!(py_log, m)?)?;
+    m.add_function(wrap_pyfunction!(py_ln, m)?)?;
+    m.add_function(wrap_pyfunction!(py_sqrt, m)?)?;
+    m.add_function(wrap_pyfunction!(py_abs, m)?)?;
+    m.add_function(wrap_pyfunction!(py_abs_underscore, m)?)?;
+    m.add_function(wrap_pyfunction!(py_sinh, m)?)?;
+    m.add_function(wrap_pyfunction!(py_cosh, m)?)?;
+    m.add_function(wrap_pyfunction!(py_tanh, m)?)?;
+    m.add_function(wrap_pyfunction!(py_asin, m)?)?;
+    m.add_function(wrap_pyfunction!(py_atan, m)?)?;
+    m.add_function(wrap_pyfunction!(py_add, m)?)?;
+    m.add_function(wrap_pyfunction!(py_mul, m)?)?;
+    m.add_function(wrap_pyfunction!(py_pow, m)?)?;
+    m.add_function(wrap_pyfunction!(py_symbol, m)?)?;
+    m.add_function(wrap_pyfunction!(py_eq, m)?)?;
+    m.add_function(wrap_pyfunction!(py_custom_fun, m)?)?;
+    m.add_function(wrap_pyfunction!(py_const_from_id, m)?)?;
+    m.add_function(wrap_pyfunction!(py_integral, m)?)?;
+    m.add_function(wrap_pyfunction!(py_sum, m)?)?;
+    m.add_function(wrap_pyfunction!(py_product, m)?)?;
+    m.add_function(wrap_pyfunction!(py_limit, m)?)?;
+    m.add_function(wrap_pyfunction!(py_order, m)?)?;
 
     // Common constants as expressions in the default context.
     let py = m.py();
@@ -270,6 +602,8 @@ fn zym(m: &Bound<'_, PyModule>) -> PyResult<()> {
             ("E", arena.euler_e()),
             ("I", arena.imag_i()),
             ("oo", arena.infinity()),
+            ("neg_oo", arena.neg_infinity()),
+            ("nan", arena.nan()),
         ];
         for (name, id) in consts {
             let obj = Bound::new(py, PyExpr::new(Arc::clone(&ctx), id))?;

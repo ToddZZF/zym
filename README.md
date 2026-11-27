@@ -76,7 +76,7 @@ Zym 的核心数学内核（Phase 1–6）已全部完工，覆盖表达式规�
 
 ### 3.1 11 库全景横评汇总（7 大领域，37 测试族，820 对）
 
-详细数据见 `docs/compare/benchmark-2026-11-25-full-landscape.md`（比值 = `zym / ref`，`< 1.0` 表示 Zym 更快；参考库均为单线程运行，`zym-1t` 为公平单核对比）：
+详细数据见 `docs/compare/benchmark-2026-11-25-full-landscape.md`（比值 = `zym / ref`，`< 1.0` 表示 Zym 更快；参考库均为单线程运行，`zym-1t` 为公平单核对比；gmpy2 行已按 2026-11-27 的 malachite-nz 0.15 升级重新测量）：
 
 | 参考库 | 交集对数 | `zym-1t` 几何平均 | `zym-16t` 几何平均 | `1t` 胜场 | 备注 |
 | --- | --- | --- | --- | --- | --- |
@@ -90,11 +90,13 @@ Zym 的核心数学内核（Phase 1–6）已全部完工，覆盖表达式规�
 | GinacSym 1.0.7 | 42 | **0.060×** | **0.047×** | 39/42 | 跨领域领先约 16× |
 | msolve 0.11.0 | 8 | **0.026×** (净 **0.054×**) | **0.026×** | 7/8 | 扣除 1.72 ms CLI 启动地板后仍大幅领先 |
 | SymPy 1.14.0 | 96 | **0.012×** | **0.011×** | 89/96 | 跨领域领先约 83×；覆盖最广，兼作主要语义对照 |
-| gmpy2 2.3.2 | 3 | 1.699× | 1.357× | 0/3 | 仅 3 项大整数乘法（纯 Rust `malachite` vs GMP 汇编） |
+| gmpy2 2.3.2 | 3 | **0.913×** | **0.908×** | 1/3 | malachite 0.15 SIMD FFT；131 Kbit 0.54×，16 Kbit 1.29×（见 `docs/compare/benchmark-2026-11-27-malachite-015.md`） |
 
 ### 3.2 最新优化与多核扩展亮点（`p5d3` & `p5d4`）
 
-全景横评后的两轮定向优化（`docs/compare/benchmark-2026-11-25-p5d3.md`、`docs/compare/benchmark-2026-11-26-p5d4.md`）：
+全景横评后的三轮定向优化（`docs/compare/benchmark-2026-11-25-p5d3.md`、`docs/compare/benchmark-2026-11-26-p5d4.md`、`docs/compare/benchmark-2026-11-27-malachite-015.md`）：
+
+* **大整数乘法 (`bigint_mul`)**：`malachite-nz` 0.4.22 → 0.15.0（`wide` SIMD + lazy reduction），1t 131 Kbit **`0.095 ms`**（gmpy2 `0.177 ms` 的 **`0.54×`**，反超 1.86×）；1t 三项几何均值 **`1.699× → 0.913×`**，16 Kbit 也压到 **`1.29×`**。
 
 * **批量符号化简 (`simplify_fast_10k`)**：1t `28.17 ms` → 16t **`5.81 ms`**（4.85× 多核加速，对比 Symbolica `0.061×`、Alkahest `0.084×`）。
 * **大矩阵精确行列式 (`det_z`)**：16t 在 `n = 48 / 64 / 96 / 128` 全面反超 FLINT；`n = 128` 达 **`3.03 ms`**（7.07× 多核加速，对比 FLINT `0.612×`、GIAC `0.602×`）。
@@ -238,7 +240,9 @@ zym/
 ├── benches/                   # P0–P5D 阶段微基准
 ├── examples/                  # 可运行示例
 │   ├── cross_bench.rs         # 统一跨库对拍入口（Rust）
-│   └── zym_python_demo.py     # `import zym` 端到端示例：符号/电路/零拷贝求值/参数扫描
+│   └── python/                # uv 项目：`uv sync` 自动构建 zym 并安装 numpy/sympy
+│       ├── zym_python_demo.py # `import zym` 端到端示例：符号/电路/零拷贝求值/参数扫描
+│       └── zym_vs_sympy_demo.py # `sympy_compat` 与 SymPy 同进程并排对比：输出/等价性/耗时
 ├── benchmarks/compare/        # 跨库 harness、校验脚本、门禁与历史结果
 └── docs/
     ├── design.md

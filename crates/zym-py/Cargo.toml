@@ -8,9 +8,10 @@ description = "Zym Python bindings: SymPy-ergonomic symbolic/circuit APIs with l
 publish = false
 
 [lib]
-# `import zym` loads this cdylib; the `rlib` keeps `cargo test` able to link the
-# crate (and its `buffer_check` unit tests) without a Python build backend.
-name = "zym"
+# Maturin builds this cdylib as the private `zym._zym` extension; the `rlib`
+# keeps `cargo test` able to link the crate (and its `buffer_check` unit tests)
+# without a Python build backend.
+name = "_zym"
 crate-type = ["cdylib", "rlib"]
 
 [features]

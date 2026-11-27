@@ -5,10 +5,9 @@
 //! the transform tables). This module re-exports them next to the FFT router
 //! and keeps the prime table in `primes.rs` verified against the shared one.
 //!
-//! The multiplier is not wired into `BigVal::mul`: the r6 A/B measured the
-//! 50-bit f64 NTT 1.7-2.6x slower than malachite-nz at 16 kbit-1 Mbit on this
-//! host, so the exact fallback stays authoritative (see
-//! `docs/compare/benchmark-2026-11-20-r6.md`, Exp 5).
+//! The multiplier is not wired into `BigVal::mul`: with malachite-nz 0.15 the
+//! 50-bit f64 NTT is ~4-6x slower at 16 kbit-1 Mbit on this host, so the exact
+//! fallback stays authoritative.
 
 use zym_core::{Arena, Coeff8};
 

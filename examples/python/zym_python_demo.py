@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """End-to-end tour of the Zym Python bindings (`import zym`).
 
-Run it from the repository root after building the extension:
+Run it through the uv project in this directory (the first `uv sync` builds
+`zym` from `crates/zym-py` and installs NumPy):
 
-    source ~/zym-py-venv/bin/activate          # or any venv with numpy
-    maturin develop --release -m crates/zym-py/Cargo.toml
-    python examples/zym_python_demo.py
+    cd examples/python
+    uv sync
+    uv run zym_python_demo.py
+
+Alternatively install the wheel yourself and run `python zym_python_demo.py`.
 
 The script is self-checking: every step asserts its result, so a silent
 behavioural regression turns into a failed example rather than a nice log.

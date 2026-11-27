@@ -3,3 +3,6 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 *.so
+dist/
+*.whl
+python/zym/_zym*.so

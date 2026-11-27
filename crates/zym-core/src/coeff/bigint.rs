@@ -36,11 +36,11 @@ fn gcd_natural(a: &Natural, b: &Natural) -> Natural {
     a.gcd(b)
 }
 
-/// Limb thresholds for the one-level Karatsuba split. Malachite switches to
-/// its single-threaded FFT at 1500 limbs; splitting a large product at half its
-/// length puts each sub-product on the Toom path, and the three independent
-/// products can run on the zym-core pool.
-const KARATSUBA_MIN_LIMBS: usize = 1024;
+/// Limb thresholds for the one-level Karatsuba split. Malachite 0.15's
+/// SIMD/lazy-reduction FFT beats three half-size Toom products below 4096
+/// limbs, and the split only pays off when the pool has at least three
+/// workers; the single-thread path always calls malachite directly.
+const KARATSUBA_MIN_LIMBS: usize = 4096;
 const KARATSUBA_MAX_LIMBS: usize = 8192;
 const KARATSUBA_MAX_IMBALANCE: usize = 2;
 
@@ -48,7 +48,10 @@ fn mul_integer(a: &Integer, b: &Integer) -> Integer {
     let la = (a.unsigned_abs_ref().significant_bits() as usize).div_ceil(64);
     let lb = (b.unsigned_abs_ref().significant_bits() as usize).div_ceil(64);
     let (min, max) = (la.min(lb), la.max(lb));
-    if min < KARATSUBA_MIN_LIMBS || max > KARATSUBA_MAX_LIMBS || max > KARATSUBA_MAX_IMBALANCE * min
+    if min < KARATSUBA_MIN_LIMBS
+        || max > KARATSUBA_MAX_LIMBS
+        || max > KARATSUBA_MAX_IMBALANCE * min
+        || crate::parallel::worker_count() < 3
     {
         return a * b;
     }
@@ -213,9 +216,8 @@ impl BigVal {
     /// GCD; mixed/rational products fall back to canonicalisation.
     pub fn mul_ref(&self, other: &Self) -> Self {
         // The fused radix-4 50-bit f64 NTT (`coeff::sd_ntt`) is A/B-tested
-        // here: it improved from 843 to 584 us at 131072 bits but malachite-nz
-        // still wins (434-449 us), so the exact fallback stays authoritative
-        // (see `docs/compare/benchmark-2026-11-20-r6.md`, Exp 5).
+        // here: it needs ~0.60 ms at 131072 bits, while malachite-nz 0.15's
+        // SIMD FFT needs ~0.10 ms, so the exact fallback stays authoritative.
         if self.den == 1 && other.den == 1 {
             return Self::from_integer(mul_integer(&self.num, &other.num));
         }

@@ -92,7 +92,7 @@ harness = false
 version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-rust-version = "1.75"
+rust-version = "1.100"
 
 [workspace.dependencies]
 bytemuck = { version = "1.18", features = ["derive"] }
@@ -101,8 +101,8 @@ foldhash = "0.1"
 smallvec = { version = "1.13", features = ["const_generics", "union"] }
 parking_lot = "0.12"
 rayon = "1.10"
-malachite-nz = "0.4"
-malachite-base = "0.4"
+malachite-nz = "0.15"
+malachite-base = "0.15"
 criterion = "0.5"
 wgpu = "0.20"
 wide = "0.7"

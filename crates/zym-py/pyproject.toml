@@ -17,5 +17,8 @@ test = ["pytest", "numpy", "sympy"]
 [tool.maturin]
 # The ONLY place `extension-module` is enabled.
 features = ["extension-module"]
-module-name = "zym"
+# Mixed Rust/Python package: `python/zym/` is the public package and this
+# crate builds the private `zym._zym` extension module.
+python-source = "python"
+module-name = "zym._zym"
 manifest-path = "Cargo.toml"

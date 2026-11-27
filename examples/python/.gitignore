@@ -1,0 +1,4 @@
+# uv environment and local build artefacts
+.venv/
+dist/
+__pycache__/

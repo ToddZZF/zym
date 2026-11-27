@@ -15,11 +15,13 @@ use std::sync::Arc;
 
 use malachite_nz::integer::Integer;
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyDict, PyInt};
-use zym_core::{Arena, BigVal, Coeff8, ExprId, Op, RegionKind, SymbolId};
+use pyo3::types::{PyAny, PyComplex, PyDict, PyFloat, PyInt, PyString, PyTuple};
+use zym_core::{
+    Arena, BigVal, Coeff8, ConstId, ExprId, ExtKind, FunKind, Op, RegionKind, SymbolId,
+};
 
 use crate::context::{Context, CtxState};
-use crate::error::{runtime, type_err, value};
+use crate::error::{from_jit, runtime, type_err, value};
 
 /// A symbolic expression bound to its [`Context`].
 #[pyclass(name = "Expr", frozen, module = "zym", skip_from_py_object)]
@@ -528,20 +530,26 @@ impl PyExpr {
         self.rewrite(py, move |a, id| zym_rules::nsimplify(a, id, tol))
     }
 
-    /// `subs({x: 1, y: z + 1})` — simultaneous substitution.
-    fn subs(&self, py: Python<'_>, mapping: &Bound<'_, PyDict>) -> PyResult<PyExpr> {
+    /// Substitutes variables, accepting every SymPy spelling:
+    ///
+    /// * `subs({x: 1, y: z + 1})`
+    /// * `subs(x, 1)`
+    /// * `subs([(x, 1), (y, 2)])`
+    /// * `subs([x, y], [1, 2])` (simultaneous)
+    /// * `subs(x=1)` keyword form
+    #[pyo3(signature = (*args, **kwargs))]
+    fn subs(
+        &self,
+        py: Python<'_>,
+        args: &Bound<'_, PyTuple>,
+        kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<PyExpr> {
         let state = Arc::clone(&self.ctx);
         let worker = Arc::clone(&state);
         let id = self.id;
         let pairs = {
             let arena = self.ctx.read()?;
-            let mut pairs = Vec::with_capacity(mapping.len());
-            for (k, v) in mapping.iter() {
-                let sym = coerce_symbol(&arena, &self.ctx, &k)?;
-                let val = coerce(&arena, &self.ctx, &v)?;
-                pairs.push((sym, val));
-            }
-            pairs
+            parse_subs_pairs(&arena, &self.ctx, args, kwargs)?
         };
         let out = py.detach(move || -> PyResult<ExprId> {
             let arena = worker.read()?;
@@ -736,6 +744,452 @@ impl PyExpr {
             Ok(pyo3::types::PyTuple::new(py, items)?.into_any().unbind())
         })
     }
+
+    /// Canonical tag of this node kind: `"Zero"`, `"Int"`, `"Rat"`, `"Sym"`,
+    /// `"Add"`, `"Mul"`, `"Pow"`, `"Fun"`, `"Parallel"`, `"Const"`,
+    /// `"Relation"`, `"Integral"`, `"Limit"`, `"Sum"`, `"Product"`, `"Order"`,
+    /// `"Float"`, ...
+    #[getter]
+    fn op_kind(&self) -> PyResult<&'static str> {
+        let arena = self.ctx.read()?;
+        Ok(op_kind_tag(&arena, self.id))
+    }
+
+    /// Direct child expressions in canonical order (`()` for atoms).
+    #[getter]
+    fn args(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let arena = self.ctx.read()?;
+        let children = arena.children_of(self.id);
+        let mut items = Vec::with_capacity(children.len());
+        for &child in children {
+            items.push(
+                Bound::new(py, PyExpr::new(Arc::clone(&self.ctx), child))?
+                    .into_any()
+                    .unbind(),
+            );
+        }
+        Ok(PyTuple::new(py, items)?.into_any().unbind())
+    }
+
+    /// Reconstructor of this node, mirroring SymPy's `Basic.func`.
+    ///
+    /// For every node with a public constructor this is the constructor object
+    /// itself (`Add`, `Mul`, `Pow`, `Symbol`, `Integer`, `Rational`, `Float`,
+    /// `sin`, ..., `parallel`, `Eq`), so `expr.func(*expr.args) == expr`.
+    /// Custom functions and constants return a bound partial of
+    /// `custom_fun` / `_const_from_id`; inert nodes without a constructor
+    /// return their `op_kind` tag.
+    #[getter]
+    fn func(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let arena = self.ctx.read()?;
+        let simple: Option<&'static str> = match arena.op(self.id) {
+            Op::Add => Some("Add"),
+            Op::Mul => Some("Mul"),
+            Op::Pow => Some("Pow"),
+            Op::Sym => Some("Symbol"),
+            Op::Zero | Op::Int => Some("Integer"),
+            Op::Rat => Some("Rational"),
+            Op::Fun => arena.fun_kind(self.id).map(fun_kind_name),
+            Op::Ext => match arena.ext_of(self.id).map(|e| e.kind) {
+                Some(ExtKind::Parallel) => Some("Parallel"),
+                Some(ExtKind::Relation) => Some("Eq"),
+                Some(ExtKind::Float) => Some("Float"),
+                _ => None,
+            },
+        };
+        if let Some(name) = simple {
+            drop(arena);
+            return Ok(py.import("zym.sympy_compat")?.getattr(name)?.unbind());
+        }
+        if let Some(sym) = arena.fun_custom_symbol(self.id) {
+            let name = arena.symbols.name(sym).to_string();
+            drop(arena);
+            let ctor = py.import("zym.sympy_compat")?.getattr("Function")?;
+            return Ok(ctor.call1((name,))?.unbind());
+        }
+        if let Some(ext) = arena.ext_of(self.id) {
+            if ext.kind == ExtKind::Const {
+                let cid = ext.sub;
+                drop(arena);
+                let ctor = py.import("zym.sympy_compat")?.getattr("_const_from_id")?;
+                let partial = py
+                    .import("functools")?
+                    .getattr("partial")?
+                    .call1((ctor, cid))?;
+                return Ok(partial.unbind());
+            }
+        }
+        let tag = op_kind_tag(&arena, self.id);
+        drop(arena);
+        Ok(PyString::new(py, tag).into_any().unbind())
+    }
+
+    /// Symbol / function / constant name (`None` for other node kinds).
+    #[getter]
+    fn name(&self) -> PyResult<Option<String>> {
+        let arena = self.ctx.read()?;
+        Ok(node_name(&arena, self.id))
+    }
+
+    /// Numerator of an exact leaf (`Integer(3).p == 3`), else `None`.
+    #[getter]
+    fn p(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        let arena = self.ctx.read()?;
+        let Some(coeff) = arena.coeff_of(self.id) else {
+            return Ok(None);
+        };
+        let (num, _) = coeff_parts(&arena, coeff);
+        drop(arena);
+        Ok(Some(py_int_from_text(py, &num)?))
+    }
+
+    /// Denominator of an exact leaf (`Rational(3, 2).q == 2`), else `None`.
+    #[getter]
+    fn q(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        let arena = self.ctx.read()?;
+        let Some(coeff) = arena.coeff_of(self.id) else {
+            return Ok(None);
+        };
+        let (_, den) = coeff_parts(&arena, coeff);
+        drop(arena);
+        Ok(Some(py_int_from_text(py, &den)?))
+    }
+
+    /// Decimal digits of an exact integer leaf (`O(1)` bridge getter).
+    fn as_int_str(&self) -> PyResult<String> {
+        let arena = self.ctx.read()?;
+        if arena.op(self.id) != Op::Int {
+            return Err(type_err("as_int_str() needs an integer leaf"));
+        }
+        let coeff = arena
+            .coeff_of(self.id)
+            .ok_or_else(|| type_err("as_int_str() needs an integer leaf"))?;
+        Ok(coeff_parts(&arena, coeff).0)
+    }
+
+    /// `(numerator, denominator)` decimal strings of an exact leaf.
+    fn as_rat_strs(&self) -> PyResult<(String, String)> {
+        let arena = self.ctx.read()?;
+        let op = arena.op(self.id);
+        if op != Op::Int && op != Op::Rat {
+            return Err(type_err(
+                "as_rat_strs() needs an exact integer/rational leaf",
+            ));
+        }
+        let coeff = arena
+            .coeff_of(self.id)
+            .ok_or_else(|| type_err("as_rat_strs() needs an exact leaf"))?;
+        Ok(coeff_parts(&arena, coeff))
+    }
+
+    /// Value of an `f64` leaf.
+    fn as_float(&self) -> PyResult<f64> {
+        let arena = self.ctx.read()?;
+        let ext = arena
+            .ext_of(self.id)
+            .filter(|e| e.kind == ExtKind::Float)
+            .ok_or_else(|| type_err("as_float() needs a float leaf"))?;
+        Ok(f64::from_bits(ext.aux_u64()))
+    }
+
+    /// Symbol name of a `Sym` leaf.
+    fn sym_name(&self) -> PyResult<String> {
+        let arena = self.ctx.read()?;
+        if arena.op(self.id) != Op::Sym {
+            return Err(type_err("sym_name() needs a symbol leaf"));
+        }
+        Ok(arena
+            .symbols
+            .name(SymbolId(arena.node(self.id).payload))
+            .to_string())
+    }
+
+    /// Builtin (lower-case) or custom function name of a `Fun` node.
+    fn fun_name(&self) -> PyResult<String> {
+        let arena = self.ctx.read()?;
+        if arena.op(self.id) != Op::Fun {
+            return Err(type_err("fun_name() needs a function node"));
+        }
+        match arena.fun_kind(self.id) {
+            Some(kind) => Ok(fun_kind_name(kind).to_string()),
+            None => arena
+                .fun_custom_symbol(self.id)
+                .map(|sym| arena.symbols.name(sym).to_string())
+                .ok_or_else(|| type_err("custom function node has no name")),
+        }
+    }
+
+    /// Display name of a constant leaf (`"pi"`, `"E"`, `"oo"`, ...).
+    fn const_name(&self) -> PyResult<String> {
+        let arena = self.ctx.read()?;
+        arena
+            .const_id(self.id)
+            .map(|cid| const_id_name(cid).to_string())
+            .ok_or_else(|| type_err("const_name() needs a constant leaf"))
+    }
+
+    /// Direction of an inert `Limit` node (`"+-"`, `"+"`, `"-"`), else `None`.
+    #[getter]
+    fn limit_dir(&self) -> PyResult<Option<&'static str>> {
+        let arena = self.ctx.read()?;
+        Ok(arena.ext_of(self.id).and_then(|ext| {
+            if ext.kind != ExtKind::Limit {
+                return None;
+            }
+            Some(match ext.sub {
+                1 => "+",
+                2 => "-",
+                _ => "+-",
+            })
+        }))
+    }
+
+    /// `True` for an `Add` node.
+    #[getter(is_Add)]
+    fn is_add(&self) -> PyResult<bool> {
+        let arena = self.ctx.read()?;
+        Ok(arena.op(self.id) == Op::Add)
+    }
+
+    /// `True` for a `Mul` node.
+    #[getter(is_Mul)]
+    fn is_mul(&self) -> PyResult<bool> {
+        let arena = self.ctx.read()?;
+        Ok(arena.op(self.id) == Op::Mul)
+    }
+
+    /// `True` for a `Pow` node.
+    #[getter(is_Pow)]
+    fn is_pow(&self) -> PyResult<bool> {
+        let arena = self.ctx.read()?;
+        Ok(arena.op(self.id) == Op::Pow)
+    }
+
+    /// `True` for a symbol leaf.
+    #[getter(is_Symbol)]
+    fn is_symbol(&self) -> PyResult<bool> {
+        let arena = self.ctx.read()?;
+        Ok(arena.op(self.id) == Op::Sym)
+    }
+
+    /// `True` for an exact integer leaf.
+    #[getter(is_Integer)]
+    fn is_integer(&self) -> PyResult<bool> {
+        let arena = self.ctx.read()?;
+        Ok(arena.op(self.id) == Op::Int)
+    }
+
+    /// `True` for an exact rational leaf.
+    #[getter(is_Rational)]
+    fn is_rational(&self) -> PyResult<bool> {
+        let arena = self.ctx.read()?;
+        Ok(arena.op(self.id) == Op::Rat)
+    }
+
+    /// `True` for an `f64` leaf.
+    #[getter(is_Float)]
+    fn is_float(&self) -> PyResult<bool> {
+        let arena = self.ctx.read()?;
+        Ok(arena.ext_of(self.id).map(|e| e.kind) == Some(ExtKind::Float))
+    }
+
+    /// `True` for integer/rational/float leaves.
+    #[getter(is_Number)]
+    fn is_number(&self) -> PyResult<bool> {
+        let arena = self.ctx.read()?;
+        let op = arena.op(self.id);
+        Ok(op == Op::Int
+            || op == Op::Rat
+            || arena.ext_of(self.id).map(|e| e.kind) == Some(ExtKind::Float))
+    }
+
+    /// `True` when the expression has no free symbols.
+    #[getter(is_number)]
+    fn is_number_expr(&self) -> PyResult<bool> {
+        let arena = self.ctx.read()?;
+        Ok(zym_rules::free_symbols(&arena, self.id).is_empty())
+    }
+
+    /// `True` for a builtin or custom function call.
+    #[getter(is_Function)]
+    fn is_function(&self) -> PyResult<bool> {
+        let arena = self.ctx.read()?;
+        Ok(arena.op(self.id) == Op::Fun)
+    }
+
+    /// `True` for leaves with no children (numbers, symbols, constants).
+    #[getter(is_Atom)]
+    fn is_atom(&self) -> PyResult<bool> {
+        let arena = self.ctx.read()?;
+        Ok(arena.children_of(self.id).is_empty()
+            && (arena.op(self.id).is_leaf()
+                || matches!(
+                    arena.ext_of(self.id).map(|e| e.kind),
+                    Some(ExtKind::Float) | Some(ExtKind::Const)
+                )))
+    }
+
+    /// `True` for a mathematical constant leaf.
+    #[getter(is_Constant)]
+    fn is_constant(&self) -> PyResult<bool> {
+        let arena = self.ctx.read()?;
+        Ok(arena.ext_of(self.id).map(|e| e.kind) == Some(ExtKind::Const))
+    }
+
+    /// `True` for any relation node.
+    #[getter(is_Relational)]
+    fn is_relational(&self) -> PyResult<bool> {
+        let arena = self.ctx.read()?;
+        Ok(arena.ext_of(self.id).map(|e| e.kind) == Some(ExtKind::Relation))
+    }
+
+    /// `True` for an equality (`Eq`) relation.
+    #[getter(is_Equality)]
+    fn is_equality(&self) -> PyResult<bool> {
+        let arena = self.ctx.read()?;
+        Ok(arena
+            .ext_of(self.id)
+            .map(|e| e.kind == ExtKind::Relation && e.sub == zym_core::RelOp::Eq as u16)
+            .unwrap_or(false))
+    }
+
+    /// `True` for an inert `Integral` node.
+    #[getter(is_Integral)]
+    fn is_integral(&self) -> PyResult<bool> {
+        let arena = self.ctx.read()?;
+        Ok(arena.ext_of(self.id).map(|e| e.kind) == Some(ExtKind::Integral))
+    }
+
+    /// `True` for an inert `Limit` node.
+    #[getter(is_Limit)]
+    fn is_limit(&self) -> PyResult<bool> {
+        let arena = self.ctx.read()?;
+        Ok(arena.ext_of(self.id).map(|e| e.kind) == Some(ExtKind::Limit))
+    }
+
+    /// `True` for an inert `Sum` node.
+    #[getter(is_Sum)]
+    fn is_sum(&self) -> PyResult<bool> {
+        let arena = self.ctx.read()?;
+        Ok(arena.ext_of(self.id).map(|e| e.kind) == Some(ExtKind::Sum))
+    }
+
+    /// `True` for an inert `Product` node.
+    #[getter(is_Product)]
+    fn is_product(&self) -> PyResult<bool> {
+        let arena = self.ctx.read()?;
+        Ok(arena.ext_of(self.id).map(|e| e.kind) == Some(ExtKind::Product))
+    }
+
+    /// `True` for an `Order` node.
+    #[getter(is_Order)]
+    fn is_order(&self) -> PyResult<bool> {
+        let arena = self.ctx.read()?;
+        Ok(arena.ext_of(self.id).map(|e| e.kind) == Some(ExtKind::Order))
+    }
+
+    /// `True` for a `Parallel` (circuit) node.
+    #[getter(is_Parallel)]
+    fn is_parallel(&self) -> PyResult<bool> {
+        let arena = self.ctx.read()?;
+        Ok(arena.ext_of(self.id).map(|e| e.kind) == Some(ExtKind::Parallel))
+    }
+
+    /// `True` for the canonical zero node.
+    #[getter(is_Zero)]
+    fn is_zero(&self) -> PyResult<bool> {
+        let arena = self.ctx.read()?;
+        Ok(arena.op(self.id) == Op::Zero)
+    }
+
+    /// Splits into `(numerator, denominator)`.
+    fn as_numer_denom(&self) -> PyResult<(PyExpr, PyExpr)> {
+        let arena = self.ctx.read()?;
+        let (num, den) = split_num_den(&arena, self.id);
+        Ok((
+            PyExpr::new(Arc::clone(&self.ctx), num),
+            PyExpr::new(Arc::clone(&self.ctx), den),
+        ))
+    }
+
+    /// Numerically evaluates a ground expression.
+    ///
+    /// Returns a Python `float` (real) or `complex` value. When free symbols
+    /// remain after the optional `subs` mapping the expression is returned
+    /// unchanged, mirroring SymPy. `n` is the requested decimal digits; the
+    /// engine evaluates in `f64`, so it is accepted for API compatibility.
+    #[pyo3(signature = (subs=None))]
+    fn evalf(&self, py: Python<'_>, subs: Option<&Bound<'_, PyAny>>) -> PyResult<Py<PyAny>> {
+        let target = match subs {
+            Some(obj) if !obj.is_none() => self.subs_from_object(py, obj)?,
+            _ => PyExpr::new(Arc::clone(&self.ctx), self.id),
+        };
+        match target.numeric_value()? {
+            Some((re, im)) if im == 0.0 => Ok(PyFloat::new(py, re).into_any().unbind()),
+            Some((re, im)) => Ok(PyComplex::from_doubles(py, re, im).into_any().unbind()),
+            None => Ok(Bound::new(py, target)?.into_any().unbind()),
+        }
+    }
+
+    /// Converts this expression to a SymPy object.
+    ///
+    /// Imports `sympy` lazily (only when called); `import zym` never does.
+    /// With `expand_parallel=True` (default) a circuit `Parallel` node becomes
+    /// the exact rational impedance; with `False` it becomes
+    /// `sympy.Function("Parallel")(...)`.
+    #[pyo3(signature = (expand_parallel=true))]
+    fn to_sympy(&self, py: Python<'_>, expand_parallel: bool) -> PyResult<Py<PyAny>> {
+        let bridge = py.import("zym.sympy_bridge")?;
+        let me = Bound::new(py, PyExpr::new(Arc::clone(&self.ctx), self.id))?;
+        Ok(bridge
+            .getattr("to_sympy")?
+            .call1((me, expand_parallel))?
+            .unbind())
+    }
+
+    /// `float(expr)` for a ground real expression.
+    fn __float__(&self) -> PyResult<f64> {
+        match self.numeric_value()? {
+            Some((re, im)) => {
+                if im != 0.0 {
+                    return Err(value("float() of a complex-valued expression"));
+                }
+                Ok(re)
+            }
+            None => Err(value("float() needs a numeric expression")),
+        }
+    }
+
+    /// `complex(expr)` for a ground expression.
+    fn __complex__(&self, py: Python<'_>) -> PyResult<Py<PyComplex>> {
+        match self.numeric_value()? {
+            Some((re, im)) => Ok(PyComplex::from_doubles(py, re, im).unbind()),
+            None => Err(value("complex() needs a numeric expression")),
+        }
+    }
+
+    /// `int(expr)` for an exact integer leaf.
+    fn __int__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let arena = self.ctx.read()?;
+        if arena.op(self.id) != Op::Int {
+            return Err(type_err("int() needs an integer expression"));
+        }
+        let coeff = arena
+            .coeff_of(self.id)
+            .ok_or_else(|| value("int() needs an integer expression"))?;
+        let (num, _) = coeff_parts(&arena, coeff);
+        drop(arena);
+        py_int_from_text(py, &num)
+    }
+
+    /// `abs(expr)` builds the symbolic `Abs` node.
+    fn __abs__(&self) -> PyResult<PyExpr> {
+        let arena = self.ctx.read()?;
+        Ok(PyExpr::new(
+            Arc::clone(&self.ctx),
+            arena.fun(RegionKind::Base, FunKind::Abs, &[self.id]),
+        ))
+    }
 }
 
 fn format_order(canonical: bool) -> zym_syntax::DisplayOrder {
@@ -819,4 +1273,314 @@ pub fn parallel(args: &Bound<'_, pyo3::types::PyTuple>) -> PyResult<PyExpr> {
     let id = arena.parallel(RegionKind::Base, &ids);
     drop(arena);
     Ok(PyExpr::new(ctx, id))
+}
+
+// ----------------------------------------------------------------------
+// Read-only AST introspection, numeric evaluation and the SymPy hook
+// ----------------------------------------------------------------------
+
+/// Lower-case name of a builtin function node (`sin`, `sqrt`, `Abs`, ...).
+pub(crate) fn fun_kind_name(kind: FunKind) -> &'static str {
+    match kind {
+        FunKind::Sin => "sin",
+        FunKind::Cos => "cos",
+        FunKind::Tan => "tan",
+        FunKind::Cot => "cot",
+        FunKind::Sec => "sec",
+        FunKind::Csc => "csc",
+        FunKind::Exp => "exp",
+        FunKind::Log => "log",
+        FunKind::Sqrt => "sqrt",
+        FunKind::Abs => "Abs",
+        FunKind::Sinh => "sinh",
+        FunKind::Cosh => "cosh",
+        FunKind::Tanh => "tanh",
+        FunKind::Asin => "asin",
+        FunKind::Atan => "atan",
+    }
+}
+
+/// Display name of a mathematical constant leaf.
+pub(crate) fn const_id_name(id: ConstId) -> &'static str {
+    match id {
+        ConstId::Pi => "pi",
+        ConstId::E => "E",
+        ConstId::I => "I",
+        ConstId::Infinity => "oo",
+        ConstId::NegInfinity => "-oo",
+        ConstId::NaN => "nan",
+        ConstId::EulerGamma => "EulerGamma",
+        ConstId::Catalan => "Catalan",
+        ConstId::GoldenRatio => "GoldenRatio",
+    }
+}
+
+/// Canonical tag of a node kind (`Expr.op_kind`).
+fn op_kind_tag(arena: &Arena, id: ExprId) -> &'static str {
+    match arena.op(id) {
+        Op::Zero => "Zero",
+        Op::Int => "Int",
+        Op::Rat => "Rat",
+        Op::Sym => "Sym",
+        Op::Add => "Add",
+        Op::Mul => "Mul",
+        Op::Pow => "Pow",
+        Op::Fun => "Fun",
+        Op::Ext => match arena.ext_of(id).map(|e| e.kind) {
+            Some(ExtKind::Relation) => "Relation",
+            Some(ExtKind::Logic) => "Logic",
+            Some(ExtKind::Set) => "Set",
+            Some(ExtKind::Piecewise) => "Piecewise",
+            Some(ExtKind::Integral) => "Integral",
+            Some(ExtKind::Limit) => "Limit",
+            Some(ExtKind::Sum) => "Sum",
+            Some(ExtKind::Product) => "Product",
+            Some(ExtKind::RootOf) => "RootOf",
+            Some(ExtKind::Complex) => "Complex",
+            Some(ExtKind::Float) => "Float",
+            Some(ExtKind::Const) => "Const",
+            Some(ExtKind::Special) => "Special",
+            Some(ExtKind::Order) => "Order",
+            Some(ExtKind::Parallel) => "Parallel",
+            None => "Ext",
+        },
+    }
+}
+
+/// Symbol / function / constant name of a node (`Expr.name`).
+fn node_name(arena: &Arena, id: ExprId) -> Option<String> {
+    match arena.op(id) {
+        Op::Sym => Some(
+            arena
+                .symbols
+                .name(SymbolId(arena.node(id).payload))
+                .to_string(),
+        ),
+        Op::Fun => match arena.fun_kind(id) {
+            Some(kind) => Some(fun_kind_name(kind).to_string()),
+            None => arena
+                .fun_custom_symbol(id)
+                .map(|sym| arena.symbols.name(sym).to_string()),
+        },
+        Op::Ext => match arena.const_id(id) {
+            Some(cid) => Some(const_id_name(cid).to_string()),
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+/// True when `exp` is a numeric leaf with a negative value.
+fn is_negative_exponent(arena: &Arena, exp: ExprId) -> bool {
+    arena
+        .coeff_of(exp)
+        .map(|c| c.is_negative(arena.big_for(RegionKind::Base)))
+        .unwrap_or(false)
+}
+
+/// Splits an expression into `(numerator, denominator)` without simplifying.
+///
+/// Only negative integer/rational powers of `Mul`/`Pow` nodes move down, which
+/// matches `as_numer_denom()` on a canonical rational expression while staying
+/// O(children) and allocation-free apart from the rebuilt products.
+fn split_num_den(arena: &Arena, id: ExprId) -> (ExprId, ExprId) {
+    let one = arena.int(RegionKind::Base, 1);
+    let mut num: Vec<ExprId> = Vec::new();
+    let mut den: Vec<ExprId> = Vec::new();
+    let push = |branch: ExprId, num: &mut Vec<ExprId>, den: &mut Vec<ExprId>| {
+        if arena.op(branch) == Op::Pow {
+            let args = arena.children_of(branch);
+            if args.len() == 2 && is_negative_exponent(arena, args[1]) {
+                let positive = arena.neg(RegionKind::Base, args[1]);
+                den.push(arena.pow(RegionKind::Base, args[0], positive));
+                return;
+            }
+        }
+        num.push(branch);
+    };
+    match arena.op(id) {
+        Op::Mul => {
+            for &child in arena.children_of(id) {
+                push(child, &mut num, &mut den);
+            }
+        }
+        Op::Rat => {
+            // `Rational(p, q).as_numer_denom() == (p, q)`.
+            if let Some(coeff) = arena.coeff_of(id) {
+                let (p, q) = coeff_parts(arena, coeff);
+                if let Ok(p) = p.parse::<i128>() {
+                    if let Ok(q) = q.parse::<i128>() {
+                        return (
+                            arena.int(RegionKind::Base, p as i64),
+                            arena.int(RegionKind::Base, q as i64),
+                        );
+                    }
+                }
+            }
+            push(id, &mut num, &mut den);
+        }
+        _ => push(id, &mut num, &mut den),
+    }
+    let numerator = match num.len() {
+        0 => one,
+        1 => num[0],
+        _ => arena.mul(RegionKind::Base, &num),
+    };
+    let denominator = match den.len() {
+        0 => one,
+        1 => den[0],
+        _ => arena.mul(RegionKind::Base, &den),
+    };
+    (numerator, denominator)
+}
+
+/// Extracts `(numerator, denominator)` decimal strings of an exact leaf.
+fn coeff_parts(arena: &Arena, c: Coeff8) -> (String, String) {
+    if let Some(v) = c.as_small_int() {
+        return (v.to_string(), "1".to_string());
+    }
+    if let Some((n, d)) = c.as_small_rat() {
+        return (n.to_string(), d.to_string());
+    }
+    let text = c.to_string_value(arena.big_of_coeff(c));
+    match text.split_once('/') {
+        Some((n, d)) => (n.to_string(), d.to_string()),
+        None => (text, "1".to_string()),
+    }
+}
+
+/// Builds a Python `int` from a decimal string (arbitrary precision).
+fn py_int_from_text(py: Python<'_>, text: &str) -> PyResult<Py<PyAny>> {
+    Ok(py
+        .import("builtins")?
+        .getattr("int")?
+        .call1((text,))?
+        .unbind())
+}
+
+/// True when `obj` should be treated as a single substitution target rather
+/// than a sequence of targets.
+fn is_scalar_target(obj: &Bound<'_, PyAny>) -> bool {
+    obj.cast::<PyExpr>().is_ok()
+        || obj.is_instance_of::<PyString>()
+        || obj.is_instance_of::<PyInt>()
+        || obj.is_instance_of::<PyFloat>()
+        || obj.is_none()
+}
+
+/// Parses every supported `subs` argument form into `(SymbolId, ExprId)` pairs.
+///
+/// Accepted, mirroring SymPy:
+/// * `subs({x: 1, y: z + 1})`
+/// * `subs(x, 1)`
+/// * `subs([(x, 1), (y, 2)])`
+/// * `subs([x, y], [1, 2])` (simultaneous)
+/// * `subs(x=1)` keyword form
+pub(crate) fn parse_subs_pairs(
+    arena: &Arena,
+    ctx: &Arc<CtxState>,
+    args: &Bound<'_, PyTuple>,
+    kwargs: Option<&Bound<'_, PyDict>>,
+) -> PyResult<Vec<(SymbolId, ExprId)>> {
+    let mut pairs: Vec<(SymbolId, ExprId)> = Vec::new();
+    if let Some(kwargs) = kwargs {
+        for (key, val) in kwargs.iter() {
+            let name: String = key.extract()?;
+            let sym = ctx.symbol(arena, &name)?;
+            pairs.push((sym, coerce(arena, ctx, &val)?));
+        }
+    }
+    let collect_pairs = |obj: &Bound<'_, PyAny>| -> PyResult<Vec<(SymbolId, ExprId)>> {
+        let mut out = Vec::new();
+        for item in obj.try_iter()? {
+            let item = item?;
+            let parts: Vec<Bound<'_, PyAny>> = item.try_iter()?.collect::<PyResult<_>>()?;
+            if parts.len() != 2 {
+                return Err(type_err("subs() pairs must contain exactly 2 items"));
+            }
+            out.push((
+                coerce_symbol(arena, ctx, &parts[0])?,
+                coerce(arena, ctx, &parts[1])?,
+            ));
+        }
+        Ok(out)
+    };
+    match args.len() {
+        0 => {}
+        1 => {
+            let obj = args.get_item(0)?;
+            if let Ok(dict) = obj.cast::<PyDict>() {
+                for (key, val) in dict.iter() {
+                    pairs.push((coerce_symbol(arena, ctx, &key)?, coerce(arena, ctx, &val)?));
+                }
+            } else if is_scalar_target(&obj) {
+                return Err(type_err(
+                    "subs() needs a mapping or an (old, new) pair, not a single value",
+                ));
+            } else {
+                pairs.extend(collect_pairs(&obj)?);
+            }
+        }
+        2 => {
+            let old = args.get_item(0)?;
+            let new = args.get_item(1)?;
+            if is_scalar_target(&old) || is_scalar_target(&new) {
+                pairs.push((coerce_symbol(arena, ctx, &old)?, coerce(arena, ctx, &new)?));
+            } else {
+                // Simultaneous `subs([x, y], [1, 2])`.
+                let olds: Vec<Bound<'_, PyAny>> = old.try_iter()?.collect::<PyResult<_>>()?;
+                let news: Vec<Bound<'_, PyAny>> = new.try_iter()?.collect::<PyResult<_>>()?;
+                if olds.len() != news.len() {
+                    return Err(value("subs() needs the same number of old and new values"));
+                }
+                for (o, n) in olds.iter().zip(news.iter()) {
+                    pairs.push((coerce_symbol(arena, ctx, o)?, coerce(arena, ctx, n)?));
+                }
+            }
+        }
+        _ => {
+            return Err(type_err(
+                "subs() takes a mapping, an (old, new) pair or a list of pairs",
+            ))
+        }
+    }
+    Ok(pairs)
+}
+
+impl PyExpr {
+    /// Applies a mapping / list-of-pairs substitution object (`evalf(subs=...)`).
+    fn subs_from_object(&self, py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
+        let args = PyTuple::new(py, [obj.clone()])?;
+        let state = Arc::clone(&self.ctx);
+        let worker = Arc::clone(&state);
+        let id = self.id;
+        let pairs = {
+            let arena = self.ctx.read()?;
+            parse_subs_pairs(&arena, &self.ctx, &args, None)?
+        };
+        let out = py.detach(move || -> PyResult<ExprId> {
+            let arena = worker.read()?;
+            Ok(zym_rules::subs(&arena, id, &pairs))
+        })?;
+        Ok(PyExpr::new(state, out))
+    }
+
+    /// Numeric `(re, im)` value of a ground expression, or `None` when free
+    /// symbols remain.
+    fn numeric_value(&self) -> PyResult<Option<(f64, f64)>> {
+        let arena = self.ctx.read()?;
+        if !zym_rules::free_symbols(&arena, self.id).is_empty() {
+            return Ok(None);
+        }
+        let program = zym_jit::compile_multi(&arena, &[self.id], &[], &[]).map_err(from_jit)?;
+        drop(arena);
+        let mut out = [[0.0f64; 2]; 1];
+        {
+            let mut cols: [&mut [[f64; 2]]; 1] = [&mut out];
+            program
+                .eval_multi_complex_aos_into(&[], &[], &mut cols)
+                .map_err(from_jit)?;
+        }
+        Ok(Some((out[0][0], out[0][1])))
+    }
 }

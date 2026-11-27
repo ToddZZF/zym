@@ -280,28 +280,7 @@ impl Context {
     #[pyo3(signature = (name, **kwargs))]
     fn symbol(&self, name: &str, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<PyExpr> {
         let bits = assumptions_from_kwargs(kwargs)?;
-        let arena = self.state.read()?;
-        // Apply this call's assumptions on top of the context's active ones.
-        let closed = Assumptions(bits.0 | self.state.active_assumptions().0)
-            .closed()
-            .map_err(|e| value(e.to_string()))?;
-        let id = match arena.symbols.lookup(name) {
-            Some(existing) => {
-                let have = SymbolAttributes::assumptions(arena.symbols.attrs(existing));
-                if have.contains(closed) {
-                    existing
-                } else {
-                    return Err(value(format!(
-                        "symbol `{name}` is already registered with assumptions {have:?}"
-                    )));
-                }
-            }
-            None => arena.symbols.intern_with_assumptions(name, closed),
-        };
-        Ok(PyExpr::new(
-            Arc::clone(&self.state),
-            arena.intern_sym(RegionKind::Base, id),
-        ))
+        self.symbol_with_bits(name, bits)
     }
 
     /// Parses infix text inside this context.
@@ -362,6 +341,35 @@ impl Context {
 }
 
 impl Context {
+    /// Registers `name` with `bits` merged into the context's active
+    /// assumptions, rejecting an incompatible already-registered symbol.
+    ///
+    /// Shared by `Context.symbol(**kwargs)` and the module-level `Symbol()`.
+    pub(crate) fn symbol_with_bits(&self, name: &str, bits: Assumptions) -> PyResult<PyExpr> {
+        let arena = self.state.read()?;
+        // Apply this call's assumptions on top of the context's active ones.
+        let closed = Assumptions(bits.0 | self.state.active_assumptions().0)
+            .closed()
+            .map_err(|e| value(e.to_string()))?;
+        let id = match arena.symbols.lookup(name) {
+            Some(existing) => {
+                let have = SymbolAttributes::assumptions(arena.symbols.attrs(existing));
+                if have.contains(closed) {
+                    existing
+                } else {
+                    return Err(value(format!(
+                        "symbol `{name}` is already registered with assumptions {have:?}"
+                    )));
+                }
+            }
+            None => arena.symbols.intern_with_assumptions(name, closed),
+        };
+        Ok(PyExpr::new(
+            Arc::clone(&self.state),
+            arena.intern_sym(RegionKind::Base, id),
+        ))
+    }
+
     /// Shared body of `Context.symbols` and the module-level `zym.symbols`.
     pub(crate) fn symbols_impl(&self, py: Python<'_>, names: &str) -> PyResult<Py<PyAny>> {
         let names = split_names(names);
