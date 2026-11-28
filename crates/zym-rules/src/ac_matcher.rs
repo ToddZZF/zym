@@ -812,10 +812,9 @@ fn rebuild_with_memo(
         Op::Fun => match arena.fun_kind(id) {
             Some(kind) => arena.intern_fun(region, kind, &new_children),
             None => match arena.fun_custom_symbol(id) {
-                Some(sym) => {
-                    // `children` stores `[ExprId(fun_sym), args...]`.
-                    arena.intern_custom_fun(region, sym, &new_children[1.min(new_children.len())..])
-                }
+                // `new_children` came from `children_of`, i.e. the logical
+                // `[args...]` view; physical storage adds the function symbol.
+                Some(sym) => arena.intern_custom_fun(region, sym, &new_children),
                 None => id,
             },
         },

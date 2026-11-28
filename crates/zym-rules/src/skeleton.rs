@@ -187,13 +187,10 @@ fn copy_view(arena: &Arena, expr: ExprId, mode: Mode) -> (ExprId, Vec<SymbolId>,
                 }
                 if op == Op::Fun {
                     if let Some(func) = arena.fun_custom_symbol(id) {
-                        // `children` stores `[ExprId(fun_sym), args...]`.
-                        let args = if mapped_children.is_empty() {
-                            &mapped_children[..]
-                        } else {
-                            &mapped_children[1..]
-                        };
-                        arena.intern_custom_fun(RegionKind::Base, func, args)
+                        // `mapped_children` is the logical `[args...]` view;
+                        // `intern_custom_fun` re-adds the function symbol to
+                        // the physical `[fun_sym_id, args...]` storage.
+                        arena.intern_custom_fun(RegionKind::Base, func, &mapped_children)
                     } else {
                         arena.intern_node(RegionKind::Base, Op::Fun, flags, &mapped_children)
                     }

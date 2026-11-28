@@ -1,7 +1,7 @@
 //! Phase 4.5: skeleton-cache reuse tests.
 
 use zym_core::{Arena, ExprId, FunKind, RegionKind, SymbolId};
-use zym_jit::{CompileOptions, CompiledExpr, SkeletonCache, WgslProfile};
+use zym_jit::{CompileOptions, CompiledExpr, JitError, SkeletonCache, WgslProfile};
 
 fn sym(arena: &Arena, name: &str) -> ExprId {
     let s: SymbolId = arena.symbol(name);
@@ -264,4 +264,31 @@ fn gpu_pipeline_cache_reuses_pipeline_for_isomorphic_skeletons() {
     gb.eval_f64(&ctx, &inputs, &mut [&mut ob]).expect("gpu b");
     assert!(oa.iter().all(|v| v.is_finite()));
     assert!(ob.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn custom_functions_fall_back_without_corrupting_arity() {
+    let arena = Arena::new(16);
+    let x = sym(&arena, "x");
+    let y = sym(&arena, "y");
+    let f: SymbolId = arena.symbol("f");
+    let g: SymbolId = arena.symbol("g");
+    let zero_arg = arena.intern_custom_fun(RegionKind::Base, f, &[]);
+    let one_arg = arena.intern_custom_fun(RegionKind::Base, f, &[x]);
+    let two_arg = arena.intern_custom_fun(RegionKind::Base, g, &[x, y]);
+
+    // The cache's quick plan deliberately rejects user functions; compilation
+    // then reports the unsupported head instead of caching a malformed
+    // skeleton. Arity must stay intact in the caller arena.
+    for (expr, arity) in [(zero_arg, 0), (one_arg, 1), (two_arg, 2)] {
+        let mut cache = SkeletonCache::new();
+        let err = cache
+            .compile(&arena, &[x, y], &[expr], CompileOptions::default())
+            .expect_err("custom function lowering must be rejected");
+        assert!(matches!(err, JitError::UnsupportedCustomFunction));
+        assert_eq!(cache.fallbacks(), 1);
+        assert_eq!(cache.cache_hits(), 0);
+        assert_eq!(cache.cache_misses(), 0);
+        assert_eq!(arena.children_of(expr).len(), arity);
+    }
 }

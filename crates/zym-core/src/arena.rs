@@ -928,6 +928,9 @@ impl Arena {
         self.children_of(id)
     }
 
+    /// Logical children of `id`. For a custom function this is `[args...]`
+    /// only; the leading function-symbol entry exists in physical storage but
+    /// is not part of the logical child view.
     #[inline(always)]
     pub fn children_of(&self, id: ExprId) -> &[ExprId] {
         let r = self.region_of(id);
@@ -1150,9 +1153,13 @@ impl Arena {
         self.intern_raw(kind, Op::Fun, fun_flags(f), LeafPayload::None, args, None)
     }
 
-    /// Interns a user-defined function. The function name is a symbol; the
-    /// node stores `[ExprId(fun_sym_id), args...]` behind `payload`, keeping
-    /// `Node8` at 8 bytes while allowing unlimited function names.
+    /// Interns a user-defined function. The function name is a symbol.
+    ///
+    /// Physical storage is `[ExprId(fun_sym_id), args...]` behind `payload`
+    /// (`Node8` stays 8 bytes and function names are unbounded), while the
+    /// logical [`Arena::children_of`] view for this node is `[args...]` only.
+    /// Callers rebuilding a custom function must therefore pass the logical
+    /// children directly; the constructor re-adds the function symbol.
     pub fn intern_custom_fun(&self, kind: RegionKind, func: SymbolId, args: &[ExprId]) -> ExprId {
         assert!(
             args.len() < WIDE_ARITY as usize,

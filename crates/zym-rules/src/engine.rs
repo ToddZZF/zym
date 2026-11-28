@@ -1169,10 +1169,10 @@ pub fn rebuild_node(arena: &Arena, region: RegionKind, id: ExprId, children: &[E
         Op::Fun => match arena.fun_kind(id) {
             Some(kind) => arena.intern_fun(region, kind, children),
             None => match arena.fun_custom_symbol(id) {
-                Some(sym) if !children.is_empty() => {
-                    arena.intern_custom_fun(region, sym, &children[1..])
-                }
-                _ => id,
+                // Physical storage is `[fun_sym_id, args...]`; `children`
+                // here is the logical view, which already excludes the symbol.
+                Some(sym) => arena.intern_custom_fun(region, sym, children),
+                None => id,
             },
         },
         Op::Ext => match arena.ext_of(id) {

@@ -1454,3 +1454,34 @@ fn formatting_round_trips() {
     assert_eq!(format!("{}", ctx.parse("x + 1").unwrap()), "x + 1");
     assert_eq!(format!("{:?}", ctx.int(1)), "Expr(1)");
 }
+
+#[test]
+fn custom_function_arguments_survive_simplification() {
+    let ctx = Context::new();
+
+    let expr = ctx.parse("g(sin(x)^2 + cos(x)^2, y)").unwrap();
+    assert_eq!(
+        expr.simplify(),
+        ctx.parse("g(1, y)").unwrap(),
+        "two-argument custom function lost or shifted an argument"
+    );
+    assert_eq!(
+        expr.simplify().to_infix(),
+        "g(1, y)",
+        "display form of the simplified custom function"
+    );
+
+    let nested = ctx.parse("f(g(sin(x)^2 + cos(x)^2, x + 0), y)").unwrap();
+    assert_eq!(
+        nested.simplify(),
+        ctx.parse("f(g(1, x), y)").unwrap(),
+        "nested custom functions lost or shifted an argument"
+    );
+
+    let zero_arg = ctx.parse("h()").unwrap();
+    assert_eq!(
+        zero_arg.simplify(),
+        zero_arg,
+        "zero-argument custom function did not survive simplify"
+    );
+}

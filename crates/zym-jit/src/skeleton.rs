@@ -556,12 +556,9 @@ fn build_composite(
     }
     if op == Op::Fun {
         if let Some(func) = arena.fun_custom_symbol(id) {
-            let args = if sk_children.is_empty() {
-                &sk_children[..]
-            } else {
-                &sk_children[1..]
-            };
-            return Some(arena.intern_custom_fun(RegionKind::Base, func, args));
+            // `sk_children` is the logical `[args...]` view; the physical
+            // layout `[fun_sym_id, args...]` is rebuilt by the constructor.
+            return Some(arena.intern_custom_fun(RegionKind::Base, func, &sk_children));
         }
     }
     Some(arena.intern_node(RegionKind::Base, op, arena.node(id).flags, &sk_children))
@@ -689,5 +686,56 @@ impl GpuPipelineCache {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod custom_fun_tests {
+    use super::*;
+
+    fn custom_fun_fixture() -> (Arena, ExprId, ExprId, ExprId, zym_core::SymbolId) {
+        let arena = Arena::new(8);
+        let x = arena.intern_sym(RegionKind::Base, arena.symbol("x"));
+        let y = arena.intern_sym(RegionKind::Base, arena.symbol("y"));
+        let g = arena.symbol("g");
+        let expr = arena.intern_custom_fun(RegionKind::Base, g, &[x, y]);
+        (arena, x, y, expr, g)
+    }
+
+    #[test]
+    fn build_plan_keeps_custom_function_arity() {
+        let (arena, x, y, expr, g) = custom_fun_fixture();
+        let plan = build_plan(&arena, &[x, y], &[expr]).expect("skeleton plan");
+        let skeleton = plan.output_placeholders[0];
+        assert_eq!(arena.op(skeleton), Op::Fun);
+        assert_eq!(arena.fun_custom_symbol(skeleton), Some(g));
+        assert_eq!(
+            arena.children_of(skeleton).len(),
+            2,
+            "skeleton build dropped or shifted a custom argument"
+        );
+        assert!(plan.values.is_empty());
+        assert!(plan.sentinels.is_empty());
+    }
+
+    #[test]
+    fn build_plan_keeps_unary_custom_function_argument() {
+        let (arena, x, _, _, g) = custom_fun_fixture();
+        let expr = arena.intern_custom_fun(RegionKind::Base, g, &[x]);
+        let plan = build_plan(&arena, &[x], &[expr]).expect("unary skeleton plan");
+        let skeleton = plan.output_placeholders[0];
+        assert_eq!(arena.op(skeleton), Op::Fun);
+        assert_eq!(arena.fun_custom_symbol(skeleton), Some(g));
+        assert_eq!(
+            arena.children_of(skeleton).len(),
+            1,
+            "unary skeleton build dropped the custom argument"
+        );
+    }
+
+    #[test]
+    fn quick_plan_rejects_custom_functions() {
+        let (arena, x, y, expr, _) = custom_fun_fixture();
+        assert!(quick_plan(&arena, &[x, y], &[expr]).is_none());
     }
 }

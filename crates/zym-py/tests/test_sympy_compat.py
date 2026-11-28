@@ -466,3 +466,34 @@ def test_lambdify_scalar_array_and_out():
 
     with pytest.raises(NotImplementedError):
         sp.lambdify([x], x, modules={"sin": math.sin})
+
+
+def test_custom_function_rewrites_preserve_arguments():
+    x, y = sp.symbols("cfr_x cfr_y")
+    f = sp.Function("cfr_f")
+    g = sp.Function("cfr_g")
+    h = sp.Function("cfr_h")
+    one = sp.Integer(1)
+
+    identity = sp.sin(x) ** 2 + sp.cos(x) ** 2
+
+    assert sp.simplify(f(identity)) == f(one)
+    assert sp.simplify(g(identity, y)) == g(one, y)
+    assert sp.simplify(h()) == h()
+    assert g(x, y).subs(x, 2) == g(sp.Integer(2), y)
+
+    nested = f(g(identity, x), y)
+    assert sp.simplify(nested) == f(g(one, x), y)
+
+
+def test_custom_function_bridge_round_trip_arity():
+    x, y = sp.symbols("cfb_x cfb_y")
+    f = sp.Function("cfb_f")
+    g = sp.Function("cfb_g")
+    h = sp.Function("cfb_h")
+
+    for expr in (h(), f(x), g(x, y)):
+        converted = zym.to_sympy(expr)
+        restored = zym.from_sympy(converted)
+        assert restored == expr
+        assert len(restored.args) == len(expr.args)

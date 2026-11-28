@@ -550,8 +550,10 @@ pub const fn fun_flags(kind: FunKind) -> u8 {
 }
 
 /// High-nibble escape value for user-defined functions. The node's child block
-/// is `[ExprId(fun_sym_id), args...]`; `Node8::arity` is the argument count and
-/// `payload` points at the function-symbol entry.
+/// is physically `[ExprId(fun_sym_id), args...]`; `Node8::arity` is the argument
+/// count and `payload` points at the function-symbol entry. The logical
+/// `Arena::children_of` view deliberately hides that entry and returns `args`
+/// only.
 pub const FUN_CUSTOM_ESCAPE: u8 = 0xF;
 
 #[inline(always)]
