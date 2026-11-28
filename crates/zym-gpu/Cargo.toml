@@ -11,7 +11,6 @@ bytemuck.workspace = true
 zym-core = { path = "../zym-core" }
 zym-poly = { path = "../zym-poly" }
 rayon.workspace = true
-wide.workspace = true
 
 # wgpu has no wasm32-unknown-unknown backend in this workspace configuration;
 # the CPU-emulated kernel paths (`simd_lu`) stay available everywhere.
