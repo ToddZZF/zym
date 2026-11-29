@@ -292,3 +292,163 @@ fn custom_functions_fall_back_without_corrupting_arity() {
         assert_eq!(arena.children_of(expr).len(), arity);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Audit batch 3: P0-9 patch order and P1-5 extension interning.
+// ---------------------------------------------------------------------------
+
+/// Same symbols for every call, so canonical `Add`/`Mul` storage ordering
+/// changes with the literal values (the P0-9 trigger).
+fn build_same_symbols(arena: &Arena, c: i64, d: i64) -> (Vec<ExprId>, Vec<ExprId>) {
+    let x = sym(arena, "x");
+    let y = sym(arena, "y");
+    let lhs = arena.mul(
+        RegionKind::Base,
+        &[int(arena, c), fun(arena, FunKind::Sin, x)],
+    );
+    let rhs = arena.mul(RegionKind::Base, &[int(arena, d), y]);
+    let expr = arena.add(RegionKind::Base, &[lhs, rhs]);
+    (vec![x, y], vec![expr])
+}
+
+/// `a * sin(x) + b * cos(y) + c * z`
+fn build_three(arena: &Arena, a: i64, b: i64, c: i64) -> (Vec<ExprId>, Vec<ExprId>) {
+    let x = sym(arena, "x");
+    let y = sym(arena, "y");
+    let z = sym(arena, "z");
+    let t1 = arena.mul(
+        RegionKind::Base,
+        &[int(arena, a), fun(arena, FunKind::Sin, x)],
+    );
+    let t2 = arena.mul(
+        RegionKind::Base,
+        &[int(arena, b), fun(arena, FunKind::Cos, y)],
+    );
+    let t3 = arena.mul(RegionKind::Base, &[int(arena, c), z]);
+    let expr = arena.add(RegionKind::Base, &[t1, t2, t3]);
+    (vec![x, y, z], vec![expr])
+}
+
+fn assert_same_program(cached: &CompiledExpr, fresh: &CompiledExpr) {
+    assert_eq!(
+        cached.program().instrs,
+        fresh.program().instrs,
+        "cached instruction stream must match a fresh compile"
+    );
+    assert_eq!(
+        cached.program().consts,
+        fresh.program().consts,
+        "cached constant pool must match a fresh compile"
+    );
+    assert_eq!(cached.program().num_slots, fresh.program().num_slots);
+    assert_eq!(cached.program().output_slots, fresh.program().output_slots);
+}
+
+#[test]
+fn cache_hit_patches_constants_in_placeholder_order() {
+    let arena = Arena::new(16);
+    let mut cache = SkeletonCache::new();
+    let points = [[0.2, 0.3], [1.1, -0.4], [-2.0, 0.75]];
+
+    // (2, 3) misses and populates the template; (5, 7) must hit while every
+    // constant lands in the slot generated for its own placeholder.
+    for (c, d) in [(2, 3), (5, 7)] {
+        let (ins, outs) = build_same_symbols(&arena, c, d);
+        let cached = cache
+            .compile(&arena, &ins, &outs, CompileOptions::default())
+            .expect("cached compile");
+        let fresh = CompiledExpr::compile(&arena, &ins, &outs, CompileOptions::default())
+            .expect("fresh compile");
+        assert_same_program(&cached, &fresh);
+        for point in points {
+            let mut oc = [0.0];
+            let mut of = [0.0];
+            cached.eval_point(&point, &mut oc).unwrap();
+            fresh.eval_point(&point, &mut of).unwrap();
+            assert_eq!(
+                oc[0].to_bits(),
+                of[0].to_bits(),
+                "constant swap at {point:?} for c={c} d={d}"
+            );
+        }
+    }
+    assert_eq!(cache.cache_misses(), 1);
+    assert_eq!(cache.cache_hits(), 1);
+}
+
+#[test]
+fn cache_hit_patches_three_constants_across_order_changes() {
+    let arena = Arena::new(32);
+    let mut cache = SkeletonCache::new();
+    // Swapped magnitudes, signs and a side that changes canonical sibling
+    // order between calls.
+    let variants = [
+        (2, 3, 5),
+        (5, 7, 11),
+        (900, -7, 3),
+        (-4, 1000, 6),
+        (7, -900, 2),
+    ];
+    for (a, b, c) in variants {
+        let (ins, outs) = build_three(&arena, a, b, c);
+        let cached = cache
+            .compile(&arena, &ins, &outs, CompileOptions::default())
+            .expect("cached compile");
+        let fresh = CompiledExpr::compile(&arena, &ins, &outs, CompileOptions::default())
+            .expect("fresh compile");
+        assert_same_program(&cached, &fresh);
+        for point in [[0.3, 0.1, 0.7], [-1.25, 2.0, 0.05]] {
+            let mut oc = [0.0];
+            let mut of = [0.0];
+            cached.eval_point(&point, &mut oc).unwrap();
+            fresh.eval_point(&point, &mut of).unwrap();
+            assert_eq!(
+                oc[0].to_bits(),
+                of[0].to_bits(),
+                "constant swap at {point:?} for ({a}, {b}, {c})"
+            );
+        }
+    }
+    assert_eq!(cache.cache_misses(), 1);
+    assert_eq!(cache.cache_hits(), variants.len() as u64 - 1);
+}
+
+#[test]
+fn extension_nodes_are_reinterned_with_their_record() {
+    use zym_core::{ExtKind, ExtNode, Op};
+
+    let arena = Arena::new(16);
+    let x = sym(&arena, "x");
+    let one = int(&arena, 1);
+    let rel = arena.intern_ext(
+        RegionKind::Base,
+        ExtNode::new(ExtKind::Relation, 0, 0, 0),
+        &[x, one],
+    );
+
+    let mut cache = SkeletonCache::new();
+    let err = cache
+        .compile(&arena, &[x], &[rel], CompileOptions::default())
+        .expect_err("relations are not evaluable");
+    assert!(
+        matches!(err, JitError::UnsupportedOp { .. }),
+        "expected UnsupportedOp, got {err:?}"
+    );
+
+    // Every extension node in the arena must still own its side-table record;
+    // the old `intern_node` path left `ext_of == None` behind.
+    for index in 0..arena.base.node_count() {
+        let id = ExprId::new_base(index as u32);
+        if arena.op(id) == Op::Ext {
+            assert!(
+                arena.ext_of(id).is_some(),
+                "corrupt extension node at {id:?} (index {index})"
+            );
+        }
+    }
+    // The relation node itself is untouched.
+    assert_eq!(
+        arena.ext_of(rel),
+        Some(ExtNode::new(ExtKind::Relation, 0, 0, 0))
+    );
+}

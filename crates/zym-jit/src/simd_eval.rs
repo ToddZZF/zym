@@ -290,18 +290,25 @@ fn hypot2_wide4(a: f64x4, b: f64x4) -> f64x4 {
     let safe_hi = hi.cmp_eq(zero).blend(one, hi);
     let r = lo / safe_hi;
     let res = hi * (one + r * r).sqrt();
+    // `inf/inf` would turn an all-infinite pair into NaN; the scalar kernel
+    // returns `+inf` for every infinite input.
+    let res = hi.is_finite().blend(res, f64x4::splat(f64::INFINITY));
     nan_mask.blend((a - a) + (b - b), res)
 }
 
 #[inline]
 fn lse2_wide4(a: f64x4, b: f64x4) -> f64x4 {
-    let one = f64x4::splat(1.0);
-    let nan_mask = a.is_nan() | b.is_nan();
-    let hi = a.max(b);
-    let lo = a.min(b);
-    let res = hi + (one + (lo - hi).exp()).ln();
-    let res = hi.is_finite().blend(res, hi);
-    nan_mask.blend((a - a) + (b - b), res)
+    // Evaluate lane-wise with the scalar helper: `ln_1p(exp(d))` and
+    // `ln(1 + exp(d))` differ in the last bits, and the portable kernel must
+    // agree bit-for-bit with the scalar and AVX2 kernels.
+    let av = a.to_array();
+    let bv = b.to_array();
+    f64x4::new([
+        crate::interp::logsumexp2_f64(av[0], bv[0]),
+        crate::interp::logsumexp2_f64(av[1], bv[1]),
+        crate::interp::logsumexp2_f64(av[2], bv[2]),
+        crate::interp::logsumexp2_f64(av[3], bv[3]),
+    ])
 }
 
 fn eval_range_wide4(
@@ -617,8 +624,23 @@ macro_rules! exec_avx2 {
                 let safe1 = _mm256_blendv_pd(hi1, one, eq1);
                 let r0 = _mm256_div_pd(lo0, safe0);
                 let r1 = _mm256_div_pd(lo1, safe1);
-                let res0 = _mm256_mul_pd(hi0, _mm256_sqrt_pd(_mm256_fmadd_pd(r0, r0, one)));
-                let res1 = _mm256_mul_pd(hi1, _mm256_sqrt_pd(_mm256_fmadd_pd(r1, r1, one)));
+                // Plain mul+add (not an FMA) so the 8-lane kernel rounds
+                // exactly like `hypot2_f64` / the `wide` kernel.
+                let res0 = _mm256_mul_pd(
+                    hi0,
+                    _mm256_sqrt_pd(_mm256_add_pd(_mm256_mul_pd(r0, r0), one)),
+                );
+                let res1 = _mm256_mul_pd(
+                    hi1,
+                    _mm256_sqrt_pd(_mm256_add_pd(_mm256_mul_pd(r1, r1), one)),
+                );
+                // `inf/inf` would produce NaN for an all-infinite pair; the
+                // scalar kernel returns `+inf` for every infinite input.
+                let inf = _mm256_set1_pd(f64::INFINITY);
+                let finite0 = _mm256_cmp_pd(hi0, inf, _CMP_LT_OQ);
+                let finite1 = _mm256_cmp_pd(hi1, inf, _CMP_LT_OQ);
+                let res0 = _mm256_blendv_pd(inf, res0, finite0);
+                let res1 = _mm256_blendv_pd(inf, res1, finite1);
                 let nan0 = _mm256_or_pd(
                     _mm256_cmp_pd(a0, a0, _CMP_UNORD_Q),
                     _mm256_cmp_pd(b0, b0, _CMP_UNORD_Q),
@@ -672,8 +694,6 @@ macro_rules! exec_avx2 {
                 let off = g * AVX2_LANES;
                 let p = p0 + off;
                 let dst = $base.add(ins.dst as usize * AVX2_STRIDE + off);
-                let a_ptr = $base.add(ins.src0 as usize * AVX2_STRIDE + off);
-                let b_ptr = $base.add(ins.src1 as usize * AVX2_STRIDE + off);
                 match ins.op {
                     OP_LOAD_INPUT => {
                         let col = (*$in_base.add(ins.src0 as usize)).add(p);
@@ -690,16 +710,25 @@ macro_rules! exec_avx2 {
                         st4(dst, v, v);
                     }
                     OP_SUB => {
+                        // Slot indices are only valid here: `LoadInput` /
+                        // `LoadConst` / `LoadParam` store indices into other
+                        // arrays, and unary ops leave `src1` unspecified.
+                        let a_ptr = $base.add(ins.src0 as usize * AVX2_STRIDE + off);
+                        let b_ptr = $base.add(ins.src1 as usize * AVX2_STRIDE + off);
                         let (a0, a1) = ld4(a_ptr);
                         let (b0, b1) = ld4(b_ptr);
                         st4(dst, _mm256_sub_pd(a0, b0), _mm256_sub_pd(a1, b1));
                     }
                     OP_DIV => {
+                        let a_ptr = $base.add(ins.src0 as usize * AVX2_STRIDE + off);
+                        let b_ptr = $base.add(ins.src1 as usize * AVX2_STRIDE + off);
                         let (a0, a1) = ld4(a_ptr);
                         let (b0, b1) = ld4(b_ptr);
                         st4(dst, _mm256_div_pd(a0, b0), _mm256_div_pd(a1, b1));
                     }
                     OP_POWF => {
+                        let a_ptr = $base.add(ins.src0 as usize * AVX2_STRIDE + off);
+                        let b_ptr = $base.add(ins.src1 as usize * AVX2_STRIDE + off);
                         let (a0, a1) = ld4(a_ptr);
                         let (b0, b1) = ld4(b_ptr);
                         let mut av = [0.0f64; AVX2_LANES];
@@ -716,6 +745,7 @@ macro_rules! exec_avx2 {
                         st4(dst, lo, hi);
                     }
                     op => {
+                        let a_ptr = $base.add(ins.src0 as usize * AVX2_STRIDE + off);
                         let (a0, a1) = ld4(a_ptr);
                         let mut av = [0.0f64; AVX2_LANES];
                         _mm256_storeu_pd(av.as_mut_ptr(), a0);
@@ -1077,29 +1107,30 @@ fn cmul4(ar: f64x4, ai: f64x4, br: f64x4, bi: f64x4) -> (f64x4, f64x4) {
 fn cdiv4(ar: f64x4, ai: f64x4, br: f64x4, bi: f64x4) -> (f64x4, f64x4) {
     let den = br.mul_add(br, bi * bi);
     let lanes = den.to_array();
+    let inv = f64x4::splat(1.0) / den;
+    let fast_re = br.mul_add(ar, ai * bi) * inv;
+    let fast_im = br.mul_add(ai, -(ar * bi)) * inv;
     if lanes
         .iter()
         .all(|&d| d.is_finite() && d >= f64::MIN_POSITIVE)
     {
-        let inv = f64x4::splat(1.0) / den;
-        (
-            br.mul_add(ar, ai * bi) * inv,
-            br.mul_add(ai, -(ar * bi)) * inv,
-        )
-    } else {
-        // Smith's scaling fallback: safe when `br*br + bi*bi` overflows,
-        // underflows or is zero.
-        let av = (ar.to_array(), ai.to_array());
-        let bv = (br.to_array(), bi.to_array());
-        let mut re = [0.0f64; 4];
-        let mut im = [0.0f64; 4];
-        for i in 0..4 {
-            let z = cdiv_smith([av.0[i], av.1[i]], [bv.0[i], bv.1[i]]);
-            re[i] = z[0];
-            im[i] = z[1];
-        }
-        (f64x4::new(re), f64x4::new(im))
+        return (fast_re, fast_im);
     }
+    // Smith's scaling fallback per lane: an extreme lane must not perturb the
+    // safe lanes of the same 4-point group (batch-length-dependent results).
+    let av = (ar.to_array(), ai.to_array());
+    let bv = (br.to_array(), bi.to_array());
+    let mut re = fast_re.to_array();
+    let mut im = fast_im.to_array();
+    for i in 0..4 {
+        if lanes[i].is_finite() && lanes[i] >= f64::MIN_POSITIVE {
+            continue;
+        }
+        let z = cdiv_smith([av.0[i], av.1[i]], [bv.0[i], bv.1[i]]);
+        re[i] = z[0];
+        im[i] = z[1];
+    }
+    (f64x4::new(re), f64x4::new(im))
 }
 
 /// Smith's complex division, used as the overflow/underflow-safe fallback.
@@ -1471,7 +1502,7 @@ fn eval_point_complex_soa(
 // ----------------------------------------------------------------------
 
 #[cfg(target_arch = "x86_64")]
-#[inline(always)]
+#[target_feature(enable = "avx2,fma")]
 unsafe fn cmul8(
     ar: (std::arch::x86_64::__m256d, std::arch::x86_64::__m256d),
     ai: (std::arch::x86_64::__m256d, std::arch::x86_64::__m256d),
@@ -1494,6 +1525,7 @@ unsafe fn cmul8(
 }
 
 #[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
 unsafe fn cdiv8(
     ar: (std::arch::x86_64::__m256d, std::arch::x86_64::__m256d),
     ai: (std::arch::x86_64::__m256d, std::arch::x86_64::__m256d),
@@ -1509,47 +1541,55 @@ unsafe fn cdiv8(
     let mut dd = [0.0f64; 8];
     _mm256_storeu_pd(dd.as_mut_ptr(), den0);
     _mm256_storeu_pd(dd.as_mut_ptr().add(4), den1);
+    let inv0 = _mm256_div_pd(_mm256_set1_pd(1.0), den0);
+    let inv1 = _mm256_div_pd(_mm256_set1_pd(1.0), den1);
+    let fast_re = (
+        _mm256_mul_pd(_mm256_fmadd_pd(br.0, ar.0, _mm256_mul_pd(ai.0, bi.0)), inv0),
+        _mm256_mul_pd(_mm256_fmadd_pd(br.1, ar.1, _mm256_mul_pd(ai.1, bi.1)), inv1),
+    );
+    let fast_im = (
+        _mm256_mul_pd(_mm256_fmsub_pd(br.0, ai.0, _mm256_mul_pd(ar.0, bi.0)), inv0),
+        _mm256_mul_pd(_mm256_fmsub_pd(br.1, ai.1, _mm256_mul_pd(ar.1, bi.1)), inv1),
+    );
     if dd.iter().all(|&d| d.is_finite() && d >= f64::MIN_POSITIVE) {
-        let inv0 = _mm256_div_pd(_mm256_set1_pd(1.0), den0);
-        let inv1 = _mm256_div_pd(_mm256_set1_pd(1.0), den1);
-        let re = (
-            _mm256_mul_pd(_mm256_fmadd_pd(br.0, ar.0, _mm256_mul_pd(ai.0, bi.0)), inv0),
-            _mm256_mul_pd(_mm256_fmadd_pd(br.1, ar.1, _mm256_mul_pd(ai.1, bi.1)), inv1),
-        );
-        let im = (
-            _mm256_mul_pd(_mm256_fmsub_pd(br.0, ai.0, _mm256_mul_pd(ar.0, bi.0)), inv0),
-            _mm256_mul_pd(_mm256_fmsub_pd(br.1, ai.1, _mm256_mul_pd(ar.1, bi.1)), inv1),
-        );
-        (re, im)
-    } else {
-        let mut a = [0.0f64; 16];
-        let mut b = [0.0f64; 16];
-        _mm256_storeu_pd(a.as_mut_ptr(), ar.0);
-        _mm256_storeu_pd(a.as_mut_ptr().add(4), ar.1);
-        _mm256_storeu_pd(a.as_mut_ptr().add(8), ai.0);
-        _mm256_storeu_pd(a.as_mut_ptr().add(12), ai.1);
-        _mm256_storeu_pd(b.as_mut_ptr(), br.0);
-        _mm256_storeu_pd(b.as_mut_ptr().add(4), br.1);
-        _mm256_storeu_pd(b.as_mut_ptr().add(8), bi.0);
-        _mm256_storeu_pd(b.as_mut_ptr().add(12), bi.1);
-        let mut re = [0.0f64; 8];
-        let mut im = [0.0f64; 8];
-        for i in 0..8 {
-            let z = cdiv_smith([a[i], a[i + 8]], [b[i], b[i + 8]]);
-            re[i] = z[0];
-            im[i] = z[1];
-        }
-        (
-            (
-                _mm256_loadu_pd(re.as_ptr()),
-                _mm256_loadu_pd(re.as_ptr().add(4)),
-            ),
-            (
-                _mm256_loadu_pd(im.as_ptr()),
-                _mm256_loadu_pd(im.as_ptr().add(4)),
-            ),
-        )
+        return (fast_re, fast_im);
     }
+    // Smith's scaling fallback per lane: an extreme lane must not perturb the
+    // safe lanes of the same 8-point group (batch-length-dependent results).
+    let mut a = [0.0f64; 16];
+    let mut b = [0.0f64; 16];
+    _mm256_storeu_pd(a.as_mut_ptr(), ar.0);
+    _mm256_storeu_pd(a.as_mut_ptr().add(4), ar.1);
+    _mm256_storeu_pd(a.as_mut_ptr().add(8), ai.0);
+    _mm256_storeu_pd(a.as_mut_ptr().add(12), ai.1);
+    _mm256_storeu_pd(b.as_mut_ptr(), br.0);
+    _mm256_storeu_pd(b.as_mut_ptr().add(4), br.1);
+    _mm256_storeu_pd(b.as_mut_ptr().add(8), bi.0);
+    _mm256_storeu_pd(b.as_mut_ptr().add(12), bi.1);
+    let mut re = [0.0f64; 8];
+    let mut im = [0.0f64; 8];
+    _mm256_storeu_pd(re.as_mut_ptr(), fast_re.0);
+    _mm256_storeu_pd(re.as_mut_ptr().add(4), fast_re.1);
+    _mm256_storeu_pd(im.as_mut_ptr(), fast_im.0);
+    _mm256_storeu_pd(im.as_mut_ptr().add(4), fast_im.1);
+    for i in 0..8 {
+        if dd[i].is_finite() && dd[i] >= f64::MIN_POSITIVE {
+            continue;
+        }
+        let z = cdiv_smith([a[i], a[i + 8]], [b[i], b[i + 8]]);
+        re[i] = z[0];
+        im[i] = z[1];
+    }
+    (
+        (
+            _mm256_loadu_pd(re.as_ptr()),
+            _mm256_loadu_pd(re.as_ptr().add(4)),
+        ),
+        (
+            _mm256_loadu_pd(im.as_ptr()),
+            _mm256_loadu_pd(im.as_ptr().add(4)),
+        ),
+    )
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1591,10 +1631,14 @@ unsafe fn cpowi8(
         let den1 = _mm256_fmadd_pd(acc_re.1, acc_re.1, _mm256_mul_pd(acc_im.1, acc_im.1));
         (
             (_mm256_div_pd(acc_re.0, den0), _mm256_div_pd(acc_re.1, den1)),
-            (
-                _mm256_div_pd(_mm256_sub_pd(zero, acc_im.0), den0),
-                _mm256_div_pd(_mm256_sub_pd(zero, acc_im.1), den1),
-            ),
+            {
+                // Unary negation preserves the sign of `-0.0`.
+                let sign = _mm256_set1_pd(-0.0);
+                (
+                    _mm256_div_pd(_mm256_xor_pd(acc_im.0, sign), den0),
+                    _mm256_div_pd(_mm256_xor_pd(acc_im.1, sign), den1),
+                )
+            },
         )
     } else {
         (acc_re, acc_im)
@@ -1698,10 +1742,10 @@ unsafe fn eval_complex_range_avx2(
                     let bi = ld4(im_base.add(a_off));
                     let den0 = _mm256_fmadd_pd(br.0, br.0, _mm256_mul_pd(bi.0, bi.0));
                     let den1 = _mm256_fmadd_pd(br.1, br.1, _mm256_mul_pd(bi.1, bi.1));
-                    let neg_bi = (
-                        _mm256_sub_pd(_mm256_setzero_pd(), bi.0),
-                        _mm256_sub_pd(_mm256_setzero_pd(), bi.1),
-                    );
+                    // Unary negation, not `0 - x`: `-0.0` must stay negative
+                    // (`0.0 - 0.0 == +0.0`) to match the scalar kernel.
+                    let sign = _mm256_set1_pd(-0.0);
+                    let neg_bi = (_mm256_xor_pd(bi.0, sign), _mm256_xor_pd(bi.1, sign));
                     st4(dst_re, _mm256_div_pd(br.0, den0), _mm256_div_pd(br.1, den1));
                     st4(
                         dst_im,
@@ -2461,7 +2505,30 @@ pub fn eval_batch_f32_reference(
             got: outputs.len(),
         });
     }
-    let n_pts = inputs.first().map(|c| c.len()).unwrap_or(0);
+    let n_pts = inputs
+        .iter()
+        .map(|c| c.len())
+        .chain(outputs.iter().map(|c| c.len()))
+        .max()
+        .unwrap_or(0);
+    for (i, c) in inputs.iter().enumerate() {
+        if c.len() != n_pts {
+            return Err(JitError::ColumnLength {
+                column: i,
+                expected: n_pts,
+                got: c.len(),
+            });
+        }
+    }
+    for (i, c) in outputs.iter().enumerate() {
+        if c.len() != n_pts {
+            return Err(JitError::ColumnLength {
+                column: i,
+                expected: n_pts,
+                got: c.len(),
+            });
+        }
+    }
     let mut scratch = vec![0.0f32; program.scratch_len()];
     for p in 0..n_pts {
         for ins in &program.instrs {

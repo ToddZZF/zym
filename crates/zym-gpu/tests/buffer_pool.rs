@@ -59,3 +59,47 @@ fn buffer_pool_allocates_nothing_after_warmup() {
         assert!(ctx.pool.reused() > 0);
     }
 }
+
+/// A buffer whose readback failed may still be in flight; `discard()` must
+/// drop it instead of putting it back into the free list.
+#[test]
+fn discarded_buffers_are_not_recycled() {
+    let ctx = GpuContext::new();
+    let Some(device) = ctx.device() else {
+        return;
+    };
+    let usage = wgpu::BufferUsages::STORAGE;
+    let before = ctx.pool.gpu.created();
+    {
+        let mut lease = ctx.pool.gpu.acquire(device, 256, usage);
+        let _ = lease.buffer();
+        lease.discard();
+    }
+    // The discarded buffer is gone (only the first acquire allocated).
+    assert_eq!(ctx.pool.gpu.created(), before + 1);
+    // The next acquire must allocate a replacement instead of reusing it.
+    {
+        let lease = ctx.pool.gpu.acquire(device, 256, usage);
+        assert_eq!(ctx.pool.gpu.created(), before + 2);
+        drop(lease);
+    }
+    // A normally-released replacement is recycled as before.
+    let steady = ctx.pool.gpu.created();
+    let _lease = ctx.pool.gpu.acquire(device, 256, usage);
+    assert_eq!(ctx.pool.gpu.created(), steady);
+    assert!(ctx.pool.gpu.reused() > 0);
+}
+
+#[test]
+fn shader_f64_capability_matches_the_created_device() {
+    assert!(!GpuContext::cpu().supports_shader_f64());
+    let ctx = GpuContext::new();
+    match ctx.device() {
+        Some(device) => assert_eq!(
+            ctx.supports_shader_f64(),
+            device.features().contains(wgpu::Features::SHADER_F64),
+            "the capability flag must mirror the requested feature"
+        ),
+        None => assert!(!ctx.supports_shader_f64()),
+    }
+}

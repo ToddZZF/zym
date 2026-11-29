@@ -30,6 +30,7 @@ pub mod bridge;
 pub mod cpe;
 pub mod interp;
 pub mod ir;
+mod norm;
 pub mod simd_eval;
 pub mod skeleton;
 pub mod wgsl_codegen;
@@ -64,10 +65,10 @@ pub use skeleton::{SkeletonCache, DEFAULT_SKELETON_CACHE_ENTRIES};
 
 #[cfg(feature = "gpu")]
 pub use skeleton::GpuPipelineCache;
-pub use wgsl_codegen::{emit_wgsl, WgslProfile, FP30_ARITH_WGSL};
+pub use wgsl_codegen::{emit_wgsl, emit_wgsl_device, WgslProfile, FP30_ARITH_WGSL};
 
 #[cfg(feature = "gpu")]
-pub use gpu_eval::CompiledGpuEval;
+pub use gpu_eval::{dispatch_grid, CompiledGpuEval, GPU_MAX_DISPATCH, GPU_WORKGROUP_SIZE};
 
 #[cfg(feature = "linalg")]
 pub use bridge::compile_linalg_transfer;
@@ -557,7 +558,33 @@ impl CompiledExpr {
         inputs: &[&[f64]],
         outputs: &mut [&mut [f64]],
     ) -> Result<(), JitError> {
-        let n_pts = inputs.first().map(|c| c.len()).unwrap_or(0);
+        // Constant-only programmes have no input column to take the point
+        // count from; fall back to the outputs (and reject ragged batches the
+        // same way the SIMD tier does).
+        let n_pts = inputs
+            .iter()
+            .map(|c| c.len())
+            .chain(outputs.iter().map(|c| c.len()))
+            .max()
+            .unwrap_or(0);
+        for (i, c) in inputs.iter().enumerate() {
+            if c.len() != n_pts {
+                return Err(JitError::ColumnLength {
+                    column: i,
+                    expected: n_pts,
+                    got: c.len(),
+                });
+            }
+        }
+        for (i, c) in outputs.iter().enumerate() {
+            if c.len() != n_pts {
+                return Err(JitError::ColumnLength {
+                    column: i,
+                    expected: n_pts,
+                    got: c.len(),
+                });
+            }
+        }
         if self.tier_for(n_pts) == 0 {
             let mut scratch = vec![0.0f64; self.program.scratch_len()];
             let mut point_in = vec![0.0f64; inputs.len()];
@@ -605,7 +632,12 @@ impl CompiledExpr {
         inputs: &[&[f64]],
         outputs: &mut [&mut [f64]],
     ) -> Result<(), JitError> {
-        let n_pts = inputs.first().map(|c| c.len()).unwrap_or(0);
+        let n_pts = inputs
+            .iter()
+            .map(|c| c.len())
+            .chain(outputs.iter().map(|c| c.len()))
+            .max()
+            .unwrap_or(0);
         match tier {
             EvalTier::Cpu => self.eval_batch(inputs, outputs),
             EvalTier::Gpu => match prepared {

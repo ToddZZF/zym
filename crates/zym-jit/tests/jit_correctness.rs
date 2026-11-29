@@ -1035,7 +1035,16 @@ fn gpu_f64_shader_matches_cpu_when_supported() {
     let mut rng = Rng::new(0x3333);
     let expr = random_expr(&arena, &inputs, 4, &mut rng);
     let program = compile(&arena, &inputs, &[expr], CompileOptions::default()).unwrap();
-    let gpu = CompiledGpuEval::new(&ctx, &program, WgslProfile::F64).unwrap();
+    // Some drivers (dzn/WSL D3D12) advertise SHADER_F64 but fail to allocate
+    // the pipeline. The evaluator must report that as a clean error; the naga
+    // test above still covers the shader text.
+    let gpu = match CompiledGpuEval::new(&ctx, &program, WgslProfile::F64) {
+        Ok(gpu) => gpu,
+        Err(e) => {
+            eprintln!("F64 pipeline unavailable on this adapter: {e}");
+            return;
+        }
+    };
 
     let n = 4096usize;
     let mut r = Rng::new(0x4444);
@@ -1261,4 +1270,233 @@ fn bode_sweep_matches_pointwise_scalar() {
         assert_close(sweep[i][0], want[0], 1e-12, "bode sweep re");
         assert_close(sweep[i][1], want[1], 1e-12, "bode sweep im");
     }
+}
+
+// ----------------------------------------------------------------------
+// Audit batch 3: P1-4 — zero-input constant programmes in batch evaluators.
+// ----------------------------------------------------------------------
+
+#[test]
+fn zero_input_constant_program_writes_all_batch_outputs() {
+    let arena = Arena::new(8);
+    let seven = arena.int(RegionKind::Base, 7);
+    let prog = CompiledExpr::compile(&arena, &[], &[seven], CompileOptions::default())
+        .expect("constant-only compile");
+
+    // Tier 0 (scalar) for <= 16 points.
+    let mut scalar = vec![-999.0; 4];
+    prog.eval_batch(&[], &mut [scalar.as_mut_slice()])
+        .expect("scalar batch");
+    assert_eq!(scalar, [7.0; 4]);
+
+    // Tier 1 (SIMD) for larger batches.
+    let mut simd = vec![-999.0; 64];
+    prog.eval_batch(&[], &mut [simd.as_mut_slice()])
+        .expect("simd batch");
+    assert_eq!(simd, [7.0; 64]);
+
+    // The F32 WGSL reference evaluator must agree.
+    let mut f32_out = vec![-999.0f32; 4];
+    eval_batch_f32_reference(prog.program(), &[], &mut [f32_out.as_mut_slice()])
+        .expect("f32 reference batch");
+    assert_eq!(f32_out, [7.0f32; 4]);
+
+    #[cfg(feature = "gpu")]
+    {
+        let ctx = zym_gpu::GpuContext::cpu();
+        for n in [4usize, 64] {
+            let mut out = vec![-999.0; n];
+            prog.eval_batch_with_tier(&ctx, None, EvalTier::Cpu, &[], &mut [out.as_mut_slice()])
+                .expect("tiered CPU batch");
+            assert_eq!(out, vec![7.0; n]);
+        }
+    }
+}
+
+// ----------------------------------------------------------------------
+// Audit batch 3: GPU static hardening (WGSL device mode, dispatch grid).
+// ----------------------------------------------------------------------
+
+#[test]
+fn wgsl_device_mode_uses_constants_buffer_and_validates() {
+    let arena = Arena::new(8);
+    let x = sym(&arena, "x");
+    // 7.25 is unique enough to prove it is not inlined in device mode.
+    let c = arena.float(RegionKind::Base, 7.25);
+    let expr = arena.add(
+        RegionKind::Base,
+        &[
+            arena.mul(RegionKind::Base, &[c, x]),
+            arena.float(RegionKind::Base, 3.5),
+        ],
+    );
+    let program = compile(&arena, &[x], &[expr], CompileOptions::default()).unwrap();
+
+    let plain = emit_wgsl(&program, WgslProfile::F32).unwrap();
+    assert!(plain.contains("7.25"), "plain F32 inlines constants");
+    assert!(
+        !plain.contains("binding(4)"),
+        "standalone F32 layout must stay at bindings 0..=2"
+    );
+    validate_wgsl(&plain);
+
+    let device = emit_wgsl_device(&program, WgslProfile::F32).unwrap();
+    assert!(
+        device.contains("@group(0) @binding(4) var<storage, read> const_vals: array<f32>;"),
+        "device mode must read constants from a buffer:\n{device}"
+    );
+    assert!(
+        device.contains("const_vals["),
+        "LoadConst must index the buffer"
+    );
+    assert!(
+        !device.contains("7.25"),
+        "device mode must not inline constant literals"
+    );
+    assert!(
+        device.contains("gid.y * (65535u * 256u)"),
+        "2-D dispatches must flatten gid.y into the point id"
+    );
+    validate_wgsl(&device);
+
+    let device64 = emit_wgsl_device(&program, WgslProfile::F64).unwrap();
+    assert!(device64.contains("const_vals: array<f64>"));
+    validate_wgsl(&device64);
+}
+
+#[test]
+fn wgsl_fp30_records_zero_divisors_in_status_buffer() {
+    use zym_core::coeff::fp30::PRIME_998244353;
+
+    let arena = Arena::new(8);
+    let x = sym(&arena, "x");
+    let one = int(&arena, 1);
+    // `x^-1` lowers to Recip; `(x+1)^-2` lowers to a negative Powi.
+    let recip = arena.pow(RegionKind::Base, x, int(&arena, -1));
+    let powi = arena.pow(
+        RegionKind::Base,
+        arena.add(RegionKind::Base, &[x, one]),
+        int(&arena, -2),
+    );
+    let program = compile(
+        &arena,
+        &[x],
+        &[recip, powi],
+        CompileOptions::default().with_fp30(PRIME_998244353),
+    )
+    .unwrap();
+
+    let device = emit_wgsl_device(&program, WgslProfile::Fp30(PRIME_998244353)).unwrap();
+    assert!(
+        device
+            .contains("@group(0) @binding(5) var<storage, read_write> status: array<atomic<u32>>;"),
+        "Fp30 device shader needs the status buffer:\n{device}"
+    );
+    assert!(
+        device.contains("atomicStore(&status[0], 1u)"),
+        "zero divisors must set the status flag"
+    );
+    assert!(
+        device.contains("if (s0 == 0u)"),
+        "Recip must check its operand"
+    );
+    validate_wgsl(&device);
+
+    let plain = emit_wgsl(&program, WgslProfile::Fp30(PRIME_998244353)).unwrap();
+    assert!(plain.contains("binding(4) var<storage, read_write> status"));
+    validate_wgsl(&plain);
+
+    // A hand-built programme exercises the `Div` check too (the DAG lowering
+    // never emits `Div`, but the opcode is part of the IR).
+    let manual = FlatProgram {
+        instrs: vec![
+            Instr8::new(Opcode::LoadInput, 0, 0, 0),
+            Instr8::new(Opcode::LoadConst, 1, 0, 0),
+            Instr8::new(Opcode::Div, 2, 0, 1),
+        ],
+        consts: vec![1.0],
+        complex_consts: Vec::new(),
+        n_inputs: 1,
+        n_params: 0,
+        output_slots: vec![2],
+        num_slots: 3,
+        node_count: 3,
+        supports_fp30: true,
+        fp30_consts: vec![fp30_one(PRIME_998244353)],
+        output_ssa: vec![2],
+    };
+    let div_src = emit_wgsl_device(&manual, WgslProfile::Fp30(PRIME_998244353)).unwrap();
+    assert!(
+        div_src.contains("if (s1 == 0u)"),
+        "Div must check its divisor:\n{div_src}"
+    );
+    validate_wgsl(&div_src);
+}
+
+fn fp30_one(fp: zym_core::coeff::fp30::FourierPrime) -> u32 {
+    // Montgomery form of 1 is r mod p.
+    (fp.r as u64 % fp.p as u64) as u32
+}
+
+#[test]
+fn dispatch_grid_covers_every_point_within_limits() {
+    for n in [1usize, 255, 256, 257, 65_536, 16_776_960, 16_776_961] {
+        let (x, y) = dispatch_grid(n).expect("grid");
+        assert!(x >= 1 && y >= 1);
+        assert!(x <= GPU_MAX_DISPATCH && y <= GPU_MAX_DISPATCH);
+        let covered = x as u64 * y as u64 * GPU_WORKGROUP_SIZE;
+        assert!(
+            covered >= n as u64,
+            "grid {x}x{y} covers {covered} < {n} points"
+        );
+        // No full row beyond the first may be entirely redundant (the shader
+        // flattens `gid.y`, so every dispatched workgroup maps to a distinct
+        // point range).
+        if n > 16_776_960 {
+            assert!(y > 1, "2-D dispatch required for {n} points");
+        }
+    }
+    // `65535 * 256` points fit in one axis; one more point spills to y.
+    assert_eq!(dispatch_grid(16_776_960), Some((65_535, 1)));
+    assert_eq!(dispatch_grid(16_776_961), Some((65_535, 2)));
+    // More than 65535 * 65535 workgroups cannot be dispatched.
+    assert_eq!(dispatch_grid(usize::MAX), None);
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_fp30_zero_divisor_matches_cpu_error() {
+    use zym_core::coeff::fp30::PRIME_469762049;
+    use zym_gpu::GpuContext;
+
+    let ctx = GpuContext::new();
+    if !ctx.is_hardware() {
+        eprintln!("no hardware GPU adapter; CPU DivisionByZero covered elsewhere");
+        return;
+    }
+
+    let arena = Arena::new(8);
+    let x = sym(&arena, "x");
+    let recip = arena.pow(RegionKind::Base, x, int(&arena, -1));
+    let powi = arena.pow(RegionKind::Base, x, int(&arena, -2));
+    let program = compile(
+        &arena,
+        &[x],
+        &[recip, powi],
+        CompileOptions::default().with_fp30(PRIME_469762049),
+    )
+    .unwrap();
+    let gpu = CompiledGpuEval::new(&ctx, &program, WgslProfile::Fp30(PRIME_469762049)).unwrap();
+
+    // n_pts above the GPU crossover so the shader actually runs.
+    let n = 4096usize;
+    let flat_in = vec![0u32; n];
+    let mut flat_out = vec![0u32; 2 * n];
+    let err = gpu
+        .eval_fp30(&ctx, &flat_in, &mut flat_out, n)
+        .expect_err("zero divisor must be reported");
+    assert!(
+        matches!(err, JitError::DivisionByZero),
+        "expected DivisionByZero, got {err:?}"
+    );
 }

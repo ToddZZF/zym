@@ -127,6 +127,18 @@ impl GpuPooledBuffer {
             .as_ref()
             .expect("pooled buffer already released")
     }
+
+    /// Drops the underlying `wgpu::Buffer` instead of returning it to the
+    /// pool.
+    ///
+    /// A readback failure (failed `map_async`, device loss, cancelled wait)
+    /// leaves the buffer in an unknown state: it may still be referenced by an
+    /// in-flight submission or a pending map. Recycling it would let the next
+    /// dispatch write into memory the GPU is still using, so failure paths call
+    /// this and allocate a fresh buffer next time.
+    pub fn discard(&mut self) {
+        self.buffer = None;
+    }
 }
 
 impl Drop for GpuPooledBuffer {

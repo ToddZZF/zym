@@ -64,6 +64,11 @@ pub struct GpuContext {
     pub adapter: Option<AdapterSummary>,
     pub device: Option<wgpu::Device>,
     pub queue: Option<wgpu::Queue>,
+    /// Whether the device was created with `wgpu::Features::SHADER_F64`.
+    /// Only devices whose adapter advertises the feature request it, so an
+    /// F64 shader on a downlevel adapter is a clean error instead of a panic
+    /// or a pipeline-creation failure.
+    pub shader_f64: bool,
     pub pool: BufferPool,
     /// Lazily built shader modules, bind-group layouts and compute pipelines,
     /// keyed by a static name. Warm dispatches then perform no shader
@@ -87,6 +92,7 @@ impl GpuContext {
             adapter: None,
             device: None,
             queue: None,
+            shader_f64: false,
             pool: BufferPool::new(),
             cache: Mutex::new(HashMap::new()),
         }
@@ -102,9 +108,9 @@ impl GpuContext {
 
         // The sparse-multiply pipeline needs 7 storage buffers; the baseline
         // WebGPU limit is 8, while downlevel defaults are lower.
-        let descriptor = || wgpu::DeviceDescriptor {
+        let descriptor = |features: wgpu::Features| wgpu::DeviceDescriptor {
             label: Some("zym-gpu device"),
-            required_features: wgpu::Features::empty(),
+            required_features: features,
             required_limits: wgpu::Limits {
                 max_storage_buffers_per_shader_stage: 8,
                 ..wgpu::Limits::downlevel_defaults()
@@ -137,8 +143,13 @@ impl GpuContext {
                 if software_adapter && software.is_some() {
                     continue;
                 }
+                let shader_f64 = adapter.features().contains(wgpu::Features::SHADER_F64);
+                let mut required = wgpu::Features::empty();
+                if shader_f64 {
+                    required |= wgpu::Features::SHADER_F64;
+                }
                 let Ok((device, queue)) =
-                    pollster::block_on(adapter.request_device(&descriptor(), None))
+                    pollster::block_on(adapter.request_device(&descriptor(required), None))
                 else {
                     continue;
                 };
@@ -152,6 +163,7 @@ impl GpuContext {
                     }),
                     device: Some(device),
                     queue: Some(queue),
+                    shader_f64,
                     pool: BufferPool::new(),
                     cache: Mutex::new(HashMap::new()),
                 };
@@ -177,8 +189,13 @@ impl GpuContext {
             };
             if let Some(adapter) = pollster::block_on(instance.request_adapter(&opts)) {
                 let info = adapter.get_info();
+                let shader_f64 = adapter.features().contains(wgpu::Features::SHADER_F64);
+                let mut required = wgpu::Features::empty();
+                if shader_f64 {
+                    required |= wgpu::Features::SHADER_F64;
+                }
                 if let Ok((device, queue)) =
-                    pollster::block_on(adapter.request_device(&descriptor(), None))
+                    pollster::block_on(adapter.request_device(&descriptor(required), None))
                 {
                     let software_adapter = is_software_adapter(&info);
                     software = Some(Self {
@@ -191,6 +208,7 @@ impl GpuContext {
                         }),
                         device: Some(device),
                         queue: Some(queue),
+                        shader_f64,
                         pool: BufferPool::new(),
                         cache: Mutex::new(HashMap::new()),
                     });
@@ -212,6 +230,16 @@ impl GpuContext {
     #[inline]
     pub fn is_hardware(&self) -> bool {
         self.is_gpu() && self.adapter.as_ref().is_some_and(|a| !a.fallback)
+    }
+
+    /// Whether the live device supports `f64` shader arithmetic.
+    ///
+    /// `false` on the CPU-emulated backend and on adapters without
+    /// `wgpu::Features::SHADER_F64`; callers that need an F64 pipeline turn
+    /// that into [`crate::Error`] instead of panicking inside wgpu.
+    #[inline]
+    pub fn supports_shader_f64(&self) -> bool {
+        self.shader_f64
     }
 
     #[inline]

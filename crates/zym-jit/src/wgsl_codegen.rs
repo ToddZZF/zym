@@ -19,6 +19,33 @@
 //! The emitted body mirrors the program's *physical slot* assignment, so slot
 //! reuse directly shrinks the declared variable set and `FmaAcc` keeps its
 //! in-place `dst = fma(a, b, dst)` semantics.
+//!
+//! ## Binding layouts
+//!
+//! [`emit_wgsl`] is the standalone/external layout consumed by `zym-wasm` and
+//! `zym-py`; constants are inlined as literals so a caller only needs the
+//! three (or four, with params) bindings:
+//!
+//! ```text
+//! 0: inputs (storage, read)
+//! 1: outputs (storage, read_write)
+//! 2: params: EvalParams (uniform)
+//! 3: param_vals (storage, read; only when n_params > 0)
+//! 4: status (storage, read_write, atomic<u32>; Fp30 only)
+//! ```
+//!
+//! [`emit_wgsl_device`] backs [`crate::gpu_eval::CompiledGpuEval`]. Constants
+//! live in a runtime buffer so one pipeline can be reused for isomorphic
+//! programmes with different constant pools, and Fp30 shaders report division
+//! by zero through a status buffer:
+//!
+//! ```text
+//! 0: inputs (storage, read)
+//! 1: outputs (storage, read_write)
+//! 2: params: EvalParams (uniform)
+//! 4: const_vals (storage, read)
+//! 5: status (storage, read_write, atomic<u32>; Fp30 only)
+//! ```
 
 use zym_core::coeff::FourierPrime;
 
@@ -58,11 +85,44 @@ struct Emitter<'a> {
     out: String,
     /// Monotonic counter for `Powi` temporaries.
     tmp: usize,
+    /// Read constants from `@binding(4)` instead of inlining literals.
+    const_buffer: bool,
 }
 
-/// Emits the complete WGSL shader for `program` under `profile`.
+/// Emits the complete standalone WGSL shader for `program` under `profile`.
+///
+/// Constants are inlined; the binding layout is the one documented at the top
+/// of this module and used by `zym-wasm` / `zym-py`.
 pub fn emit_wgsl(program: &FlatProgram, profile: WgslProfile) -> Result<String, JitError> {
+    emit(program, profile, false)
+}
+
+/// Emits the WGSL used by [`crate::gpu_eval::CompiledGpuEval`].
+///
+/// Constants are read from a runtime storage buffer (`@binding(4)`), so the
+/// compiled pipeline depends on the instruction shape only and can be reused
+/// for isomorphic programmes whose numeric literals differ. Fp30 shaders also
+/// declare an atomic status buffer (`@binding(5)`) and record a zero divisor in
+/// `Div`, `Recip` and negative `Powi`; the host maps that back to
+/// [`JitError::DivisionByZero`], matching the CPU evaluator.
+pub fn emit_wgsl_device(program: &FlatProgram, profile: WgslProfile) -> Result<String, JitError> {
+    emit(program, profile, true)
+}
+
+fn emit(
+    program: &FlatProgram,
+    profile: WgslProfile,
+    const_buffer: bool,
+) -> Result<String, JitError> {
     program.validate()?;
+    if const_buffer && program.n_params > 0 {
+        // Device mode does not declare `param_vals`; parameters belong to the
+        // CPU multi-output kernels (the standalone `emit_wgsl` layout does
+        // declare the binding).
+        return Err(JitError::UnsupportedOp {
+            op: "scalar params on the GPU tier",
+        });
+    }
     if profile.is_modular() && !program.supports_fp30 {
         return Err(JitError::UnsupportedOp {
             op: "program contains non-field operations",
@@ -76,6 +136,7 @@ pub fn emit_wgsl(program: &FlatProgram, profile: WgslProfile) -> Result<String, 
         profile,
         out: String::with_capacity(1024 + program.instrs.len() * 48),
         tmp: 0,
+        const_buffer,
     };
     e.emit_header();
     e.emit_stable_helpers();
@@ -137,13 +198,28 @@ impl<'a> Emitter<'a> {
             self.ty()
         ));
         self.line("@group(0) @binding(2) var<uniform> params: EvalParams;");
-        if self.program.n_params > 0 {
+        if self.program.n_params > 0 && !self.const_buffer {
             // Per-sweep scalar parameters. Emitted only for parameterised
             // programmes so every existing single-output shader (and the
-            // `gpu_eval` binding layout) stays byte-for-byte identical.
+            // `zym-wasm` binding contract) stays byte-for-byte identical.
             self.line(&format!(
                 "@group(0) @binding(3) var<storage, read> param_vals: array<{}>;",
                 self.ty()
+            ));
+        }
+        if self.const_buffer {
+            self.line(&format!(
+                "@group(0) @binding(4) var<storage, read> const_vals: array<{}>;",
+                self.ty()
+            ));
+        }
+        if self.is_fp30() {
+            // The GPU pipeline cannot return an error mid-dispatch; record a
+            // zero divisor so the host can report `DivisionByZero` after the
+            // readback, exactly like `interp::eval_fp30`.
+            let binding = if self.const_buffer { 5 } else { 4 };
+            self.line(&format!(
+                "@group(0) @binding({binding}) var<storage, read_write> status: array<atomic<u32>>;"
             ));
         }
         self.line("");
@@ -225,7 +301,9 @@ impl<'a> Emitter<'a> {
         let ty = self.ty();
         self.line("@compute @workgroup_size(256)");
         self.line("fn main(@builtin(global_invocation_id) gid: vec3<u32>) {");
-        self.line("  let p = gid.x;");
+        // 2-D dispatches spill into `gid.y`; the flat id must include it or
+        // every y row would repeat the first 65,535 workgroups.
+        self.line("  let p = gid.x + gid.y * (65535u * 256u);");
         self.line("  if (p >= params.n_pts) { return; }");
         self.line("  let n = params.n_pts;");
         if self.is_fp30() {
@@ -271,7 +349,9 @@ impl<'a> Emitter<'a> {
                 self.line(&format!("  s{d} = param_vals[{a}u];"));
             }
             Opcode::LoadConst => {
-                if fp30 {
+                if self.const_buffer {
+                    self.line(&format!("  s{d} = const_vals[{a}u];"));
+                } else if fp30 {
                     let v = *self
                         .program
                         .fp30_consts
@@ -316,6 +396,9 @@ impl<'a> Emitter<'a> {
             Opcode::Div => {
                 if fp30 {
                     self.line(&format!(
+                        "  if (s{b} == 0u) {{ atomicStore(&status[0], 1u); }}"
+                    ));
+                    self.line(&format!(
                         "  s{d} = fourier_reduction(s{a}, zym_inv_mont(s{b}, fp), fp);"
                     ));
                 } else {
@@ -340,6 +423,9 @@ impl<'a> Emitter<'a> {
             }
             Opcode::Recip => {
                 if fp30 {
+                    self.line(&format!(
+                        "  if (s{a} == 0u) {{ atomicStore(&status[0], 1u); }}"
+                    ));
                     self.line(&format!("  s{d} = zym_inv_mont(s{a}, fp);"));
                 } else {
                     self.line(&format!("  s{d} = 1.0 / s{a};"));
@@ -389,7 +475,7 @@ impl<'a> Emitter<'a> {
                     Opcode::Sin => format!("sin(s{a})"),
                     Opcode::Cos => format!("cos(s{a})"),
                     Opcode::Tan => format!("tan(s{a})"),
-                    Opcode::Cot => format!("1.0 / tan(s{a})"),
+                    Opcode::Cot => format!("cos(s{a}) / sin(s{a})"),
                     Opcode::Sec => format!("1.0 / cos(s{a})"),
                     Opcode::Csc => format!("1.0 / sin(s{a})"),
                     Opcode::Exp => format!("exp(s{a})"),
@@ -449,6 +535,9 @@ impl<'a> Emitter<'a> {
         self.tmp = cur + 1;
         if neg {
             if self.is_fp30() {
+                self.line(&format!(
+                    "  if ({name} == 0u) {{ atomicStore(&status[0], 1u); }}"
+                ));
                 self.line(&format!("  s{d} = zym_inv_mont({name}, fp);"));
             } else {
                 self.line(&format!("  s{d} = 1.0 / {name};"));

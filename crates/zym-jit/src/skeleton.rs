@@ -31,6 +31,7 @@ use hashbrown::{HashMap, HashSet};
 use zym_core::{Arena, ExprId, Op, RegionKind};
 
 use crate::ir::{coeff_to_f64, compile, CompileOptions, FlatProgram};
+use crate::norm::{const_info, mix, ordered_children};
 use crate::{CompiledExpr, JitError};
 
 /// Denominator of the rational sentinel family used for patchable constants.
@@ -140,25 +141,36 @@ impl SkeletonCache {
         };
 
         if let Some(entry) = self.entries.get(&key) {
-            self.hits += 1;
-            let mut program = entry.template.clone();
-            for (slot, value) in entry.patch_slots.iter().zip(quick.values.iter()) {
-                program.consts[*slot as usize] = *value;
+            if entry.patch_slots.len() == quick.values.len() {
+                self.hits += 1;
+                let mut program = entry.template.clone();
+                for (slot, value) in entry.patch_slots.iter().zip(quick.values.iter()) {
+                    program.consts[*slot as usize] = *value;
+                }
+                return Ok(CompiledExpr::from_program_with_options(program, opts)
+                    .with_skeleton_key(Some(key_id(&key))));
             }
-            return Ok(CompiledExpr::from_program_with_options(program, opts)
-                .with_skeleton_key(Some(key_id(&key))));
+            // A key collision with a different patchable-constant count cannot
+            // be patched safely; fall through to a fresh compile.
         }
 
         let Some(plan) = build_plan(arena, inputs, outputs) else {
             self.fallbacks += 1;
             return CompiledExpr::compile(arena, inputs, outputs, opts);
         };
-        debug_assert_eq!(quick.values.len(), plan.values.len());
-        debug_assert!(quick
-            .values
-            .iter()
-            .zip(plan.values.iter())
-            .all(|(a, b)| a.to_bits() == b.to_bits()));
+        // The normalized traversal must be identical on both sides; a
+        // mismatch means a future ordering change diverged from the lowering
+        // order, so fall back to a plain compile instead of patching by index.
+        if quick.values.len() != plan.values.len()
+            || !quick
+                .values
+                .iter()
+                .zip(plan.values.iter())
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        {
+            self.fallbacks += 1;
+            return CompiledExpr::compile(arena, inputs, outputs, opts);
+        }
 
         // Fresh skeleton lowering.
         let flat = compile(
@@ -168,10 +180,11 @@ impl SkeletonCache {
             opts,
         )?;
         let Some(patch_slots) = locate_sentinels(&flat, &plan.sentinels) else {
-            // Sentinel collision or unexpected lowering shape: return the
-            // fresh compile without caching.
+            // Sentinel collision or unexpected lowering shape. The lowered
+            // template still holds sentinel literals, so it cannot be
+            // returned as-is: recompile the real expression without caching.
             self.fallbacks += 1;
-            return Ok(CompiledExpr::from_program_with_options(flat, opts));
+            return CompiledExpr::compile(arena, inputs, outputs, opts);
         };
 
         let mut program = flat.clone();
@@ -233,10 +246,6 @@ struct Plan {
     sentinels: Vec<f64>,
 }
 
-fn mix(a: u64, b: u64) -> u64 {
-    (a ^ b).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(17)
-}
-
 /// Returns `true` when the lowering shape cannot depend on a numeric value
 /// beyond the handled roles.
 fn cacheable(arena: &Arena, inputs: &[ExprId], outputs: &[ExprId]) -> bool {
@@ -292,9 +301,18 @@ struct QuickPlan {
     values: Vec<f64>,
 }
 
-/// Cheap structural fingerprint used on every call. Unlike [`build_plan`] it
-/// interns nothing: hits are decided and patched from a plain hash walk.
-fn quick_plan(arena: &Arena, inputs: &[ExprId], outputs: &[ExprId]) -> Option<QuickPlan> {
+/// Value-independent structural keys for every reachable node.
+///
+/// Patchable numeric literals all contribute the same key (`0x7F`), so the
+/// resulting ordering of `Add`/`Mul` children does not depend on the literal
+/// values. Shape-sensitive literals (`Pow` exponents and `Mul` coefficients
+/// `±1`) contribute their bits and therefore stay part of the skeleton key.
+fn compute_keys(
+    arena: &Arena,
+    inputs: &[ExprId],
+    outputs: &[ExprId],
+    allow_custom_fun: bool,
+) -> Option<HashMap<ExprId, u64>> {
     if outputs.is_empty() || inputs.len() > u16::MAX as usize {
         return None;
     }
@@ -305,8 +323,6 @@ fn quick_plan(arena: &Arena, inputs: &[ExprId], outputs: &[ExprId]) -> Option<Qu
         }
     }
     let mut hashes: HashMap<ExprId, u64> = HashMap::new();
-    let mut values: Vec<f64> = Vec::new();
-    let mut shape: u64 = 0x51;
     let mut stack: Vec<(ExprId, bool)> = Vec::new();
     let mut scheduled: HashSet<ExprId> = HashSet::new();
     for &out in outputs.iter().rev() {
@@ -325,11 +341,10 @@ fn quick_plan(arena: &Arena, inputs: &[ExprId], outputs: &[ExprId]) -> Option<Qu
         let op = arena.op(id);
         let children = arena.children_of(id);
         if children.is_empty() {
-            // Output-root leaves are handled when assembling outputs.
             continue;
         }
         if !ready {
-            if arena.fun_custom_symbol(id).is_some() {
+            if !allow_custom_fun && arena.fun_custom_symbol(id).is_some() {
                 return None;
             }
             if children.iter().all(|&c| arena.coeff_of(c).is_some()) {
@@ -363,7 +378,7 @@ fn quick_plan(arena: &Arena, inputs: &[ExprId], outputs: &[ExprId]) -> Option<Qu
             let key = if let Some(&slot) = input_index.get(&child) {
                 mix(0x11, slot as u64)
             } else if arena.coeff_of(child).is_some() {
-                const_child_key(arena, child, op, index, &mut values, &mut shape)?
+                const_info(arena, child, op, index)?.0
             } else {
                 *hashes.get(&child)?
             };
@@ -374,12 +389,99 @@ fn quick_plan(arena: &Arena, inputs: &[ExprId], outputs: &[ExprId]) -> Option<Qu
         }
         let mut h = mix(op as u64, children.len() as u64);
         if op == Op::Fun {
-            h = mix(h, arena.fun_kind(id)? as u64 + 1);
+            if let Some(kind) = arena.fun_kind(id) {
+                h = mix(h, kind as u64 + 1);
+            } else {
+                h = mix(h, 0xC7);
+            }
+        }
+        if op == Op::Ext {
+            h = mix(h, arena.ext_of(id)?.content_key());
         }
         for k in keys {
             h = mix(h, k);
         }
         hashes.insert(id, h);
+    }
+    Some(hashes)
+}
+
+/// Child indices in a value-independent order. `Add`/`Mul` children are sorted
+/// by their normalized key (ties fall back to the raw index, which is harmless
+/// for a commutative node); every other operator keeps its logical order.
+fn normalized_order(
+    arena: &Arena,
+    op: Op,
+    children: &[ExprId],
+    input_index: &HashMap<ExprId, usize>,
+    keys: &HashMap<ExprId, u64>,
+) -> Option<Vec<usize>> {
+    let bound: HashMap<ExprId, u64> = input_index
+        .iter()
+        .map(|(&id, &slot)| (id, mix(0x11, slot as u64)))
+        .collect();
+    ordered_children(arena, op, children, &bound, keys)
+}
+
+/// Collects patchable literals (and the shape-sensitive digest) in the
+/// canonical, value-independent traversal order. This is the exact order the
+/// skeleton build emits constants in, so `values[k]` always belongs to
+/// placeholder `k` regardless of how the literals reorder canonical children.
+fn collect_values(
+    arena: &Arena,
+    inputs: &[ExprId],
+    outputs: &[ExprId],
+    keys: &HashMap<ExprId, u64>,
+) -> Option<(Vec<f64>, u64)> {
+    let mut input_index: HashMap<ExprId, usize> = HashMap::with_capacity(inputs.len());
+    for (i, &id) in inputs.iter().enumerate() {
+        input_index.insert(id, i);
+    }
+    let mut values: Vec<f64> = Vec::new();
+    let mut shape: u64 = 0x51;
+    let mut seen: HashSet<ExprId> = HashSet::new();
+    // `(id, parent_op, raw_child_index)`; roots use `Zero` and index 0.
+    let mut stack: Vec<(ExprId, Op, usize)> = Vec::new();
+    for &out in outputs.iter().rev() {
+        stack.push((out, Op::Zero, 0));
+    }
+    while let Some((id, parent_op, index)) = stack.pop() {
+        if input_index.contains_key(&id) {
+            continue;
+        }
+        if let Some((_, actual, shape_sensitive)) = const_info(arena, id, parent_op, index) {
+            if shape_sensitive {
+                shape = mix(shape, actual.to_bits());
+            } else {
+                values.push(actual);
+                shape = mix(shape, 0x7F);
+            }
+            continue;
+        }
+        if !seen.insert(id) {
+            continue;
+        }
+        let op = arena.op(id);
+        let children = arena.children_of(id);
+        if children.is_empty() {
+            // Bare symbol that is not a declared input.
+            return None;
+        }
+        let order = normalized_order(arena, op, children, &input_index, keys)?;
+        for &raw_index in order.iter().rev() {
+            stack.push((children[raw_index], op, raw_index));
+        }
+    }
+    Some((values, shape))
+}
+
+/// Cheap structural fingerprint used on every call. Unlike [`build_plan`] it
+/// interns nothing: hits are decided and patched from a plain hash walk.
+fn quick_plan(arena: &Arena, inputs: &[ExprId], outputs: &[ExprId]) -> Option<QuickPlan> {
+    let keys = compute_keys(arena, inputs, outputs, false)?;
+    let mut input_index: HashMap<ExprId, usize> = HashMap::with_capacity(inputs.len());
+    for (i, &id) in inputs.iter().enumerate() {
+        input_index.insert(id, i);
     }
 
     let mut structure = mix(0x9D, outputs.len() as u64);
@@ -387,42 +489,18 @@ fn quick_plan(arena: &Arena, inputs: &[ExprId], outputs: &[ExprId]) -> Option<Qu
         let key = if let Some(&slot) = input_index.get(&out) {
             mix(0x11, slot as u64)
         } else if arena.coeff_of(out).is_some() {
-            const_child_key(arena, out, Op::Zero, 0, &mut values, &mut shape)?
+            const_info(arena, out, Op::Zero, 0)?.0
         } else {
-            *hashes.get(&out)?
+            *keys.get(&out)?
         };
         structure = mix(structure, key);
     }
+    let (values, shape) = collect_values(arena, inputs, outputs, &keys)?;
     Some(QuickPlan {
         structure,
         shape,
         values,
     })
-}
-
-fn const_child_key(
-    arena: &Arena,
-    child: ExprId,
-    parent_op: Op,
-    index: usize,
-    values: &mut Vec<f64>,
-    shape: &mut u64,
-) -> Option<u64> {
-    let coeff = arena.coeff_of(child)?;
-    let actual = coeff_to_f64(arena, coeff);
-    let shape_sensitive = match (parent_op, index) {
-        (Op::Pow, 1) => true,
-        (Op::Mul, 0) => actual == -1.0 || actual == 1.0,
-        _ => false,
-    };
-    if shape_sensitive {
-        *shape = mix(*shape, actual.to_bits());
-        Some(mix(0x1E, actual.to_bits()))
-    } else {
-        values.push(actual);
-        *shape = mix(*shape, 0x7F);
-        Some(0x7F)
-    }
 }
 
 fn build_plan(arena: &Arena, inputs: &[ExprId], outputs: &[ExprId]) -> Option<Plan> {
@@ -438,6 +516,7 @@ fn build_plan(arena: &Arena, inputs: &[ExprId], outputs: &[ExprId]) -> Option<Pl
     if !cacheable(arena, inputs, outputs) {
         return None;
     }
+    let keys = compute_keys(arena, inputs, outputs, true)?;
 
     // Placeholder input symbols, in caller order.
     let input_placeholders: Vec<ExprId> = (0..inputs.len())
@@ -447,121 +526,167 @@ fn build_plan(arena: &Arena, inputs: &[ExprId], outputs: &[ExprId]) -> Option<Pl
         })
         .collect();
 
+    enum Slot {
+        Ready(ExprId),
+        Pending(ExprId),
+    }
+    enum Frame {
+        /// Output root by index.
+        Root(usize),
+        /// Descend into a composite node (first visit only).
+        Enter(ExprId),
+        /// Produce the skeleton leaf/child for one child edge.
+        Child {
+            parent: ExprId,
+            slot: usize,
+            child: ExprId,
+            raw_index: usize,
+        },
+        /// Intern the node once all child skeleton ids exist.
+        Build(ExprId),
+    }
+
     let mut memo: HashMap<ExprId, ExprId> = HashMap::new();
+    let mut nodes: HashMap<ExprId, Vec<Slot>> = HashMap::new();
+    let mut seen: HashSet<ExprId> = HashSet::new();
     let mut values: Vec<f64> = Vec::new();
     let mut sentinels: Vec<f64> = Vec::new();
     let mut shape: u64 = 0x51;
-    let mut order: Vec<(ExprId, bool)> = Vec::new();
-    for &out in outputs.iter().rev() {
-        order.push((out, false));
-    }
+    let mut root_slots: Vec<Option<ExprId>> = vec![None; outputs.len()];
 
-    while let Some((id, ready)) = order.pop() {
-        if input_index.contains_key(&id) {
-            memo.entry(id)
-                .or_insert(input_placeholders[input_index[&id]]);
-            continue;
-        }
-        if !ready {
-            if memo.contains_key(&id) {
-                continue;
-            }
-            let children = arena.children_of(id);
-            if children.is_empty() {
-                continue; // numeric/Sym leaf handled by the parent or output
-            }
-            order.push((id, true));
-            for &c in children.iter().rev() {
-                if !input_index.contains_key(&c) && !memo.contains_key(&c) {
-                    order.push((c, false));
+    let mut stack: Vec<Frame> = Vec::with_capacity(outputs.len() * 4);
+    for i in (0..outputs.len()).rev() {
+        stack.push(Frame::Root(i));
+    }
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Root(index) => {
+                let id = outputs[index];
+                if let Some(&slot) = input_index.get(&id) {
+                    root_slots[index] = Some(input_placeholders[slot]);
+                } else if arena.coeff_of(id).is_some() {
+                    root_slots[index] = Some(build_const_leaf(
+                        arena,
+                        id,
+                        Op::Zero,
+                        0,
+                        &mut values,
+                        &mut sentinels,
+                        &mut shape,
+                    )?);
+                } else if !memo.contains_key(&id) && !seen.contains(&id) {
+                    stack.push(Frame::Enter(id));
                 }
             }
-            continue;
+            Frame::Enter(id) => {
+                if input_index.contains_key(&id) || arena.coeff_of(id).is_some() {
+                    continue;
+                }
+                if !seen.insert(id) {
+                    continue;
+                }
+                let op = arena.op(id);
+                let children = arena.children_of(id);
+                if children.is_empty() {
+                    return None;
+                }
+                let order = normalized_order(arena, op, children, &input_index, &keys)?;
+                let mut slots = Vec::with_capacity(order.len());
+                for &raw_index in &order {
+                    let child = children[raw_index];
+                    if let Some(&slot) = input_index.get(&child) {
+                        slots.push(Slot::Ready(input_placeholders[slot]));
+                    } else if arena.coeff_of(child).is_some() {
+                        // Replaced by the `Child` frame below.
+                        slots.push(Slot::Ready(ExprId::ZERO));
+                    } else {
+                        slots.push(Slot::Pending(child));
+                    }
+                }
+                nodes.insert(id, slots);
+                stack.push(Frame::Build(id));
+                for slot in (0..order.len()).rev() {
+                    stack.push(Frame::Child {
+                        parent: id,
+                        slot,
+                        child: children[order[slot]],
+                        raw_index: order[slot],
+                    });
+                }
+            }
+            Frame::Child {
+                parent,
+                slot,
+                child,
+                raw_index,
+            } => {
+                if input_index.contains_key(&child) {
+                    continue;
+                }
+                if arena.coeff_of(child).is_some() {
+                    let sk = build_const_leaf(
+                        arena,
+                        child,
+                        arena.op(parent),
+                        raw_index,
+                        &mut values,
+                        &mut sentinels,
+                        &mut shape,
+                    )?;
+                    nodes.get_mut(&parent)?[slot] = Slot::Ready(sk);
+                } else if !seen.contains(&child) && !memo.contains_key(&child) {
+                    stack.push(Frame::Enter(child));
+                }
+            }
+            Frame::Build(id) => {
+                let slots = nodes.remove(&id)?;
+                let mut sk_children: Vec<ExprId> = Vec::with_capacity(slots.len());
+                for slot in slots {
+                    sk_children.push(match slot {
+                        Slot::Ready(sk) => sk,
+                        Slot::Pending(child) => *memo.get(&child)?,
+                    });
+                }
+                let op = arena.op(id);
+                if matches!(op, Op::Add | Op::Mul) {
+                    sk_children.sort_by(|&a, &b| arena.cmp_canonical(a, b));
+                }
+                let sk = if op == Op::Ext {
+                    // Extension records live in a side table; re-interning the
+                    // bare node would leave `ext_of == None` behind.
+                    let ext = arena.ext_of(id)?;
+                    arena.intern_ext(RegionKind::Base, ext, &sk_children)
+                } else if op == Op::Fun {
+                    if let Some(func) = arena.fun_custom_symbol(id) {
+                        // `sk_children` is the logical `[args...]` view; the
+                        // physical `[fun_sym_id, args...]` layout is rebuilt by
+                        // the constructor.
+                        arena.intern_custom_fun(RegionKind::Base, func, &sk_children)
+                    } else {
+                        arena.intern_node(RegionKind::Base, op, arena.node(id).flags, &sk_children)
+                    }
+                } else {
+                    arena.intern_node(RegionKind::Base, op, arena.node(id).flags, &sk_children)
+                };
+                memo.insert(id, sk);
+            }
         }
-        memo.insert(id, {
-            let sk = build_composite(
-                arena,
-                id,
-                &input_index,
-                &input_placeholders,
-                &memo,
-                &mut values,
-                &mut sentinels,
-                &mut shape,
-            )?;
-            sk
-        });
     }
 
     let mut output_placeholders = Vec::with_capacity(outputs.len());
-    for &out in outputs {
-        let sk = if input_index.contains_key(&out) {
-            input_placeholders[input_index[&out]]
-        } else if let Some(&sk) = memo.get(&out) {
-            sk
-        } else {
-            // A bare numeric leaf output.
-            let leaf = build_const_leaf(
-                arena,
-                out,
-                Op::Zero,
-                0,
-                &mut values,
-                &mut sentinels,
-                &mut shape,
-            )?;
-            leaf
+    for (index, &out) in outputs.iter().enumerate() {
+        let sk = match root_slots[index] {
+            Some(sk) => sk,
+            None => *memo.get(&out)?,
         };
         output_placeholders.push(sk);
     }
-    let _ = shape;
     Some(Plan {
         input_placeholders,
         output_placeholders,
         values,
         sentinels,
     })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_composite(
-    arena: &Arena,
-    id: ExprId,
-    input_index: &HashMap<ExprId, usize>,
-    input_placeholders: &[ExprId],
-    memo: &HashMap<ExprId, ExprId>,
-    values: &mut Vec<f64>,
-    sentinels: &mut Vec<f64>,
-    shape: &mut u64,
-) -> Option<ExprId> {
-    let op = arena.op(id);
-    let children = arena.children_of(id);
-    let mut sk_children: Vec<ExprId> = Vec::with_capacity(children.len());
-    for (index, &child) in children.iter().enumerate() {
-        let sk = if let Some(&slot) = input_index.get(&child) {
-            input_placeholders[slot]
-        } else if !arena.children_of(child).is_empty() {
-            *memo.get(&child)?
-        } else if matches!(arena.op(child), Op::Zero | Op::Int | Op::Rat) {
-            build_const_leaf(arena, child, op, index, values, sentinels, shape)?
-        } else {
-            // Bare symbol that is not a declared input: let the compiler
-            // report MissingInput rather than caching a malformed skeleton.
-            return None;
-        };
-        sk_children.push(sk);
-    }
-    if matches!(op, Op::Add | Op::Mul) {
-        sk_children.sort_by(|&a, &b| arena.cmp_canonical(a, b));
-    }
-    if op == Op::Fun {
-        if let Some(func) = arena.fun_custom_symbol(id) {
-            // `sk_children` is the logical `[args...]` view; the physical
-            // layout `[fun_sym_id, args...]` is rebuilt by the constructor.
-            return Some(arena.intern_custom_fun(RegionKind::Base, func, &sk_children));
-        }
-    }
-    Some(arena.intern_node(RegionKind::Base, op, arena.node(id).flags, &sk_children))
 }
 
 /// Creates the skeleton leaf for one numeric occurrence, choosing between a
@@ -576,14 +701,7 @@ fn build_const_leaf(
     shape: &mut u64,
 ) -> Option<ExprId> {
     let coeff = arena.coeff_of(child)?;
-    let actual = coeff_to_f64(arena, coeff);
-    let shape_sensitive = match (parent_op, index) {
-        // Pow exponent: lowering selects Recip/Square/Powi/Powf by value.
-        (Op::Pow, 1) => true,
-        // A -1 (or 1) Mul coefficient selects Neg (or omission).
-        (Op::Mul, 0) => actual == -1.0 || actual == 1.0,
-        _ => false,
-    };
+    let (_, actual, shape_sensitive) = const_info(arena, child, parent_op, index)?;
     if shape_sensitive {
         *shape = mix(*shape, actual.to_bits());
         return Some(arena.intern_int(RegionKind::Base, coeff));

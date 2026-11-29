@@ -19,6 +19,7 @@ use zym_core::primes::pow_mod_u64;
 use zym_core::{Arena, Coeff8, ConstId, ExprId, ExtKind, FunKind, Op, RegionKind, SymbolId};
 
 use crate::cpe::{CpePlan, Operand};
+use crate::norm;
 use crate::{JitError, MAX_SSA};
 
 /// One 8-byte three-address instruction.
@@ -655,6 +656,13 @@ struct Lowering<'a> {
     use_count: HashMap<ExprId, u32>,
     supports_fp30: bool,
     outputs: Vec<ExprId>,
+    /// Value-independent structural keys, used to order commutative operands
+    /// so that isomorphic expressions lower to the same instruction stream.
+    shape_keys: HashMap<ExprId, u64>,
+    /// Structural keys of caller-bound leaves (inputs and params).
+    bound_keys: HashMap<ExprId, u64>,
+    /// Structural keys of promoted CPE temporaries.
+    temp_keys: Vec<u64>,
 }
 
 impl<'a> Lowering<'a> {
@@ -726,6 +734,9 @@ impl<'a> Lowering<'a> {
             use_count: HashMap::new(),
             supports_fp30: true,
             outputs: outputs.to_vec(),
+            shape_keys: HashMap::new(),
+            bound_keys: HashMap::new(),
+            temp_keys: Vec::new(),
         })
     }
 
@@ -758,7 +769,38 @@ impl<'a> Lowering<'a> {
         self.binding_of(id).is_some()
     }
 
+    /// Computes the value-independent ordering keys before lowering.
+    fn prepare_order_keys(&mut self) {
+        let mut bound = HashMap::with_capacity(self.input_index.len() + self.param_index.len());
+        for (&id, &slot) in &self.input_index {
+            bound.insert(id, norm::mix(0x11, slot as u64));
+        }
+        for (&id, &slot) in &self.param_index {
+            bound.insert(id, norm::mix(0x12, slot as u64));
+        }
+        self.shape_keys = norm::compute_keys(self.arena, &bound, &self.outputs);
+        self.bound_keys = bound;
+    }
+
+    /// Keys for promoted CPE temporaries, derived from their plan operands so
+    /// the order does not depend on promotion order.
+    fn compute_temp_keys(&mut self) {
+        let mut temp_keys = Vec::with_capacity(self.cpe.temps.len());
+        for temp in &self.cpe.temps {
+            let left = norm::operand_key(temp.left, &self.shape_keys, &temp_keys);
+            let right = norm::operand_key(temp.right, &self.shape_keys, &temp_keys);
+            let (lo, hi) = if left <= right {
+                (left, right)
+            } else {
+                (right, left)
+            };
+            temp_keys.push(norm::mix(temp.op as u64, norm::mix(lo, hi)));
+        }
+        self.temp_keys = temp_keys;
+    }
+
     fn run(mut self) -> Result<FlatProgram, JitError> {
+        self.prepare_order_keys();
         let order = self.topological_order()?;
         if order.len() > MAX_SSA {
             return Err(JitError::TooLarge {
@@ -778,6 +820,7 @@ impl<'a> Lowering<'a> {
             self.opts.enable_cpe && order.len() >= self.opts.cpe_min_ops,
             &self.folded,
         );
+        self.compute_temp_keys();
         self.temp_ssa = vec![None; self.cpe.temps.len()];
 
         for &id in &order {
@@ -829,7 +872,16 @@ impl<'a> Lowering<'a> {
                     count: children.len(),
                 });
             }
-            for &c in children.iter().rev() {
+            let order = norm::ordered_children(
+                self.arena,
+                self.arena.op(id),
+                children,
+                &self.bound_keys,
+                &self.shape_keys,
+            )
+            .unwrap_or_else(|| (0..children.len()).collect());
+            for &index in order.iter().rev() {
+                let c = children[index];
                 if !visited.contains(&c) {
                     stack.push((c, false));
                 }
@@ -1388,14 +1440,25 @@ impl<'a> Lowering<'a> {
     }
 
     fn operand_list(&self, id: ExprId) -> Vec<Operand> {
-        if let Some(list) = self.cpe.lists.get(&id) {
-            return list.clone();
+        let mut list = match self.cpe.lists.get(&id) {
+            Some(list) => list.clone(),
+            None => self
+                .arena
+                .children(id)
+                .iter()
+                .map(|&c| Operand::Expr(c))
+                .collect(),
+        };
+        // Order commutative operands by structural shape, not by the literal
+        // values that canonical `Add`/`Mul` storage sorts by. This keeps FMA
+        // accumulator selection (and therefore rounding) identical for
+        // expressions that differ only in patchable constants.
+        if matches!(self.arena.op(id), Op::Add | Op::Mul) && list.len() > 1 {
+            list.sort_by_cached_key(|&operand| {
+                norm::operand_key(operand, &self.shape_keys, &self.temp_keys)
+            });
         }
-        self.arena
-            .children(id)
-            .iter()
-            .map(|&c| Operand::Expr(c))
-            .collect()
+        list
     }
 
     fn is_const_operand(&self, operand: Operand) -> bool {
