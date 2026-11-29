@@ -177,13 +177,42 @@ impl WorkPool {
                     call(data, i);
                 }))
                 .is_ok();
-                slot.finished.fetch_add(1, Ordering::Release);
+                // Publish the crash before `finished`. The counter increments
+                // are `AcqRel`, so the modification-order chain carries every
+                // worker's release store to the dispatcher's final `finished`
+                // load; otherwise a panic on a non-last task could be missed
+                // and `map` could read an uninitialised slot.
                 if !ok {
                     slot.crashed.store(true, Ordering::Release);
+                }
+                slot.finished.fetch_add(1, Ordering::AcqRel);
+                if !ok {
                     break;
                 }
             }
             self.acks[wid].store(epoch, Ordering::Release);
+        }
+    }
+
+    /// Waits until every spawned worker has acknowledged `epoch`.
+    ///
+    /// Only used on the panic path: the caller is about to drop the stack
+    /// closure `F`, so no worker may still be able to dereference `data`.
+    fn wait_for_acks(&self, epoch: u64) {
+        let workers = self.worker_count.load(Ordering::Acquire) as usize;
+        loop {
+            let mut ready = true;
+            for ack in self.acks.iter().take(workers + 1).skip(1) {
+                if ack.load(Ordering::Acquire) < epoch {
+                    ready = false;
+                    break;
+                }
+            }
+            if ready {
+                break;
+            }
+            self.unpark_parked();
+            std::thread::sleep(Duration::from_micros(50));
         }
     }
 
@@ -203,7 +232,7 @@ impl WorkPool {
             loop {
                 let mut ready = true;
                 let workers = self.worker_count.load(Ordering::Acquire) as usize;
-                for ack in self.acks[1..=workers].iter() {
+                for ack in self.acks.iter().take(workers + 1).skip(1) {
                     if ack.load(Ordering::Acquire) < need {
                         ready = false;
                         break;
@@ -226,7 +255,10 @@ impl WorkPool {
         slot.data.store(data as *mut (), Ordering::Relaxed);
         slot.call.store(call as usize, Ordering::Relaxed);
         slot.n_tasks.store(n_tasks, Ordering::Relaxed);
-        slot.next.store(0, Ordering::Relaxed);
+        // Task 0 is reserved for the dispatching thread: `next` is published
+        // before the epoch, so workers always start at task 1 and the
+        // dispatcher's first call is deterministic (panic-path coverage).
+        slot.next.store(1, Ordering::Relaxed);
         slot.finished.store(0, Ordering::Relaxed);
         slot.crashed.store(false, Ordering::Relaxed);
         slot.epoch.store(epoch, Ordering::Release);
@@ -235,10 +267,24 @@ impl WorkPool {
         let workers = self.worker_count.load(Ordering::Acquire) as usize;
         self.unpark_parked();
 
+        // The dispatcher's own call must be contained exactly like a worker's.
+        // Unwinding here would drop `f` while workers still dereference `data`.
+        let mut crashed: Option<Box<dyn std::any::Any + Send>> = None;
+        let first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            call(data, 0);
+        }));
+        if first.is_err() {
+            slot.crashed.store(true, Ordering::Release);
+        }
+        slot.finished.fetch_add(1, Ordering::AcqRel);
+        if let Err(payload) = first {
+            crashed = Some(payload);
+        }
+
         // The dispatcher takes a fair share and then steals only if the
         // remaining tasks stop making progress.
         let quota = (n_tasks / (workers + 1)).max(1);
-        let mut mine = 0usize;
+        let mut mine = 1usize;
         loop {
             let finished = slot.finished.load(Ordering::Acquire);
             if finished >= n_tasks {
@@ -247,9 +293,19 @@ impl WorkPool {
             if mine < quota {
                 let i = slot.next.fetch_add(1, Ordering::Relaxed);
                 if i < n_tasks {
-                    unsafe { call(data, i) };
-                    slot.finished.fetch_add(1, Ordering::Release);
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                        call(data, i);
+                    }));
+                    if res.is_err() {
+                        slot.crashed.store(true, Ordering::Release);
+                    }
+                    slot.finished.fetch_add(1, Ordering::AcqRel);
                     mine += 1;
+                    if let Err(payload) = res {
+                        if crashed.is_none() {
+                            crashed = Some(payload);
+                        }
+                    }
                     continue;
                 }
             }
@@ -259,14 +315,31 @@ impl WorkPool {
             if slot.finished.load(Ordering::Acquire) == finished {
                 let i = slot.next.fetch_add(1, Ordering::Relaxed);
                 if i < n_tasks {
-                    unsafe { call(data, i) };
-                    slot.finished.fetch_add(1, Ordering::Release);
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                        call(data, i);
+                    }));
+                    if res.is_err() {
+                        slot.crashed.store(true, Ordering::Release);
+                    }
+                    slot.finished.fetch_add(1, Ordering::AcqRel);
+                    if let Err(payload) = res {
+                        if crashed.is_none() {
+                            crashed = Some(payload);
+                        }
+                    }
                 } else {
                     std::thread::yield_now();
                 }
             }
         }
         if slot.crashed.load(Ordering::Acquire) {
+            // All tasks have finished, but a worker may still be between its
+            // last task and its acknowledgement. Wait for the epoch to be
+            // acknowledged before `f` is dropped, then propagate the panic.
+            self.wait_for_acks(epoch);
+            if let Some(payload) = crashed {
+                std::panic::resume_unwind(payload);
+            }
             for i in 0..n_tasks {
                 f(i);
             }

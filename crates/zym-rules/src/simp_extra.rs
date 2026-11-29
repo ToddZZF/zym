@@ -670,7 +670,7 @@ fn rationalize_denominator(
             } else {
                 arena.mul(region, &rest)
             };
-            den = arena.mul(region, &[rad, rest_prod, rest_prod]);
+            den = arena.mul(region, &[rad, rest_prod]);
             continue;
         }
         // Pick the last term that carries a square root and conjugate it away:

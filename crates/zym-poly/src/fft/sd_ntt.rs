@@ -285,7 +285,8 @@ pub fn mul_univar_sd_ntt(a: &MPoly, b: &MPoly, arena: &Arena) -> Option<MPoly> {
             word |= (k as u64) << ctx.slot_shift(slot);
         }
         out.exps.push(word);
-        out.coeffs.push(Coeff8::from_i128(value, &arena.base_big));
+        out.coeffs
+            .push(Coeff8::from_i128(value, &arena.big_for(ctx.region)));
     }
     Some(out)
 }
@@ -329,7 +330,10 @@ mod tests {
             assert_eq!(ks.exps, ntt.exps, "len={len} exponents");
             assert_eq!(ks.coeffs.len(), ntt.coeffs.len(), "len={len} length");
             for (x, y) in ks.coeffs.iter().zip(ntt.coeffs.iter()) {
-                assert!(x.content_eq(*y, &arena.base_big), "len={len} coefficient");
+                assert!(
+                    x.content_eq(*y, &arena.big_for(ctx.region)),
+                    "len={len} coefficient"
+                );
             }
             let time = |f: &dyn Fn() -> Option<MPoly>| {
                 let mut best = f64::INFINITY;

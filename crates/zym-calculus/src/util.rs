@@ -99,24 +99,41 @@ pub(crate) fn free_of(arena: &Arena, expr: ExprId, var: SymbolId) -> bool {
     !zym_rules::depends_on(arena, expr, var)
 }
 
-/// Registers a fresh internal symbol derived from `stem`.
+/// Number of deterministic helper names probed per stem.
 ///
-/// The name is probed against the (append-only) symbol table, so repeated
-/// calls inside one arena receive distinct names even when the arena is a
-/// reused thread-local pool.
-pub(crate) fn fresh_symbol(arena: &Arena, stem: &str) -> SymbolId {
-    // A process-wide counter makes the probe amortised O(1). The previous
-    // linear scan restarted at zero every call against an append-only symbol
-    // table, so a long-lived thread-local arena paid O(calls) formats and
-    // lookups per expansion.
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    loop {
-        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let name = format!("{stem}#{n}");
-        if arena.symbols.lookup(&name).is_none() {
-            return arena.symbol(&name);
+/// A handful is enough for nested rewriting: an expression only forces the
+/// next index when it already contains the candidate symbol.
+const SYMBOL_POOL: u32 = 64;
+
+/// Returns a helper symbol derived from `stem` that does **not** occur free in
+/// any of `avoid`.
+///
+/// The names come from a small fixed pool (`{stem}_0`, `{stem}_1`, ...), so
+/// repeated `limit` / `series` calls on the same expression reuse the exact
+/// same `SymbolId` instead of appending a new row to the (never reclaimed)
+/// symbol table. Callers pass the expression they are about to rewrite; the
+/// pool grows to the next index only when the candidate is already present,
+/// which keeps nested rewrites capture-free.
+pub(crate) fn fresh_symbol(arena: &Arena, stem: &str, avoid: &[ExprId]) -> SymbolId {
+    for i in 0..SYMBOL_POOL {
+        let name = format!("{stem}_{i}");
+        match arena.symbols.lookup(&name) {
+            Some(id) => {
+                if avoid.iter().all(|&e| free_of(arena, e, id)) {
+                    return id;
+                }
+            }
+            // A name absent from the table cannot occur in any expression
+            // owned by this arena, so the candidate is safe to intern.
+            None => return arena.symbol(&name),
         }
     }
+    // Pathological input that mentions every pooled name. Derive the fallback
+    // from the expression content so repeated calls still share one symbol.
+    let hash = avoid.iter().fold(0u64, |acc, &e| {
+        acc.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ arena.meta(e).hash64
+    });
+    arena.symbol(&format!("{stem}#{hash:016x}"))
 }
 
 /// Canonical `base^exp` in `kind`, refusing the undefined `0^non-positive`.
@@ -618,5 +635,31 @@ fn term_degree(
             Some((deg, arena.mul(RegionKind::Base, &coeffs)))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fresh_symbols_reuse_a_stable_pool() {
+        let arena = Arena::new(1);
+        let var = arena.symbol("x");
+        let x = arena.intern_sym(RegionKind::Base, var);
+
+        let first = fresh_symbol(&arena, "__zym_t", &[x]);
+        let before = arena.symbols.len();
+        for _ in 0..1000 {
+            assert_eq!(fresh_symbol(&arena, "__zym_t", &[x]), first);
+        }
+        assert_eq!(arena.symbols.len(), before, "pool must not grow");
+
+        // A candidate already present in the expression forces the next index,
+        // so a nested rewrite cannot capture the outer helper.
+        let t0 = arena.intern_sym(RegionKind::Base, first);
+        let second = fresh_symbol(&arena, "__zym_t", &[t0]);
+        assert_ne!(second, first);
+        assert_eq!(fresh_symbol(&arena, "__zym_t", &[x]), first);
     }
 }

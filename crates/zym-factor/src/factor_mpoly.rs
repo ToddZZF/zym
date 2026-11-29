@@ -176,7 +176,7 @@ fn primitive_with_monomial(p: &MPoly, arena: &Arena) -> MPoly {
 }
 
 fn eval_nonmain(p: &MPoly, main_var: usize, alpha: &[Coeff8], arena: &Arena) -> Vec<Coeff8> {
-    let big: &BigArena = &arena.base_big;
+    let big: &BigArena = arena.big_for(p.ctx.region);
     let d = zpoly::deg_in_var(p, main_var) as usize;
     let mut out = vec![Coeff8::ZERO; d + 1];
     let mut vars = vec![0u64; p.ctx.nvars];
@@ -298,7 +298,7 @@ impl<'a> RecSearch<'a> {
                     _ => true,
                 };
                 if passes {
-                    let big = &self.arena.base_big;
+                    let big = self.arena.big_for(self.rem.ctx.region);
                     if self.rem.divides(p, big).is_some() {
                         return Some((Vec::new(), p.clone()));
                     }
@@ -337,7 +337,7 @@ impl<'a> RecSearch<'a> {
 }
 
 fn recombine_monic(f: &MPoly, main_var: usize, lifted: &[MPoly], arena: &Arena) -> Vec<MPoly> {
-    let big = &arena.base_big;
+    let big = arena.big_for(f.ctx.region);
     let mut rem = f.clone();
     let mut avail = vec![true; lifted.len()];
     let mut out: Vec<MPoly> = Vec::new();
@@ -391,7 +391,7 @@ fn eval_scalar_nonmain(
     alpha: &[Coeff8],
     arena: &Arena,
 ) -> Option<Coeff8> {
-    let big = &arena.base_big;
+    let big = arena.big_for(p.ctx.region);
     let mut acc = Coeff8::ZERO;
     let mut vars = vec![0u64; p.ctx.nvars];
     for i in 0..p.len() {
@@ -426,7 +426,7 @@ fn eval_scalar_nonmain(
 /// modular factors unique. The monic transformation used by
 /// `monic_transform` then normalizes those targets to 1.
 fn wang_lcc_ok(lc_factors: &[MPoly], main_var: usize, alpha: &[Coeff8], arena: &Arena) -> bool {
-    let big = &arena.base_big;
+    let big = arena.big_for(lc_factors[0].ctx.region);
     let mut values: Vec<u128> = Vec::with_capacity(lc_factors.len());
     for c in lc_factors {
         let Some(v) = eval_scalar_nonmain(c, main_var, alpha, arena) else {
@@ -483,7 +483,7 @@ fn factor_monic_multivariate(
     arena: &Arena,
 ) -> Vec<MPoly> {
     let _stage = zym_core::timer("fmp.monic");
-    let big = &arena.base_big;
+    let big = arena.big_for(f.ctx.region);
     let d = zpoly::deg_in_var(f, main_var);
     if d <= 1 {
         return vec![f.clone()];
@@ -565,7 +565,7 @@ fn univar_from_dense(
     let mut out = MPoly::with_capacity(ctx.clone(), dense.len());
     let mut vars = vec![0u64; ctx.nvars];
     for (e, &c) in dense.iter().enumerate() {
-        if c.is_zero(&arena.base_big) {
+        if c.is_zero(&arena.big_for(ctx.region)) {
             continue;
         }
         vars[main_var] = e as u64;
@@ -633,7 +633,7 @@ fn assign_lcc_targets(
     alpha: &[Coeff8],
     arena: &Arena,
 ) -> Option<Vec<Vec<MPoly>>> {
-    let big = &arena.base_big;
+    let big = arena.big_for(a.ctx.region);
     if a_factors.is_empty() || univar.is_empty() {
         return None;
     }
@@ -779,7 +779,7 @@ fn assign_lcc_targets(
 /// is a single irreducible factor.
 fn recombine_subsets(f: &MPoly, main_var: usize, lifted: &[MPoly], arena: &Arena) -> Vec<MPoly> {
     let _stage = zym_core::timer("fmp.lcc.recombine");
-    let big: &BigArena = &arena.base_big;
+    let big: &BigArena = arena.big_for(f.ctx.region);
     let n = lifted.len();
     let mut avail = vec![true; n];
     let mut rem = f.clone();
@@ -855,7 +855,7 @@ fn recombine_subsets(f: &MPoly, main_var: usize, lifted: &[MPoly], arena: &Arena
 /// equal `2 * lead(r) * lead(next term)`; each accepted term cancels the
 /// current leading term of the remainder, so at most `|p|` terms are possible.
 fn exact_poly_sqrt(p: &MPoly, arena: &Arena) -> Option<MPoly> {
-    let big = &arena.base_big;
+    let big = arena.big_for(p.ctx.region);
     if p.is_empty() {
         return Some(MPoly::zero(&p.ctx));
     }
@@ -925,7 +925,7 @@ fn exact_poly_sqrt(p: &MPoly, arena: &Arena) -> Option<MPoly> {
 /// falls back to the lifting paths.
 fn try_quadratic_split(f: &MPoly, main_var: usize, arena: &Arena) -> Option<(MPoly, MPoly)> {
     let _stage = zym_core::timer("fmp.quad_split");
-    let big: &BigArena = &arena.base_big;
+    let big: &BigArena = arena.big_for(f.ctx.region);
     if zpoly::deg_in_var(f, main_var) != 2 {
         return None;
     }
@@ -1001,7 +1001,7 @@ fn lcc_specialization_screen(
     lifted: &[MPoly],
     arena: &Arena,
 ) -> bool {
-    let big = &arena.base_big;
+    let big = arena.big_for(primitive.ctx.region);
     let nz = primitive.ctx.nvars - 1;
     for attempt in 0..8usize {
         let beta = screen_point(attempt, nz);
@@ -1040,7 +1040,7 @@ fn try_lcc_factorization(
     arena: &Arena,
 ) -> Option<Vec<MPoly>> {
     let _stage = zym_core::timer("fmp.lcc");
-    let big = &arena.base_big;
+    let big = arena.big_for(primitive.ctx.region);
     let d = zpoly::deg_in_var(primitive, main_var);
     let nz = primitive.ctx.nvars - 1;
     for attempt in 0..4096usize {
@@ -1309,7 +1309,7 @@ pub(crate) fn factor_component(
     arena: &Arena,
 ) {
     let _stage = zym_core::timer("fmp.component");
-    let big: &BigArena = &arena.base_big;
+    let big: &BigArena = arena.big_for(comp.ctx.region);
     if comp.is_empty() || zpoly::is_constant(comp) {
         return;
     }
@@ -1650,7 +1650,7 @@ fn factor_multivariate_z_inner(f: &MPoly, arena: &Arena) -> Factorization {
 
 fn factor_multivariate_z_impl(f: &MPoly, arena: &Arena) -> Factorization {
     let _stage = zym_core::timer("fmp.entry");
-    let big: &BigArena = &arena.base_big;
+    let big: &BigArena = arena.big_for(f.ctx.region);
     let cleared = {
         let _t = zym_core::timer("fmp.clear");
         zpoly::clear_denominators(f, big).unwrap_or_else(|| f.clone())
@@ -1764,6 +1764,14 @@ fn factor_multivariate_z_impl(f: &MPoly, arena: &Arena) -> Factorization {
             (total, key, *m)
         });
     }
+    // Recover the exact scalar from the product. The modular/squarefree/
+    // monic-normalisation paths may have moved content around (or dropped a
+    // non-monic component's leading coefficient), so accumulating `unit`
+    // through the stages is not reliable. `exact_unit` enforces
+    // `f == unit * prod(f_i^m_i)` by construction.
+    if let Some(exact) = zpoly::exact_unit(f, &out, arena) {
+        unit = exact;
+    }
     {
         let _t = zym_core::timer("fmp.verify");
         debug_assert!(
@@ -1775,7 +1783,7 @@ fn factor_multivariate_z_impl(f: &MPoly, arena: &Arena) -> Factorization {
 }
 
 fn verify(unit: &Coeff8, factors: &[(MPoly, u32)], f: &MPoly, arena: &Arena) -> bool {
-    let big: &BigArena = &arena.base_big;
+    let big: &BigArena = arena.big_for(f.ctx.region);
     let ctx = f.ctx.clone();
     let mut acc = MPoly::constant(&ctx, *unit);
     for (p, m) in factors {

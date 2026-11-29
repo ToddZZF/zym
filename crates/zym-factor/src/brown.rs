@@ -518,7 +518,7 @@ pub fn gcd_brown_z(a: &MPoly, b: &MPoly, arena: &Arena) -> MPoly {
 /// Shared multi-prime driver for Brown (`sparse = false`) and Zippel
 /// (`sparse = true`).
 pub fn gcd_z_core(a: &MPoly, b: &MPoly, arena: &Arena, sparse: bool) -> MPoly {
-    let big = &arena.base_big;
+    let big = &arena.big_for(a.ctx.region);
     if a.is_empty() {
         return zpoly::primitive_positive(b, arena);
     }
@@ -644,7 +644,7 @@ pub fn gcd_z_core(a: &MPoly, b: &MPoly, arena: &Arena, sparse: bool) -> MPoly {
 }
 
 fn fallback_unavailable(a: &MPoly, b: &MPoly, arena: &Arena, allow_zippel: bool) -> MPoly {
-    let big = &arena.base_big;
+    let big = &arena.big_for(a.ctx.region);
     if allow_zippel {
         let zip = crate::zippel::gcd_zippel_z(a, b, arena);
         if !zip.is_empty() && a.divides(&zip, big).is_some() && b.divides(&zip, big).is_some() {
@@ -674,7 +674,8 @@ fn fallback_unavailable(a: &MPoly, b: &MPoly, arena: &Arena, allow_zippel: bool)
 }
 
 fn sanitize(p: &MPoly, arena: &Arena) -> MPoly {
-    let cleared = zpoly::clear_denominators(p, &arena.base_big).unwrap_or_else(|| p.clone());
+    let cleared =
+        zpoly::clear_denominators(p, arena.big_for(p.ctx.region)).unwrap_or_else(|| p.clone());
     zpoly::primitive_positive(&cleared, arena)
 }
 
@@ -773,7 +774,7 @@ impl CrtState {
             if sym == 0 {
                 continue;
             }
-            let c = Coeff8::demote(BigVal::from_integer(sym), &arena.base_big);
+            let c = Coeff8::demote(BigVal::from_integer(sym), arena.big_for(self.ctx.region));
             out.push_term(key, c);
         }
         out.normalize(arena);

@@ -118,9 +118,10 @@ impl MPoly {
 
     /// Sorts terms into descending monomial order and combines duplicates.
     pub fn normalize(&mut self, arena: &Arena) {
+        let big = arena.big_for(self.ctx.region);
         let n = self.len();
         if n <= 1 {
-            if n == 1 && self.coeffs[0].is_zero(&arena.base_big) {
+            if n == 1 && self.coeffs[0].is_zero(big) {
                 self.coeffs.clear();
                 self.exps.clear();
             }
@@ -130,7 +131,7 @@ impl MPoly {
         let ctx = &self.ctx;
         // Products assembled in monomial order (dense array kernels, Johnson)
         // need only the zero sweep; the O(n) scan is much cheaper than sorting.
-        if self.coeffs.iter().all(|c| !c.is_zero(&arena.base_big))
+        if self.coeffs.iter().all(|c| !c.is_zero(big))
             && (1..n).all(|i| monomial_cmp(ctx, self.exps_of(i - 1), self.exps_of(i)).is_gt())
         {
             return;
@@ -146,8 +147,8 @@ impl MPoly {
             if let Some(last_e) = new_exps.get(new_exps.len().saturating_sub(w)..) {
                 if !last_e.is_empty() && last_e == e {
                     let last = new_coeffs.len() - 1;
-                    let sum = new_coeffs[last].add(self.coeffs[i as usize], &arena.base_big);
-                    if sum.is_zero(&arena.base_big) {
+                    let sum = new_coeffs[last].add(self.coeffs[i as usize], big);
+                    if sum.is_zero(big) {
                         new_coeffs.pop();
                         new_exps.truncate(new_exps.len() - w);
                     } else {
@@ -275,20 +276,44 @@ impl MPoly {
     // DAG conversion
     // ------------------------------------------------------------------
 
+    /// Converts a Base-region polynomial DAG.
+    ///
+    /// `gens` must be `Op::Sym` nodes; they are matched by symbol identity, so
+    /// generator expressions from either region work with symbol leaves from
+    /// either region.
     pub fn from_dag(
         arena: &Arena,
         root: ExprId,
         gens: &[ExprId],
         ord: Ordering,
     ) -> Result<MPoly, PolyError> {
-        let ctx = MPolyCtx::new(gens.len(), ord);
+        Self::from_dag_in(arena, RegionKind::Base, root, gens, ord)
+    }
+
+    /// Converts a polynomial DAG whose coefficients are owned by `region`.
+    ///
+    /// Every ingested coefficient is retagged with `arena.coeff_for(region,
+    /// c)`, so a Scratch conversion never reads (or writes) `base_big`. All
+    /// subsequent coefficient arithmetic uses `arena.big_for(region)` through
+    /// the shared `MPolyCtx`.
+    pub fn from_dag_in(
+        arena: &Arena,
+        region: RegionKind,
+        root: ExprId,
+        gens: &[ExprId],
+        ord: Ordering,
+    ) -> Result<MPoly, PolyError> {
+        let ctx = MPolyCtx::new_in(region, gens.len(), ord);
+        let big = arena.big_for(region);
         let mut gen_index: StdHashMap<u32, usize, FixedState> =
             StdHashMap::with_hasher(FixedState::default());
         for (i, &g) in gens.iter().enumerate() {
             if arena.op(g) != Op::Sym {
                 return Err(PolyError::SymbolNotAGenerator);
             }
-            gen_index.insert(g.0, i);
+            // Match by symbol identity rather than `ExprId`: a Scratch DAG can
+            // reference Base symbol leaves (and vice versa).
+            gen_index.insert(arena.node(g).payload, i);
         }
 
         // The single context built above is borrowed by every constructor
@@ -314,10 +339,10 @@ impl MPoly {
                 Op::Zero => MPoly::zero(&ctx),
                 Op::Int | Op::Rat => {
                     let c = arena.coeff_of(id).unwrap();
-                    MPoly::constant(&ctx, c)
+                    MPoly::constant(&ctx, arena.coeff_for(region, c))
                 }
                 Op::Sym => {
-                    if let Some(&gi) = gen_index.get(&id.0) {
+                    if let Some(&gi) = gen_index.get(&n.payload) {
                         vars.fill(0);
                         vars[gi] = 1;
                         MPoly::term_from_vars(&ctx, &vars, Coeff8::ONE)
@@ -353,9 +378,7 @@ impl MPoly {
                 Op::Pow => {
                     let ch = arena.children_of(id);
                     let exp_coeff = arena.coeff_of(ch[1]).ok_or(PolyError::NonPolynomial)?;
-                    let e = exp_coeff
-                        .to_i64(&arena.base_big)
-                        .ok_or(PolyError::NonPolynomial)?;
+                    let e = exp_coeff.to_i64(big).ok_or(PolyError::NonPolynomial)?;
                     if e < 0 {
                         return Err(PolyError::NegativeExponent);
                     }
@@ -722,9 +745,10 @@ impl NmodMPoly {
     }
 
     pub fn from_mpoly(p: &MPoly, mod_ctx: Nmod, arena: &Arena) -> Result<Self, PolyError> {
+        let big = arena.big_for(p.ctx.region);
         let mut out = NmodMPoly::with_capacity(p.ctx.clone(), mod_ctx, p.len());
         for i in 0..p.len() {
-            let c = reduce_coeff(p.coeffs[i], mod_ctx, &arena.base_big)?;
+            let c = reduce_coeff(p.coeffs[i], mod_ctx, big)?;
             out.push_term(p.exps_of(i), c);
         }
         Ok(out)
@@ -737,14 +761,20 @@ impl NmodMPoly {
         ord: Ordering,
         mod_ctx: Nmod,
     ) -> Result<NmodMPoly, PolyError> {
-        let ctx = MPolyCtx::new(gens.len(), ord);
+        let region = if root.is_scratch() {
+            RegionKind::Scratch
+        } else {
+            RegionKind::Base
+        };
+        let ctx = MPolyCtx::new_in(region, gens.len(), ord);
+        let big = arena.big_for(region);
         let mut gen_index: StdHashMap<u32, usize, FixedState> =
             StdHashMap::with_hasher(FixedState::default());
         for (i, &g) in gens.iter().enumerate() {
             if arena.op(g) != Op::Sym {
                 return Err(PolyError::SymbolNotAGenerator);
             }
-            gen_index.insert(g.0, i);
+            gen_index.insert(arena.node(g).payload, i);
         }
         let mut memo: StdHashMap<ExprId, NmodMPoly, FixedState> =
             StdHashMap::with_hasher(FixedState::default());
@@ -760,13 +790,13 @@ impl NmodMPoly {
             let p = match n.op() {
                 Op::Zero => NmodMPoly::zero(&ctx, mod_ctx),
                 Op::Int | Op::Rat => {
-                    let c = reduce_coeff(arena.coeff_of(id).unwrap(), mod_ctx, &arena.base_big)?;
+                    let c = reduce_coeff(arena.coeff_of(id).unwrap(), mod_ctx, big)?;
                     let mut p = NmodMPoly::new(ctx.clone(), mod_ctx);
                     p.push_term(&vec![0u64; ctx.words_per_exp], c);
                     p
                 }
                 Op::Sym => {
-                    if let Some(&gi) = gen_index.get(&id.0) {
+                    if let Some(&gi) = gen_index.get(&n.payload) {
                         let mut vars = vec![0u64; gens.len()];
                         vars[gi] = 1;
                         let mut p = NmodMPoly::new(ctx.clone(), mod_ctx);
@@ -798,7 +828,7 @@ impl NmodMPoly {
                     let ch = arena.children_of(id);
                     let e = arena
                         .coeff_of(ch[1])
-                        .and_then(|c| c.to_i64(&arena.base_big))
+                        .and_then(|c| c.to_i64(big))
                         .ok_or(PolyError::NonPolynomial)?;
                     if e < 0 {
                         return Err(PolyError::NegativeExponent);
@@ -827,7 +857,7 @@ impl NmodMPoly {
         let mut vars = vec![0u64; self.ctx.nvars];
         for i in 0..self.len() {
             self.ctx.unpack(self.exps_of(i), &mut vars);
-            let coeff = Coeff8::from_i128(self.coeffs[i] as i128, &arena.base_big);
+            let coeff = Coeff8::from_i128(self.coeffs[i] as i128, &arena.big_for(self.ctx.region));
             let mut term = arena.intern_int(kind, coeff);
             for (vi, &e) in vars.iter().enumerate() {
                 if e == 0 {
@@ -880,6 +910,7 @@ fn add_polys_move(a: MPoly, b: &MPoly, arena: &Arena) -> MPoly {
 /// Merges the descending term streams `ae`/`ac` and `b` into `out`, which
 /// must have the same packing as `b`.
 fn merge_polys(out: &mut MPoly, ae: &[u64], ac: &[Coeff8], b: &MPoly, arena: &Arena) {
+    let big = arena.big_for(b.ctx.region);
     let w = b.ctx.words_per_exp;
     let alen = ac.len();
     let (mut i, mut j) = (0usize, 0usize);
@@ -904,8 +935,8 @@ fn merge_polys(out: &mut MPoly, ae: &[u64], ac: &[Coeff8], b: &MPoly, arena: &Ar
                 j += 1;
             }
             std::cmp::Ordering::Equal => {
-                let c = ac[i].add(b.coeffs[j], &arena.base_big);
-                if !c.is_zero(&arena.base_big) {
+                let c = ac[i].add(b.coeffs[j], big);
+                if !c.is_zero(big) {
                     out.push_term(&ae[i * w..(i + 1) * w], c);
                 }
                 i += 1;
@@ -979,20 +1010,21 @@ fn pow_monomial(base: &MPoly, e: u64, arena: &Arena) -> Option<MPoly> {
     if !ctx.fits(&vars) {
         return None;
     }
+    let big = arena.big_for(base.ctx.region);
     let mut k = e;
     let mut b = base.coeffs[0];
     let mut acc = Coeff8::ONE;
     while k > 0 {
         if k & 1 == 1 {
-            acc = acc.mul(b, &arena.base_big);
+            acc = acc.mul(b, big);
         }
         k >>= 1;
         if k > 0 {
-            b = b.mul(b, &arena.base_big);
+            b = b.mul(b, big);
         }
     }
     let mut out = MPoly::with_capacity(ctx.clone(), 1);
-    if !acc.is_zero(&arena.base_big) {
+    if !acc.is_zero(big) {
         out.push_term(&ctx.pack(&vars), acc);
     }
     Some(out)

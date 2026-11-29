@@ -1266,7 +1266,7 @@ fn series_local_impl(
     }
     if let Some(sign) = util::infinity_sign(local, point) {
         // t = sign/x, so x = sign/t.
-        let t_sym = util::fresh_symbol(local, "__zym_t");
+        let t_sym = util::fresh_symbol(local, "__zym_t", &[expr, point]);
         let t_expr = local.intern_sym(RegionKind::Base, t_sym);
         let t_inv = local.pow(RegionKind::Base, t_expr, local.int(RegionKind::Base, -1));
         let repl = if sign > 0 {
@@ -1275,7 +1275,7 @@ fn series_local_impl(
             local.neg(RegionKind::Base, t_inv)
         };
         let substituted = util::subs_symbol(local, RegionKind::Base, expr, var, repl);
-        let log_sym = util::fresh_symbol(local, "__zym_log");
+        let log_sym = util::fresh_symbol(local, "__zym_log", &[substituted]);
         if ratq::has_essential_singularity(local, substituted, t_sym) {
             return Err(CalculusError::Unsupported("essential singularity"));
         }
@@ -1304,7 +1304,7 @@ fn series_local_impl(
     let (t_sym, substituted) = if at_origin {
         (var, expr)
     } else {
-        let t_sym = util::fresh_symbol(local, "__zym_t");
+        let t_sym = util::fresh_symbol(local, "__zym_t", &[expr, point]);
         let t_expr = local.intern_sym(RegionKind::Base, t_sym);
         let offset = if direction < 0 {
             local.sub(RegionKind::Base, point, t_expr)
@@ -1316,7 +1316,7 @@ fn series_local_impl(
             util::subs_symbol(local, RegionKind::Base, expr, var, offset),
         )
     };
-    let log_sym = util::fresh_symbol(local, "__zym_log");
+    let log_sym = util::fresh_symbol(local, "__zym_log", &[substituted]);
     if allow_fast {
         if let Some(terms) = ratq_fast(local, substituted, t_sym, order) {
             return Ok((terms, order_c, log_sym));
@@ -1419,13 +1419,19 @@ pub fn remove_o(arena: &Arena, expr: ExprId) -> ExprId {
             let mut changed = false;
             for &c in children {
                 let nc = memo.get(&c).copied().unwrap_or(c);
-                if is_order_node(arena, nc) {
+                // Never drop an argument: `sin(O(x))` must become `sin(0)`
+                // (and then fold to 0), not the malformed zero-arity `sin()`.
+                // A zero argument is an identity for Add/Mul, so this also
+                // cleans up sums and products.
+                let nc = if is_order_node(arena, nc) {
                     changed = true;
-                    continue;
-                }
-                if nc != c {
-                    changed = true;
-                }
+                    ExprId::ZERO
+                } else {
+                    if nc != c {
+                        changed = true;
+                    }
+                    nc
+                };
                 children_out.push(nc);
             }
             if !changed {
@@ -1591,7 +1597,10 @@ impl Series {
     }
 
     fn ctx<'b>(&'b self, arena: &'b Arena) -> Ctx<'b> {
-        let log = util::fresh_symbol(arena, "__zym_log");
+        // Avoid reintroducing a symbol that already occurs in a coefficient
+        // (possible for a caller-built `Series`, whose fields are public).
+        let coeffs: Vec<ExprId> = self.terms.iter().map(|&(_, c)| c).collect();
+        let log = util::fresh_symbol(arena, "__zym_log", &coeffs);
         Ctx::new(arena, RegionKind::Scratch, self.var, self.order, log)
     }
 
@@ -1627,8 +1636,14 @@ impl Series {
                 rhs.order
             };
         let _scope = zym_core::ScratchScope::enter(arena);
+        let coeffs: Vec<ExprId> = self
+            .terms
+            .iter()
+            .chain(rhs.terms.iter())
+            .map(|&(_, c)| c)
+            .collect();
         let mut ctx = Ctx::new(arena, RegionKind::Scratch, self.var, order, {
-            util::fresh_symbol(arena, "__zym_log")
+            util::fresh_symbol(arena, "__zym_log", &coeffs)
         });
         ctx.depth = 0;
         let a = ctx.import(&self.terms);

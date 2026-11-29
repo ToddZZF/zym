@@ -14,7 +14,7 @@ pub fn add(a: &MPoly, b: &MPoly, arena: &Arena) -> MPoly {
 
 /// `a - b`.
 pub fn sub(a: &MPoly, b: &MPoly, arena: &Arena) -> MPoly {
-    add_polys(a, &neg(b, &arena.base_big), arena)
+    add_polys(a, &neg(b, arena.big_for(b.ctx.region)), arena)
 }
 
 /// `-a`.
@@ -136,11 +136,9 @@ pub fn derivative(p: &MPoly, var: usize, arena: &Arena) -> MPoly {
         if e == 0 {
             continue;
         }
-        let c = p.coeffs[i].mul(
-            Coeff8::from_i128(e as i128, &arena.base_big),
-            &arena.base_big,
-        );
-        if c.is_zero(&arena.base_big) {
+        let big = arena.big_for(p.ctx.region);
+        let c = p.coeffs[i].mul(Coeff8::from_i128(e as i128, big), big);
+        if c.is_zero(big) {
             continue;
         }
         vars[var] = e - 1;
@@ -247,7 +245,7 @@ pub fn primitive_positive(p: &MPoly, arena: &Arena) -> MPoly {
     if p.is_empty() {
         return p.clone();
     }
-    let big = &arena.base_big;
+    let big = arena.big_for(p.ctx.region);
     let (_, pp) = content_and_pp(p, big);
     if pp.is_empty() {
         return pp;
@@ -297,6 +295,43 @@ pub fn scalar_multiple(a: &MPoly, b: &MPoly, big: &BigArena) -> Option<Coeff8> {
     Some(c)
 }
 
+/// Exact product `∏ f_i^{m_i}` (without the scalar unit), repacked into the
+/// target context when needed. `None` when an intermediate cannot be
+/// represented in `ctx`.
+pub fn factor_product(
+    factors: &[(MPoly, u32)],
+    ctx: &zym_poly::ctx::MPolyCtx,
+    arena: &Arena,
+) -> Option<MPoly> {
+    let mut prod = MPoly::one(ctx);
+    for (p, m) in factors {
+        let p = p.repack_to_fit(ctx)?;
+        let mut q = MPoly::one(ctx);
+        for _ in 0..*m {
+            q = zym_poly::mul_johnson(&q, &p, arena);
+            q = q.repack_to_fit(ctx)?;
+        }
+        prod = zym_poly::mul_johnson(&prod, &q, arena);
+        prod = prod.repack_to_fit(ctx)?;
+    }
+    prod.normalize(arena);
+    Some(prod)
+}
+
+/// Exact scalar `c` with `target == c * ∏ f_i^{m_i}`.
+///
+/// The factorizers may legitimately return monic components (their scalar
+/// contents are not part of the factor), so the reconstructed unit is derived
+/// from the product instead of accumulated from intermediate contents. This is
+/// what makes `content * prod(f_i^m_i) == input` hold for non-monic inputs.
+pub fn exact_unit(target: &MPoly, factors: &[(MPoly, u32)], arena: &Arena) -> Option<Coeff8> {
+    let mut t = target.clone();
+    t.normalize(arena);
+    let big = arena.big_for(t.ctx.region);
+    let prod = factor_product(factors, &t.ctx, arena)?;
+    scalar_multiple(&t, &prod, big)
+}
+
 /// Reduces every coefficient modulo `p`.
 pub fn reduce_mod(p: &MPoly, m: Nmod, arena: &Arena) -> Option<NmodMPoly> {
     NmodMPoly::from_mpoly(p, m, arena).ok()
@@ -309,12 +344,13 @@ pub fn content_var(p: &MPoly, var: usize, arena: &Arena) -> MPoly {
         return MPoly::zero(&p.ctx);
     }
     let mut acc = primitive_positive(&coeffs[0].1, arena);
-    if is_constant(&acc) && acc.coeffs[0].to_i64(&arena.base_big) == Some(1) {
+    let big = arena.big_for(p.ctx.region);
+    if is_constant(&acc) && acc.coeffs[0].to_i64(big) == Some(1) {
         return acc;
     }
     for (_, c) in coeffs.iter().skip(1) {
         acc = crate::gcd_dispatch::gcd(&acc, c, arena);
-        if is_constant(&acc) && acc.coeffs[0].to_i64(&arena.base_big) == Some(1) {
+        if is_constant(&acc) && acc.coeffs[0].to_i64(big) == Some(1) {
             break;
         }
     }

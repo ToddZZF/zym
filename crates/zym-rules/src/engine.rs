@@ -17,7 +17,9 @@
 
 use hashbrown::HashMap;
 use smallvec::SmallVec;
-use zym_core::{Arena, ConstId, ExprId, FeatFlags, FunKind, NodeFlags, Op, RegionKind, SymbolId};
+use zym_core::{
+    Arena, ConstId, ExprId, ExtKind, FeatFlags, FunKind, NodeFlags, Op, RegionKind, SymbolId,
+};
 
 use crate::cost::{Measure, MeasureMode};
 use crate::discr_net::{DiscriminationNet, Head, RuleGate};
@@ -713,9 +715,27 @@ pub fn fold_ground_exact(ctx: &RuleCtx<'_>, id: ExprId) -> Option<ExprId> {
                 return None;
             }
             if matches!(kind, FunKind::Abs) {
+                // Exact complex literals have an exact modulus: |i| = 1,
+                // |3+4i| = 5. This must run before any `abs(z)^2 -> z^2`
+                // rewrite can be considered.
+                if let Some(z) = exact_complex(arena, args[0], 0) {
+                    if let Some((n, d)) = complex_abs(z) {
+                        return exact_rat(ctx, n, d);
+                    }
+                }
                 if let Some((n, d)) = expr_rational(arena, args[0]) {
                     let n = if n < 0 { -n } else { n };
                     return exact_rat(ctx, n, d);
+                }
+            }
+            if kind == FunKind::Sqrt {
+                // Principal exact square root of a genuinely complex literal:
+                // sqrt(-7+24i) = 3+4i, so sqrt((3+4i)^2) = 3+4i. Purely real
+                // arguments keep the real-domain `sqrt_value` policy below.
+                if let Some(z) = exact_complex(arena, args[0], 0) {
+                    if let Some(root) = complex_sqrt_principal(z) {
+                        return complex_expr(ctx, root);
+                    }
                 }
             }
             ground_table(ctx, id)
@@ -1167,6 +1187,10 @@ pub fn rebuild_node(arena: &Arena, region: RegionKind, id: ExprId, children: &[E
             }
         }
         Op::Fun => match arena.fun_kind(id) {
+            // Every builtin function is unary. Refuse to materialise a
+            // malformed `sin()` from a rebuild that lost an argument; keeping
+            // the original node is always sound.
+            Some(_) if children.len() != 1 => id,
             Some(kind) => arena.intern_fun(region, kind, children),
             None => match arena.fun_custom_symbol(id) {
                 // Physical storage is `[fun_sym_id, args...]`; `children`
@@ -1276,6 +1300,347 @@ pub fn exact_sqrt_rational(num: i128, den: i128) -> Option<(i128, i128)> {
     let n = isqrt_u128(num as u128)?;
     let d = isqrt_u128(den as u128)?;
     Some((n as i128, d as i128))
+}
+
+// ----------------------------------------------------------------------
+// Exact complex literals and real-domain gates
+// ----------------------------------------------------------------------
+
+/// Exact Gaussian rational `re + im*i` with reduced positive denominators.
+#[derive(Clone, Copy)]
+struct Cplx {
+    re: (i128, i128),
+    im: (i128, i128),
+}
+
+fn gcd_i128(a: i128, b: i128) -> i128 {
+    let (mut a, mut b) = (a.unsigned_abs(), b.unsigned_abs());
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a as i128
+}
+
+/// Reduces `n/d` with a positive denominator.
+fn rat_norm(n: i128, d: i128) -> Option<(i128, i128)> {
+    if d == 0 {
+        return None;
+    }
+    let (mut n, mut d) = (n, d);
+    if d < 0 {
+        n = n.checked_neg()?;
+        d = d.checked_neg()?;
+    }
+    let g = gcd_i128(n, d);
+    if g > 1 {
+        n /= g;
+        d /= g;
+    }
+    Some((n, d))
+}
+
+fn c_zero() -> Cplx {
+    Cplx {
+        re: (0, 1),
+        im: (0, 1),
+    }
+}
+
+fn c_add(a: Cplx, b: Cplx) -> Option<Cplx> {
+    let re = rat_norm(
+        a.re.0
+            .checked_mul(b.re.1)?
+            .checked_add(b.re.0.checked_mul(a.re.1)?)?,
+        a.re.1.checked_mul(b.re.1)?,
+    )?;
+    let im = rat_norm(
+        a.im.0
+            .checked_mul(b.im.1)?
+            .checked_add(b.im.0.checked_mul(a.im.1)?)?,
+        a.im.1.checked_mul(b.im.1)?,
+    )?;
+    Some(Cplx { re, im })
+}
+
+fn c_neg(a: Cplx) -> Option<Cplx> {
+    Some(Cplx {
+        re: (a.re.0.checked_neg()?, a.re.1),
+        im: (a.im.0.checked_neg()?, a.im.1),
+    })
+}
+
+fn c_mul(a: Cplx, b: Cplx) -> Option<Cplx> {
+    // (ar + ai i)(br + bi i) = (ar br - ai bi) + (ar bi + ai br) i.
+    let arbr = a.re.0.checked_mul(b.re.0)?;
+    let aibi = a.im.0.checked_mul(b.im.0)?;
+    let arbi = a.re.0.checked_mul(b.im.0)?;
+    let aibr = a.im.0.checked_mul(b.re.0)?;
+    let den = a.re.1.checked_mul(b.re.1)?;
+    let re = rat_norm(arbr.checked_sub(aibi)?, den)?;
+    let im = rat_norm(arbi.checked_add(aibr)?, den)?;
+    Some(Cplx { re, im })
+}
+
+/// Exact value of a literal complex expression (`Int`/`Rat`, `I`, an
+/// `ExtKind::Complex` leaf, and `Add`/`Mul`/small `Pow` over those).
+fn exact_complex(arena: &Arena, id: ExprId, depth: u32) -> Option<Cplx> {
+    if depth > 32 {
+        return None;
+    }
+    if let Some((n, d)) = expr_rational(arena, id) {
+        return Some(Cplx {
+            re: rat_norm(n, d)?,
+            im: (0, 1),
+        });
+    }
+    if arena.const_id(id) == Some(ConstId::I) {
+        return Some(Cplx {
+            re: (0, 1),
+            im: (1, 1),
+        });
+    }
+    if let Some(ext) = arena.ext_of(id) {
+        if ext.kind == ExtKind::Complex {
+            let ch = arena.children_of(id);
+            if ch.len() == 2 {
+                let (rn, rd) = expr_rational(arena, ch[0])?;
+                let (inn, ind) = expr_rational(arena, ch[1])?;
+                return Some(Cplx {
+                    re: rat_norm(rn, rd)?,
+                    im: rat_norm(inn, ind)?,
+                });
+            }
+        }
+        return None;
+    }
+    match arena.op(id) {
+        Op::Add => {
+            let mut acc = c_zero();
+            for &c in arena.children_of(id) {
+                acc = c_add(acc, exact_complex(arena, c, depth + 1)?)?;
+            }
+            Some(acc)
+        }
+        Op::Mul => {
+            let mut acc = Cplx {
+                re: (1, 1),
+                im: (0, 1),
+            };
+            for &c in arena.children_of(id) {
+                acc = c_mul(acc, exact_complex(arena, c, depth + 1)?)?;
+            }
+            Some(acc)
+        }
+        Op::Pow => {
+            let ch = arena.children_of(id);
+            if ch.len() != 2 {
+                return None;
+            }
+            let (en, ed) = expr_rational(arena, ch[1])?;
+            if ed != 1 || !(0..=8).contains(&en) {
+                return None;
+            }
+            let base = exact_complex(arena, ch[0], depth + 1)?;
+            let mut acc = Cplx {
+                re: (1, 1),
+                im: (0, 1),
+            };
+            for _ in 0..en {
+                acc = c_mul(acc, base)?;
+            }
+            Some(acc)
+        }
+        _ => None,
+    }
+}
+
+/// `|re + im*i|^2` as an exact rational.
+fn complex_norm_sq(z: Cplx) -> Option<(i128, i128)> {
+    let re2 = rat_norm(z.re.0.checked_mul(z.re.0)?, z.re.1.checked_mul(z.re.1)?)?;
+    let im2 = rat_norm(z.im.0.checked_mul(z.im.0)?, z.im.1.checked_mul(z.im.1)?)?;
+    c_add(
+        Cplx {
+            re: re2,
+            im: (0, 1),
+        },
+        Cplx {
+            re: im2,
+            im: (0, 1),
+        },
+    )
+    .map(|v| v.re)
+}
+
+/// Exact modulus of a complex literal, when the norm is a perfect rational
+/// square (`|i| = 1`, `|3+4i| = 5`).
+fn complex_abs(z: Cplx) -> Option<(i128, i128)> {
+    let (n, d) = complex_norm_sq(z)?;
+    exact_sqrt_rational(n, d)
+}
+
+/// Principal square root of a complex literal when both parts are exact
+/// rational squares (`sqrt(-7+24i) = 3+4i`). Genuinely real arguments are left
+/// to the real-domain path.
+fn complex_sqrt_principal(z: Cplx) -> Option<Cplx> {
+    if z.im.0 == 0 {
+        return None;
+    }
+    let (rn, rd) = complex_abs(z)?;
+    let two = rat_norm(2, 1)?;
+    // x^2 = (r + re)/2, y^2 = (r - re)/2.
+    let x2 = c_add(
+        Cplx {
+            re: (rn, rd),
+            im: (0, 1),
+        },
+        Cplx {
+            re: z.re,
+            im: (0, 1),
+        },
+    )
+    .and_then(|v| {
+        c_mul(
+            v,
+            Cplx {
+                re: (1, two.0),
+                im: (0, 1),
+            },
+        )
+    });
+    let y2 = c_add(
+        Cplx {
+            re: (rn, rd),
+            im: (0, 1),
+        },
+        c_neg(Cplx {
+            re: z.re,
+            im: (0, 1),
+        })?,
+    )
+    .and_then(|v| {
+        c_mul(
+            v,
+            Cplx {
+                re: (1, two.0),
+                im: (0, 1),
+            },
+        )
+    });
+    let (x2n, x2d) = x2?.re;
+    let (y2n, y2d) = y2?.re;
+    let (xn, xd) = exact_sqrt_rational(x2n, x2d)?;
+    let (yn, yd) = exact_sqrt_rational(y2n, y2d)?;
+    let ys = if z.im.0 < 0 { -yn } else { yn };
+    Some(Cplx {
+        re: rat_norm(xn, xd)?,
+        im: rat_norm(ys, yd)?,
+    })
+}
+
+/// Builds the canonical `re + im*I` expression for an exact complex value.
+fn complex_expr(ctx: &RuleCtx<'_>, z: Cplx) -> Option<ExprId> {
+    let arena = ctx.arena;
+    let region = ctx.region;
+    let re = (z.re.0 != 0).then(|| rat(ctx, z.re.0, z.re.1));
+    let i = arena.const_in(region, ConstId::I);
+    let im_term = if z.im.0 == 0 {
+        None
+    } else if z.im == (1, 1) {
+        Some(i)
+    } else if z.im == (-1, 1) {
+        Some(arena.neg(region, i))
+    } else {
+        Some(arena.mul(region, &[rat(ctx, z.im.0, z.im.1), i]))
+    };
+    match (re, im_term) {
+        (None, None) => Some(int(ctx, 0)),
+        (Some(r), None) => Some(r),
+        (None, Some(t)) => Some(t),
+        (Some(r), Some(t)) => Some(arena.add(region, &[r, t])),
+    }
+}
+
+/// Exact non-negative test used by the real-domain checks.
+fn provably_nonneg(arena: &Arena, id: ExprId) -> bool {
+    if let Some((n, d)) = expr_rational(arena, id) {
+        return n >= 0 && d > 0;
+    }
+    if arena.ask(id, zym_core::Predicate::NonNegative).is_true()
+        || arena.ask(id, zym_core::Predicate::Positive).is_true()
+    {
+        return true;
+    }
+    matches!(
+        arena.fun_kind(id),
+        Some(FunKind::Abs | FunKind::Exp | FunKind::Cosh | FunKind::Sqrt)
+    )
+}
+
+/// Conservative realness for a bound wildcard of a `requires_real` table rule.
+///
+/// Bare symbols count as real (the caller's `assume_real` default), but an
+/// explicit `I` / complex leaf, a complex-containing literal, or a function
+/// outside its real domain rejects the rewrite. `ask(Real)` overrides the
+/// structural test when assumptions prove the value real.
+pub(crate) fn provably_real(arena: &Arena, id: ExprId) -> bool {
+    if arena.ask(id, zym_core::Predicate::Real).is_true() {
+        return true;
+    }
+    if expr_rational(arena, id).is_some() {
+        return true;
+    }
+    match arena.op(id) {
+        Op::Zero | Op::Int | Op::Rat | Op::Sym => true,
+        Op::Add | Op::Mul => arena
+            .children_of(id)
+            .iter()
+            .all(|&c| provably_real(arena, c)),
+        Op::Pow => {
+            let ch = arena.children_of(id);
+            if ch.len() != 2 || !provably_real(arena, ch[0]) {
+                return false;
+            }
+            match expr_rational(arena, ch[1]) {
+                Some((_, 1)) => true,
+                Some(_) => provably_nonneg(arena, ch[0]),
+                None => false,
+            }
+        }
+        Op::Fun => {
+            let Some(kind) = arena.fun_kind(id) else {
+                return false;
+            };
+            let ch = arena.children_of(id);
+            if ch.len() != 1 || !provably_real(arena, ch[0]) {
+                return false;
+            }
+            match kind {
+                FunKind::Sqrt => provably_nonneg(arena, ch[0]),
+                FunKind::Log => provably_nonneg(arena, ch[0]),
+                FunKind::Asin => match expr_rational(arena, ch[0]) {
+                    Some((n, d)) => n.abs() <= d,
+                    None => false,
+                },
+                _ => true,
+            }
+        }
+        Op::Ext => match arena.ext_of(id) {
+            Some(ext) if ext.kind == ExtKind::Const => matches!(
+                arena.const_id(id),
+                Some(
+                    ConstId::Pi
+                        | ConstId::E
+                        | ConstId::EulerGamma
+                        | ConstId::Catalan
+                        | ConstId::GoldenRatio
+                )
+            ),
+            Some(ext) if ext.kind == ExtKind::Float => true,
+            _ => false,
+        },
+    }
 }
 
 /// `(a + b*sqrt(sqrt_rad))/2` exact special-angle value.
@@ -1533,7 +1898,13 @@ pub fn ground_table(ctx: &RuleCtx<'_>, id: ExprId) -> Option<ExprId> {
         return Some(arena.children_of(arg)[0]);
     }
     if kind == FunKind::Log && arena.fun_kind(arg) == Some(FunKind::Exp) {
-        return Some(arena.children_of(arg)[0]);
+        let inner = arena.children_of(arg)[0];
+        // `log(exp(z)) = z` only on the real branch; for `z = 3i` the value is
+        // `3i - 2*pi*i`. Leave non-real arguments inert.
+        if provably_real(arena, inner) {
+            return Some(inner);
+        }
+        return None;
     }
 
     // Euler's identity: exp(k*I*pi) = (-1)^k for integer k.

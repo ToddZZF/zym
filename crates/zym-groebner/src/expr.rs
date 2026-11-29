@@ -87,7 +87,7 @@ fn parse_q(
             for &v in vars.iter() {
                 exps.push(u32::try_from(v).map_err(|_| GroebnerError::ExponentTooLarge)?);
             }
-            terms.push((exps, m.coeff_of(i).to_bigval(&arena.base_big)));
+            terms.push((exps, m.coeff_of(i).to_bigval(arena.big_for(m.ctx.region))));
         }
         out.push(Poly::from_terms(ctx_nvars, order, QField, terms));
     }

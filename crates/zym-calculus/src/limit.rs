@@ -14,6 +14,52 @@ use crate::Direction;
 
 const MAX_DEPTH: usize = 10;
 const MAX_LHOPITAL: usize = 6;
+/// Total recursive `limit_finite` calls allowed for one top-level entry.
+///
+/// `MAX_DEPTH` alone still permits exponential branching: every L'Hôpital
+/// step evaluates numerator and denominator limits and then recurses, and
+/// growth comparisons recurse too. The counter makes adversarial inputs bail
+/// out to the inert `Limit` node in bounded time.
+const MAX_WORK: u32 = 1024;
+
+thread_local! {
+    static WORK_BUDGET: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Saves and restores the thread-local work budget, so nested public entries
+/// (for example a definite integral evaluating both endpoint limits) each get
+/// a fresh allowance.
+struct WorkBudget {
+    prev: u32,
+}
+
+impl WorkBudget {
+    fn enter() -> Self {
+        Self {
+            prev: WORK_BUDGET.with(|b| b.replace(MAX_WORK)),
+        }
+    }
+}
+
+impl Drop for WorkBudget {
+    fn drop(&mut self) {
+        WORK_BUDGET.with(|b| b.set(self.prev));
+    }
+}
+
+/// Consumes one unit of the current entry's work budget.
+#[inline]
+fn spend_work() -> bool {
+    WORK_BUDGET.with(|b| {
+        let left = b.get();
+        if left == 0 {
+            false
+        } else {
+            b.set(left - 1);
+            true
+        }
+    })
+}
 
 /// Extended-real value used by the direct evaluator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +99,7 @@ fn inf(arena: &Arena, sign: i8) -> ExprId {
 /// `ExtKind::Limit` node when no value can be established.
 pub fn limit(arena: &Arena, expr: ExprId, var: SymbolId, point: ExprId, dir: Direction) -> ExprId {
     let _stage = zym_core::stage::timer("calc_limit");
+    let _budget = WorkBudget::enter();
     let local = zym_core::private_arena();
     let (Some(local_expr), Some(local_point)) = (
         local.copy_expr_from(arena, expr, RegionKind::Base),
@@ -92,6 +139,9 @@ fn limit_local(
     depth: usize,
 ) -> Option<ExprId> {
     if depth > MAX_DEPTH {
+        return None;
+    }
+    if !spend_work() {
         return None;
     }
     if util::free_of(arena, expr, var) {
@@ -178,6 +228,94 @@ fn terminal_series_error(e: &crate::error::CalculusError) -> bool {
 // Finite points
 // ----------------------------------------------------------------------
 
+/// Sign of `u` on the approach `x -> point` from `side` (`+1` right, `-1`
+/// left), from the first non-zero Taylor coefficient at the point.
+///
+/// `x = point + side*t` with `t > 0`, so a `k`-th derivative contributes
+/// `sign(u^(k)(point)) * side^k`. Returns `None` when no low-order derivative
+/// decides the sign; the caller then leaves the `abs` node untouched rather
+/// than guessing.
+fn sign_on_side(arena: &Arena, u: ExprId, var: SymbolId, point: ExprId, side: i8) -> Option<i8> {
+    if util::free_of(arena, u, var) {
+        return sign_of(arena, u);
+    }
+    if let Some(v) = eval_at_point(arena, u, var, point) {
+        match sign_of(arena, v) {
+            Some(0) => {}
+            decided => return decided,
+        }
+    } else if arena.op(u) != Op::Zero {
+        // A pole / indeterminate value: derivatives do not describe a punctured
+        // neighbourhood, so leave the caller's `abs` in place.
+        return None;
+    }
+    let mut d = u;
+    for k in 1..=4u32 {
+        d = zym_rules::diff(arena, d, var);
+        let v = eval_at_point(arena, d, var, point)?;
+        match sign_of(arena, v) {
+            Some(0) => continue,
+            Some(s) => return Some(if side < 0 && k % 2 == 1 { -s } else { s }),
+            None => return None,
+        }
+    }
+    None
+}
+
+/// Rewrites `abs(u)` to `u` or `-u` when the sign of `u` on this one-sided
+/// approach is known, bottom-up. The Taylor series and L'Hôpital engines
+/// cannot represent `abs`, so handling it here also keeps `abs(x)/x` from
+/// exhausting the recursive work budget.
+fn simplify_directional_abs(
+    arena: &Arena,
+    expr: ExprId,
+    var: SymbolId,
+    point: ExprId,
+    side: i8,
+) -> ExprId {
+    if arena.meta(expr).feat_mask & zym_core::FeatFlags::HAS_ABS == 0 {
+        return expr;
+    }
+    let mut memo: hashbrown::HashMap<ExprId, ExprId> = hashbrown::HashMap::new();
+    let mut stack: Vec<(ExprId, usize)> = vec![(expr, 0)];
+    while let Some(&(id, next)) = stack.last() {
+        let children = arena.children_of(id);
+        if next < children.len() {
+            let c = children[next];
+            stack.last_mut().expect("non-empty").1 += 1;
+            if c != id && !memo.contains_key(&c) {
+                stack.push((c, 0));
+            }
+            continue;
+        }
+        stack.pop();
+        let node = arena.node(id);
+        let kids: Vec<ExprId> = children
+            .iter()
+            .map(|&c| memo.get(&c).copied().unwrap_or(c))
+            .collect();
+        let out = if node.op() == Op::Fun
+            && arena.fun_kind(id) == Some(FunKind::Abs)
+            && kids.len() == 1
+            && zym_rules::depends_on(arena, kids[0], var)
+        {
+            match sign_on_side(arena, kids[0], var, point, side) {
+                Some(1) => kids[0],
+                Some(-1) => arena.neg(RegionKind::Base, kids[0]),
+                _ => zym_rules::rebuild_node(arena, RegionKind::Base, id, &kids),
+            }
+        } else if node.is_leaf() {
+            id
+        } else if kids != children {
+            zym_rules::rebuild_node(arena, RegionKind::Base, id, &kids)
+        } else {
+            id
+        };
+        memo.insert(id, out);
+    }
+    memo.get(&expr).copied().unwrap_or(expr)
+}
+
 fn limit_finite(
     arena: &Arena,
     expr: ExprId,
@@ -189,6 +327,12 @@ fn limit_finite(
     if depth > MAX_DEPTH {
         return None;
     }
+    if !spend_work() {
+        return None;
+    }
+    // Resolve `abs` against the approach direction before any engine that
+    // cannot represent it (`abs(x)` as `x -> 0+` is `x`, as `x -> 0-` `-x`).
+    let expr = simplify_directional_abs(arena, expr, var, point, side);
     // 1. Direct substitution with extended-real folding.
     let substituted = util::subs_symbol(arena, RegionKind::Base, expr, var, point);
     let direct = fold_val(arena, substituted, var, Val::Fin(point), side);
@@ -396,7 +540,7 @@ fn mrv_limit(arena: &Arena, expr: ExprId, var: SymbolId, depth: usize) -> Option
     }
     let _subst = zym_core::stage::timer("mrv_subst");
     // Fresh series variable w = exp(-g).
-    let w_sym = util::fresh_symbol(arena, "__zym_w");
+    let w_sym = util::fresh_symbol(arena, "__zym_w", &[expr]);
     let w_expr = arena.intern_sym(RegionKind::Base, w_sym);
     let mut subst: Vec<(ExprId, ExprId)> = Vec::new();
     for (atom, c, e) in replacements {
@@ -820,6 +964,18 @@ fn fold_val(arena: &Arena, expr: ExprId, var: SymbolId, point: Val, side: i8) ->
                 }
             }
         };
+        // At infinity, `Val::Fin(expr)` is only a value if the variable was
+        // eliminated. A custom function or opaque extension folds to itself,
+        // which would leak `x` into a supposedly finite limit.
+        let val = match val {
+            Val::Fin(e)
+                if matches!(point, Val::PosInf | Val::NegInf)
+                    && zym_rules::depends_on(arena, e, var) =>
+            {
+                Val::Indet
+            }
+            other => other,
+        };
         memo.insert(id, val);
     }
     memo.get(&expr).copied().unwrap_or(Val::Indet)
@@ -1141,6 +1297,7 @@ pub(crate) fn limit_value(
     point: ExprId,
     dir: Direction,
 ) -> Option<ExprId> {
+    let _budget = WorkBudget::enter();
     limit_local(arena, expr, var, point, dir, 0)
 }
 

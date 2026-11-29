@@ -296,7 +296,7 @@ fn squarefree_gcd(a: &MPoly, b: &MPoly, arena: &Arena) -> MPoly {
 
 pub fn factor_squarefree(f: &MPoly, arena: &Arena) -> SquarefreeFactors {
     let _stage = zym_core::timer("fsf");
-    let big: &BigArena = &arena.base_big;
+    let big: &BigArena = arena.big_for(f.ctx.region);
     let cleared = zpoly::clear_denominators(f, big).unwrap_or_else(|| f.clone());
     if cleared.is_empty() {
         return SquarefreeFactors {
@@ -353,8 +353,9 @@ pub fn factor_squarefree(f: &MPoly, arena: &Arena) -> SquarefreeFactors {
         w
     } else {
         let inner = factor_squarefree(&var_content, arena);
-        // `var_content` is primitive positive, so its scalar content is one.
-        debug_assert!(inner.content.is_one(big));
+        // `var_content` is primitive in the integer-content sense, but its
+        // squarefree components may still be monic-normalised; fold the exact
+        // scalar recovered by the recursive call back into `content`.
         content = content.mul(inner.content, big);
         factors = inner.factors;
         w.divides(&var_content, big)
@@ -410,10 +411,20 @@ pub fn factor_squarefree(f: &MPoly, arena: &Arena) -> SquarefreeFactors {
             break;
         }
     }
-    SquarefreeFactors {
-        content,
-        factors: merge_components(factors, work_factors, arena),
-    }
+    let factors = merge_components(factors, work_factors, arena);
+    // Derive the scalar from the exact product: the Yun components are
+    // primitive (and often monic), so the contents divided out above are not
+    // recoverable from `content` alone. `exact_unit` makes
+    // `content * prod(f_i^m_i) == f` hold identically, including rational
+    // inputs where `clear_denominators` introduced a scale.
+    let content = match zpoly::exact_unit(f, &factors, arena) {
+        Some(c) => c,
+        None => {
+            debug_assert!(false, "squarefree factorization reconstruction failed");
+            content
+        }
+    };
+    SquarefreeFactors { content, factors }
 }
 
 /// Merges two component lists ordered by increasing multiplicity, multiplying

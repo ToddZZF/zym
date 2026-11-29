@@ -51,7 +51,7 @@ fn norm(p: MPoly, ctx: &MPolyCtx) -> MPoly {
 }
 
 fn neg(p: &MPoly, arena: &Arena, ctx: &MPolyCtx) -> MPoly {
-    let big: &BigArena = &arena.base_big;
+    let big: &BigArena = arena.big_for(p.ctx.region);
     let mut out = MPoly::with_capacity(ctx.clone(), p.len());
     for i in 0..p.len() {
         out.push_term(p.exps_of(i), p.coeffs[i].neg(big));
@@ -1136,7 +1136,10 @@ fn mpoly_from_ycoeffs(
         vars[var] = 0;
         vars[other] = j as u64;
         let exp = ctx.pack(&vars);
-        out.push_term(&exp, coeff_from_integer(c.clone(), &arena.base_big));
+        out.push_term(
+            &exp,
+            coeff_from_integer(c.clone(), &arena.big_for(ctx.region)),
+        );
     }
     out.normalize(arena);
     out
@@ -1723,7 +1726,7 @@ fn resultant_rec(a: &MPoly, b: &MPoly, var: usize, arena: &Arena, ctx: &MPolyCtx
         mul_pow(lc_b, p as u64, arena, ctx)
     } else {
         let d = mul_pow(lc_b, (-p) as u64, arena, ctx);
-        exact_div(&inner, &d, ctx, &arena.base_big)
+        exact_div(&inner, &d, ctx, &arena.big_for(ctx.region))
     };
     let out = if p >= 0 {
         mul(&inner, &scaled, arena, ctx)
@@ -1761,10 +1764,14 @@ pub fn resultant(a: &MPoly, b: &MPoly, var: usize, arena: &Arena) -> MPoly {
         "resultant: monomial ordering mismatch"
     );
     assert!(var < a.ctx.nvars, "resultant: variable out of range");
+    assert_eq!(
+        a.ctx.region, b.ctx.region,
+        "resultant: coefficient regions must match"
+    );
     if a.is_empty() || b.is_empty() {
         return MPoly::zero(&a.ctx);
     }
-    let big = &arena.base_big;
+    let big = &arena.big_for(a.ctx.region);
     if let (Some(fa), Some(fb)) = (dense_univar_small(a, var), dense_univar_small(b, var)) {
         if let SmallResult::Value(v) = small_resultant(&fa, &fb) {
             return MPoly::constant(&a.ctx, Coeff8::from_i128(v, big));
@@ -1848,10 +1855,10 @@ fn derivative(p: &MPoly, var: usize, arena: &Arena, ctx: &MPolyCtx) -> MPoly {
             continue;
         }
         let c = p.coeffs[i].mul(
-            Coeff8::from_i128(e as i128, &arena.base_big),
-            &arena.base_big,
+            Coeff8::from_i128(e as i128, &arena.big_for(ctx.region)),
+            &arena.big_for(ctx.region),
         );
-        if c.is_zero(&arena.base_big) {
+        if c.is_zero(&arena.big_for(ctx.region)) {
             continue;
         }
         vars[var] = e - 1;
@@ -1865,6 +1872,7 @@ fn derivative(p: &MPoly, var: usize, arena: &Arena, ctx: &MPolyCtx) -> MPoly {
 /// Discriminant `(-1)^(n(n-1)/2) res(a, a') / lc(a)` with respect to `var`.
 pub fn discriminant(a: &MPoly, var: usize, arena: &Arena) -> MPoly {
     assert!(var < a.ctx.nvars, "discriminant: variable out of range");
+    let big = arena.big_for(a.ctx.region);
     let Some(n) = deg(a, var) else {
         return MPoly::zero(&a.ctx);
     };
@@ -1874,11 +1882,11 @@ pub fn discriminant(a: &MPoly, var: usize, arena: &Arena) -> MPoly {
     if let Some(fa) = dense_univar_small(a, var) {
         if fa.len() >= 2 {
             if let SmallResult::Value(v) = small_discriminant(&fa) {
-                return MPoly::constant(&a.ctx, Coeff8::from_i128(v, &arena.base_big));
+                return MPoly::constant(&a.ctx, Coeff8::from_i128(v, big));
             }
         }
     }
-    if let Some(fa) = dense_univar_int(a, var, &arena.base_big) {
+    if let Some(fa) = dense_univar_int(a, var, big) {
         if fa.len() >= 2 {
             let n = fa.len() - 1;
             let da = zderiv_int(&fa);
@@ -1887,7 +1895,7 @@ pub fn discriminant(a: &MPoly, var: usize, arena: &Arena) -> MPoly {
             let q = zdiv_exact_scalar(&res, &lead)
                 .expect("discriminant: resultant is divisible by the leading coefficient");
             let val = if (n * (n - 1) / 2) % 2 == 1 { -q } else { q };
-            return MPoly::constant(&a.ctx, coeff_from_integer(val, &arena.base_big));
+            return MPoly::constant(&a.ctx, coeff_from_integer(val, big));
         }
     }
     let ctx = work_ctx(a);
@@ -1895,7 +1903,7 @@ pub fn discriminant(a: &MPoly, var: usize, arena: &Arena) -> MPoly {
     let res = resultant(a, &da, var, arena);
     let res = if res.ctx == ctx { res } else { norm(res, &ctx) };
     let lead = lc(a, var, &ctx);
-    let q = exact_div(&res, &lead, &ctx, &arena.base_big);
+    let q = exact_div(&res, &lead, &ctx, big);
     let out = if (n * (n - 1) / 2) % 2 == 1 {
         neg(&q, arena, &ctx)
     } else {
@@ -1935,7 +1943,7 @@ pub fn subresultants(a: &MPoly, b: &MPoly, var: usize, arena: &Arena) -> Vec<MPo
     }
     out.push(from_coeffs(&r_cur, var, &ctx, arena));
 
-    let big = &arena.base_big;
+    let big = &arena.big_for(a.ctx.region);
     let mut gamma_prev = MPoly::zero(&ctx);
     let mut psi = MPoly::zero(&ctx);
     let mut d_prev: i64 = 0;

@@ -556,6 +556,15 @@ pub struct Arena {
     /// Big values referenced by nodes in the scratch region; reclaimed by
     /// `reset_scratch`.
     pub scratch_big: BigArena,
+    /// Content-hash memo for Scratch -> Base big-coefficient promotion.
+    ///
+    /// `BigArena` never deduplicates, so re-promoting the same temporary
+    /// coefficient (for example the same expanded polynomial on every
+    /// `simplify` call) would append a fresh `BigVal` to `base_big` each time
+    /// and break the `Δbase_big == 0` contract. Values are content-hashed with
+    /// the *source* arena and compared through `content_eq_with`; the memo is
+    /// cleared whenever `base_big` is cleared.
+    promote_memo: Mutex<std::collections::HashMap<u64, Vec<Coeff8>>>,
     /// Number of threads currently holding a top-level [`ScratchScope`] on
     /// this arena. Guarded by a mutex so a last-exit reset cannot race a new
     /// entrant that is about to intern scratch nodes.
@@ -649,6 +658,7 @@ impl Arena {
             symbols: SymbolTable::new(),
             base_big: BigArena::new(),
             scratch_big: BigArena::new_scratch(),
+            promote_memo: Mutex::new(std::collections::HashMap::new()),
             scratch_users: Mutex::new(0),
             has_float: AtomicBool::new(false),
             hasher_state: FixedState::with_seed(Self::DETERMINISTIC_SEED),
@@ -796,6 +806,28 @@ impl Arena {
         }
         let src = self.big_of_coeff(c);
         let dst = self.big_for(kind);
+        // Promoting a temporary value into Base must not append a duplicate
+        // `BigVal` on every rewrite. Hash the content through the source arena
+        // (the hash is region independent) and reuse an equal Base coefficient
+        // when one was promoted before.
+        if kind == RegionKind::Base {
+            let hash = c.hash_content(src);
+            let mut memo = self.promote_memo.lock();
+            if let Some(list) = memo.get(&hash) {
+                for &existing in list {
+                    if c.content_eq_with(src, existing, dst) {
+                        return existing;
+                    }
+                }
+            }
+            let v = src
+                .get(c.big_id().expect("big coefficient"))
+                .as_ref()
+                .clone();
+            let out = Coeff8::demote(v, dst);
+            memo.entry(hash).or_default().push(out);
+            return out;
+        }
         let v = src
             .get(c.big_id().expect("big coefficient"))
             .as_ref()
@@ -1990,6 +2022,8 @@ fn reset_private_arena(arena: &mut Arena) {
     arena.scratch.reset_shared();
     arena.base_big.clear();
     arena.scratch_big.clear();
+    // The memo stores `base_big` ids, which the clear above invalidates.
+    arena.promote_memo.lock().clear();
     // `Arena::new` interns zero and one first; the frozen ids depend on it.
     let zero = arena.intern_int(RegionKind::Base, Coeff8::ZERO);
     let one = arena.intern_int(RegionKind::Base, Coeff8::ONE);

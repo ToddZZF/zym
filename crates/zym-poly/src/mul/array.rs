@@ -286,6 +286,7 @@ fn finish_slice_terms(ctx: &MPolyCtx, arena: &Arena, partials: Vec<Option<SliceT
 /// the exact `Coeff8` path must take over.
 fn lex_sliced_i128(a: &MPoly, b: &MPoly, plan: &LexSlicePlan, arena: &Arena) -> Option<MPoly> {
     let ctx = &a.ctx;
+    let big = arena.big_for(ctx.region);
     let a_small: Vec<i128> = a
         .coeffs
         .iter()
@@ -343,7 +344,7 @@ fn lex_sliced_i128(a: &MPoly, b: &MPoly, plan: &LexSlicePlan, arena: &Arena) -> 
                         ctx,
                         e0,
                         idx,
-                        Coeff8::from_i128(v, &arena.base_big),
+                        Coeff8::from_i128(v, big),
                         &mut vars,
                         &mut terms,
                     );
@@ -363,6 +364,7 @@ fn lex_sliced_i128(a: &MPoly, b: &MPoly, plan: &LexSlicePlan, arena: &Arena) -> 
 /// Exact `Coeff8` accumulator path (big coefficients or i128 overflow).
 fn lex_sliced_coeff8(a: &MPoly, b: &MPoly, plan: &LexSlicePlan, arena: &Arena) -> MPoly {
     let ctx = &a.ctx;
+    let big = arena.big_for(ctx.region);
     let chunks = plan.chunk_count(core::mem::size_of::<Coeff8>());
     let per_chunk = plan.out_slices.len().div_ceil(chunks);
 
@@ -394,8 +396,8 @@ fn lex_sliced_coeff8(a: &MPoly, b: &MPoly, plan: &LexSlicePlan, arena: &Arena) -
                         let abase = plan.a_rest[ai as usize] as usize;
                         for &bj in bg {
                             let idx = abase + plan.b_rest[bj as usize] as usize;
-                            let prod = ca.mul(b.coeffs[bj as usize], &arena.base_big);
-                            dense[idx] = dense[idx].add(prod, &arena.base_big);
+                            let prod = ca.mul(b.coeffs[bj as usize], big);
+                            dense[idx] = dense[idx].add(prod, big);
                             touched.push(idx as u32);
                         }
                     }
@@ -403,7 +405,7 @@ fn lex_sliced_coeff8(a: &MPoly, b: &MPoly, plan: &LexSlicePlan, arena: &Arena) -
                 for &tid in touched.iter() {
                     let idx = tid as usize;
                     let coeff = dense[idx];
-                    if coeff.is_zero(&arena.base_big) {
+                    if coeff.is_zero(big) {
                         continue;
                     }
                     dense[idx] = Coeff8::ZERO;
@@ -776,7 +778,9 @@ impl<'a> SliceEmitter<'a> {
     fn emit_exact(&mut self, terms: &mut SliceTerms, idx: usize, value: i128, arena: &Arena) {
         self.pack_cell(idx);
         terms.exps.extend_from_slice(&self.exp_buf);
-        terms.coeffs.push(Coeff8::from_i128(value, &arena.base_big));
+        terms
+            .coeffs
+            .push(Coeff8::from_i128(value, arena.big_for(self.ctx.region)));
     }
 
     /// Appends one modular accumulator cell as a term; cells whose reduction
@@ -1384,6 +1388,7 @@ pub(crate) fn mul_array_with_max(
         return MPoly::zero(&a.ctx);
     }
     let ctx = a.ctx.clone();
+    let big = arena.big_for(ctx.region);
     let req = required_product_bits(&ctx, a, b, amax, bmax);
     if req > ctx.bits {
         return mul_array_with_max(&a.repack(req), &b.repack(req), amax, bmax, arena);
@@ -1523,7 +1528,7 @@ pub(crate) fn mul_array_with_max(
                         vars[k] = (idx / strides[k]) as u64 % bounds[k];
                     }
                     let packed = ctx.pack(&vars);
-                    out.push_term(&packed, Coeff8::from_i128(v, &arena.base_big));
+                    out.push_term(&packed, Coeff8::from_i128(v, big));
                 }
                 out.normalize(arena);
                 return out;
@@ -1536,12 +1541,12 @@ pub(crate) fn mul_array_with_max(
     for i in 0..a.len() {
         for j in 0..b.len() {
             let idx = a_off[i] + b_off[j];
-            let prod = a.coeffs[i].mul(b.coeffs[j], &arena.base_big);
-            dense[idx] = dense[idx].add(prod, &arena.base_big);
+            let prod = a.coeffs[i].mul(b.coeffs[j], big);
+            dense[idx] = dense[idx].add(prod, big);
         }
     }
     for (idx, &c) in dense.iter().enumerate() {
-        if c.is_zero(&arena.base_big) {
+        if c.is_zero(big) {
             continue;
         }
         for k in 0..n {
@@ -1742,13 +1747,14 @@ pub(crate) fn mul_array_nmod_with_max(
 /// verification).
 pub fn mul_naive(a: &MPoly, b: &MPoly, arena: &Arena) -> MPoly {
     let ctx = a.ctx.clone();
+    let big = arena.big_for(ctx.region);
     let mut out = MPoly::with_capacity(ctx.clone(), a.len() * b.len());
     for i in 0..a.len() {
         for j in 0..b.len() {
             let mut exp = vec![0u64; ctx.words_per_exp];
             crate::monomial::monomial_add_into(&ctx, a.exps_of(i), b.exps_of(j), &mut exp);
-            let c = a.coeffs[i].mul(b.coeffs[j], &arena.base_big);
-            if !c.is_zero(&arena.base_big) {
+            let c = a.coeffs[i].mul(b.coeffs[j], big);
+            if !c.is_zero(big) {
                 out.push_term(&exp, c);
             }
         }
@@ -1828,7 +1834,7 @@ mod tests {
             && a.coeffs
                 .iter()
                 .zip(b.coeffs.iter())
-                .all(|(&x, &y)| x.content_eq(y, &arena.base_big))
+                .all(|(&x, &y)| x.content_eq(y, &arena.big_for(a.ctx.region)))
     }
 
     fn same_nmod(a: &NmodMPoly, b: &NmodMPoly) -> bool {

@@ -11,6 +11,8 @@
 
 use std::sync::Arc;
 
+use zym_core::RegionKind;
+
 pub const MPOLY_MIN_BITS: u8 = 8;
 pub const BIT_WIDTHS: [u8; 5] = [8, 16, 21, 32, 64];
 
@@ -31,6 +33,14 @@ impl Ordering {
 /// Precomputed packing plan for one ordering / bit width.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MPolyCtx {
+    /// Region that owns the coefficients' `BigArena` values.
+    ///
+    /// Expressed in the context (not in each `MPoly`) so every intermediate
+    /// polynomial constructed from `ctx.clone()` keeps the same ownership.
+    /// Base expressions use `base_big`; polynomials built from a Scratch DAG
+    /// (for example inside `cancel`/`simplify`) stay in `scratch_big` and
+    /// never leak temporary big integers into `base_big`.
+    pub region: RegionKind,
     pub nvars: usize,
     pub ord: Ordering,
     /// Field width in bits (one guard bit included).
@@ -63,12 +73,23 @@ pub struct MPolyCtx {
 }
 
 impl MPolyCtx {
-    /// Creates a context starting at `MPOLY_MIN_BITS`.
+    /// Creates a Base-region context starting at `MPOLY_MIN_BITS`.
     pub fn new(nvars: usize, ord: Ordering) -> Self {
-        Self::with_bits(nvars, ord, MPOLY_MIN_BITS)
+        Self::with_bits_in(RegionKind::Base, nvars, ord, MPOLY_MIN_BITS)
     }
 
+    /// Creates a Base-region context with an explicit field width.
     pub fn with_bits(nvars: usize, ord: Ordering, bits: u8) -> Self {
+        Self::with_bits_in(RegionKind::Base, nvars, ord, bits)
+    }
+
+    /// Creates a context whose coefficients live in `region`.
+    pub fn new_in(region: RegionKind, nvars: usize, ord: Ordering) -> Self {
+        Self::with_bits_in(region, nvars, ord, MPOLY_MIN_BITS)
+    }
+
+    /// Creates a region-owned context with an explicit field width.
+    pub fn with_bits_in(region: RegionKind, nvars: usize, ord: Ordering, bits: u8) -> Self {
         assert!(nvars > 0, "at least one variable is required");
         assert!(
             BIT_WIDTHS.contains(&bits),
@@ -146,6 +167,7 @@ impl MPolyCtx {
         let _ = field_mask;
 
         Self {
+            region,
             nvars,
             ord,
             bits,
@@ -404,7 +426,7 @@ impl MPolyCtx {
     }
 
     pub fn with_ord_bits(&self, bits: u8) -> Self {
-        Self::with_bits(self.nvars, self.ord, bits)
+        Self::with_bits_in(self.region, self.nvars, self.ord, bits)
     }
 }
 

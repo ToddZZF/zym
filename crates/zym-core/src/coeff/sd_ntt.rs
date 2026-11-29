@@ -184,7 +184,9 @@ struct TwiddleTables {
     inv: Vec<Vec<f64>>,
 }
 
-type TwCache = Mutex<HashMap<(u64, u32), Arc<TwiddleTables>>>;
+/// Cache keyed by the exact prime and transform length. `log_n` alone would
+/// alias a non-power-of-two length with a valid one sharing its bit width.
+type TwCache = Mutex<HashMap<(u64, usize), Arc<TwiddleTables>>>;
 
 fn twiddle_cache() -> &'static TwCache {
     static CACHE: OnceLock<TwCache> = OnceLock::new();
@@ -222,10 +224,11 @@ fn build_twiddles(prime: &SdPrime, n: usize, log_n: u32) -> TwiddleTables {
 }
 
 fn cached_twiddles(prime: &SdPrime, n: usize) -> Arc<TwiddleTables> {
+    debug_assert!(n > 0 && n.is_power_of_two());
     let log_n = n.trailing_zeros();
     let mut cache = twiddle_cache().lock().expect("twiddle cache poisoned");
     cache
-        .entry((prime.p, log_n))
+        .entry((prime.p, n))
         .or_insert_with(|| Arc::new(build_twiddles(prime, n, log_n)))
         .clone()
 }
@@ -495,11 +498,25 @@ fn inverse_scalar(a: &mut [f64], tw: &[Vec<f64>], p: f64) {
     }
 }
 
+/// Enforces the public transform contract in release builds too: the AVX2
+/// kernels address blocks by power-of-two strides and write raw pointers, so
+/// a non-power-of-two length is out-of-bounds UB rather than a wrong result.
+#[inline]
+fn assert_transform_len(n: usize, prime: &SdPrime) {
+    assert!(
+        n > 0 && n.is_power_of_two() && (n as u64) <= (1u64 << prime.v2),
+        "NTT length {n} must be a non-zero power of two dividing {}.p - 1 \
+         (at most 2^{})",
+        prime.p,
+        prime.v2
+    );
+}
+
 /// In-place forward NTT over `[0, p)` values (length must be a power of two
 /// and divide `p - 1`).
 pub fn ntt_forward(a: &mut [f64], prime: &SdPrime) {
     let n = a.len();
-    debug_assert!(n.is_power_of_two() && (n as u64) <= (1u64 << prime.v2));
+    assert_transform_len(n, prime);
     let tw = cached_twiddles(prime, n);
     let p = prime.p as f64;
     #[cfg(target_arch = "x86_64")]
@@ -515,7 +532,7 @@ pub fn ntt_forward(a: &mut [f64], prime: &SdPrime) {
 /// In-place inverse NTT (includes the `n^-1` scaling).
 pub fn ntt_inverse(a: &mut [f64], prime: &SdPrime) {
     let n = a.len();
-    debug_assert!(n.is_power_of_two() && (n as u64) <= (1u64 << prime.v2));
+    assert_transform_len(n, prime);
     let tw = cached_twiddles(prime, n);
     let p = prime.p as f64;
     #[cfg(target_arch = "x86_64")]

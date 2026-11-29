@@ -664,6 +664,18 @@ pub fn apply_table_rule(
     if !match_node(ctx.arena, &rule.lhs, id, &mut binds) {
         return None;
     }
+    // `assume_real` is a default for *symbols*, not a licence to rewrite
+    // explicit complex constants: `abs(i)^2 -> i^2 = -1` and
+    // `sqrt((3+4i)^2) -> |3+4i|` are both wrong. Every bound argument of a
+    // real-only rule must at least be structurally real.
+    if rule.requires_real
+        && !binds
+            .iter()
+            .flatten()
+            .all(|&arg| crate::engine::provably_real(ctx.arena, arg))
+    {
+        return None;
+    }
     if let Some(slot) = rule.lhs.max_slot() {
         let arg = binds.get(slot as usize).copied().flatten()?;
         if !rule.guard.check(ctx.arena, arg) {
@@ -682,6 +694,13 @@ pub fn apply_table_rule(
 pub fn provably_nonneg_expr(arena: &Arena, id: ExprId) -> bool {
     if let Some((n, d)) = numeric(arena, id) {
         return n >= 0 && d > 0;
+    }
+    // Symbol assumptions are part of the proof: `x` with `Positive` (or
+    // `NonNegative`) satisfies `|x| = x` and `sqrt(x^2) = x`.
+    if arena.ask(id, zym_core::Predicate::NonNegative).is_true()
+        || arena.ask(id, zym_core::Predicate::Positive).is_true()
+    {
+        return true;
     }
     match arena.op(id) {
         Op::Fun => matches!(

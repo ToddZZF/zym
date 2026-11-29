@@ -217,7 +217,16 @@ fn diff_node(
         }
         Op::Fun => {
             let Some(kind) = arena.fun_kind(id) else {
-                return d_zero();
+                // Custom function: no chain rule is known. Return an inert
+                // `Derivative(f(args), var)` marker when the variable occurs,
+                // mirroring the `Op::Ext` wildcard branch, instead of
+                // silently returning zero.
+                if !depends_on(arena, id, var) {
+                    return d_zero();
+                }
+                let func = arena.symbol(DERIVATIVE_SYMBOL);
+                let var_expr = arena.intern_sym(region, var);
+                return arena.intern_custom_fun(region, func, &[id, var_expr]);
             };
             let ch = arena.children_of(id);
             if ch.len() != 1 {

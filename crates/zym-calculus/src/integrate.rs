@@ -629,7 +629,7 @@ fn integrate_substitution(
             } else {
                 zym_rules::cancel(arena, q)
             };
-            let t_sym = util::fresh_symbol(arena, "__zym_u");
+            let t_sym = util::fresh_symbol(arena, "__zym_u", &[q]);
             let t_expr = arena.intern_sym(RegionKind::Base, t_sym);
             let q_t = util::subs_nodes(arena, RegionKind::Base, q, &[(u, t_expr)]);
             if !util::free_of(arena, q_t, var) {
@@ -903,7 +903,7 @@ fn odd_trig_substitution(arena: &Arena, expr: ExprId, var: SymbolId) -> Option<E
         }
     }
     // Integrate the polynomial in t and substitute t -> sin/cos(u).
-    let t_sym = util::fresh_symbol(arena, "__zym_trig");
+    let t_sym = util::fresh_symbol(arena, "__zym_trig", &[u]);
     let t_expr = arena.intern_sym(k, t_sym);
     let mut terms: Vec<ExprId> = Vec::new();
     for (e, &c) in coeffs.iter().enumerate() {

@@ -189,6 +189,7 @@ fn johnson_rows(
     arena: &Arena,
 ) -> MPoly {
     let ctx = &small.ctx;
+    let big = arena.big_for(ctx.region);
     let cap = ((row_end - row_start).saturating_mul(large.len())).min(1 << 20);
     let mut out = MPoly::with_capacity(ctx.clone(), cap);
     if row_start >= row_end || large.is_empty() {
@@ -207,15 +208,7 @@ fn johnson_rows(
 
         let mut e = first;
         loop {
-            accumulate(
-                &e,
-                small,
-                large,
-                &mut iacc,
-                &mut small_only,
-                &mut sum,
-                &arena.base_big,
-            );
+            accumulate(&e, small, large, &mut iacc, &mut small_only, &mut sum, big);
             let j = e.j as usize + 1;
             if j < large.len() {
                 push_lane(&mut heap, ctx, small, large, e.i as usize, j);
@@ -227,11 +220,11 @@ fn johnson_rows(
         }
 
         let total = if small_only {
-            Coeff8::from_i128(iacc, &arena.base_big)
+            Coeff8::from_i128(iacc, big)
         } else {
             sum
         };
-        if !total.is_zero(&arena.base_big) {
+        if !total.is_zero(big) {
             let mut raw: SmallVec<[u64; INLINE_WORDS]> = tkey.clone();
             for w in 0..ctx.words_per_exp {
                 raw[w] ^= ctx.cmpmask[w];
@@ -348,6 +341,7 @@ fn johnson_band(
     arena: &Arena,
 ) -> MPoly {
     let ctx = &small.ctx;
+    let big = arena.big_for(ctx.region);
     let mut out = MPoly::with_capacity(ctx.clone(), 0);
     let mut heap: Heap4 = Heap4::with_capacity(small.len());
     let mut ends = vec![0u32; small.len()];
@@ -407,15 +401,7 @@ fn johnson_band(
 
         let mut e = first;
         loop {
-            accumulate(
-                &e,
-                small,
-                large,
-                &mut iacc,
-                &mut small_only,
-                &mut sum,
-                &arena.base_big,
-            );
+            accumulate(&e, small, large, &mut iacc, &mut small_only, &mut sum, big);
             let j = e.j as usize + 1;
             if j < ends[e.i as usize] as usize {
                 push_lane(&mut heap, ctx, small, large, e.i as usize, j);
@@ -427,11 +413,11 @@ fn johnson_band(
         }
 
         let total = if small_only {
-            Coeff8::from_i128(iacc, &arena.base_big)
+            Coeff8::from_i128(iacc, big)
         } else {
             sum
         };
-        if !total.is_zero(&arena.base_big) {
+        if !total.is_zero(big) {
             let mut raw: SmallVec<[u64; INLINE_WORDS]> = tkey.clone();
             for w in 0..ctx.words_per_exp {
                 raw[w] ^= ctx.cmpmask[w];

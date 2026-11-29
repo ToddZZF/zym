@@ -165,7 +165,7 @@ fn sum_polynomial(
     if coeffs.is_empty() {
         return Some(ExprId::ZERO);
     }
-    let n_sym = util::fresh_symbol(arena, "__zym_n");
+    let n_sym = util::fresh_symbol(arena, "__zym_n", &[expr, lo, hi]);
     let n_expr = arena.intern_sym(k, n_sym);
     let lo_minus_1 = arena.sub(k, lo, ExprId::ONE);
     let mut pieces: Vec<ExprId> = Vec::with_capacity(coeffs.len());

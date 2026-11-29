@@ -213,7 +213,9 @@ pub fn expand(arena: &Arena, expr: ExprId) -> ExprId {
             // router can use the degree-sliced exact array kernel. `to_dag`
             // canonicalises through one `add`, so the term order here does
             // not affect the returned DAG.
-            if let Ok(poly) = MPoly::from_dag(arena, expr, &gens, Ordering::DegRevLex) {
+            if let Ok(poly) =
+                MPoly::from_dag_in(arena, poly_region, expr, &gens, Ordering::DegRevLex)
+            {
                 // A base-region input can be expanded straight into Base,
                 // skipping a full scratch-to-base promotion of every term.
                 if poly_region == RegionKind::Base {
@@ -531,8 +533,8 @@ pub fn cancel(arena: &Arena, expr: ExprId) -> ExprId {
     }
     let gens = symbol_generators(arena, &syms, RegionKind::Base);
     let (Ok(pnum), Ok(pden)) = (
-        MPoly::from_dag(arena, num, &gens, Ordering::Lex),
-        MPoly::from_dag(arena, den, &gens, Ordering::Lex),
+        MPoly::from_dag_in(arena, region, num, &gens, Ordering::Lex),
+        MPoly::from_dag_in(arena, region, den, &gens, Ordering::Lex),
     ) else {
         return fallback(arena);
     };
@@ -543,10 +545,8 @@ pub fn cancel(arena: &Arena, expr: ExprId) -> ExprId {
     if poly_is_constant(&g) {
         return fallback(arena);
     }
-    let (Some(qnum), Some(qden)) = (
-        pnum.divides(&g, &arena.base_big),
-        pden.divides(&g, &arena.base_big),
-    ) else {
+    let big = arena.big_for(region);
+    let (Some(qnum), Some(qden)) = (pnum.divides(&g, big), pden.divides(&g, big)) else {
         return fallback(arena);
     };
     let n_expr = qnum.to_dag(arena, region, &gens);
@@ -937,6 +937,19 @@ fn mpoly_is_primitive(p: &MPoly, big: &BigArena) -> bool {
 }
 
 /// A primitive polynomial of total degree one is irreducible, so `factor`
+/// Content equality for two polynomials in the same context (big coefficient
+/// identities are value-based, not arena-index-based).
+fn same_poly_content(a: &MPoly, b: &MPoly, arena: &Arena) -> bool {
+    if a.ctx != b.ctx || a.exps != b.exps || a.coeffs.len() != b.coeffs.len() {
+        return false;
+    }
+    let big = arena.big_for(a.ctx.region);
+    a.coeffs
+        .iter()
+        .zip(&b.coeffs)
+        .all(|(&x, &y)| x.content_eq(y, big))
+}
+
 /// would only hand it back with multiplicity one. Recognising it avoids a full
 /// factorization for the common `1/(x-1) + 1/(x+1) + ...` sum.
 fn linear_factor(p: &MPoly, big: &BigArena) -> bool {
@@ -999,10 +1012,13 @@ pub fn together(arena: &Arena, expr: ExprId) -> ExprId {
                 polynomial_dens = false;
                 break;
             };
-            let slot = match unique.iter().position(|(q, _)| *q == p) {
+            let slot = match unique
+                .iter()
+                .position(|(q, _)| same_poly_content(q, &p, arena))
+            {
                 Some(slot) => slot,
                 None => {
-                    let fac = if linear_factor(&p, &arena.base_big) {
+                    let mut fac = if linear_factor(&p, &arena.base_big) {
                         zym_factor::Factorization {
                             unit: Coeff8::ONE,
                             factors: vec![(p.clone(), 1)],
@@ -1010,6 +1026,17 @@ pub fn together(arena: &Arena, expr: ExprId) -> ExprId {
                     } else {
                         p.factor(arena)
                     };
+                    // Guard the LCM against a factorizer unit bug: only use
+                    // the factored form when `unit * prod f^m` reconstructs
+                    // the denominator exactly. Otherwise fall back to the
+                    // plain product denominator (unit one, no factor
+                    // sharing), which is always correct.
+                    if !same_poly_content(&fac.reconstruct(arena), &p, arena) {
+                        fac = zym_factor::Factorization {
+                            unit: Coeff8::ONE,
+                            factors: vec![(p.clone(), 1)],
+                        };
+                    }
                     unique.push((p, fac));
                     unique.len() - 1
                 }

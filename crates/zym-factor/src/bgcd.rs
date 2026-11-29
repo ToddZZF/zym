@@ -222,7 +222,7 @@ impl Dense2 {
     }
 
     fn to_mpoly(&self, ctx: &zym_poly::ctx::MPolyCtx, arena: &Arena) -> MPoly {
-        let big = &arena.base_big;
+        let big = arena.big_for(ctx.region);
         let mut out = MPoly::with_capacity(ctx.clone(), self.nx * self.ny);
         let mut vars = vec![0u64; ctx.nvars];
         for (y, row) in self.c.iter().enumerate() {
@@ -398,7 +398,7 @@ fn coeff_i128(c: Coeff8, big: &BigArena) -> Option<i128> {
 /// See the module documentation for why the content with respect to the main
 /// variable is stripped before the evaluation.
 pub(crate) fn try_bivariate_gcd(a: &MPoly, b: &MPoly, arena: &Arena) -> Option<MPoly> {
-    let big = &arena.base_big;
+    let big = arena.big_for(a.ctx.region);
     if a.is_empty() || b.is_empty() || a.ctx.nvars != b.ctx.nvars {
         return None;
     }

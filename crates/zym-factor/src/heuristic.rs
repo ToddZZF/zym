@@ -34,7 +34,7 @@ const RETRY_DEN: u32 = 27_011;
 /// Attempts the heuristic GCD. Returns a primitive gcd certified to divide
 /// both inputs, or `None` when the heuristic is unavailable or fails.
 pub fn gcd_heuristic_z(a: &MPoly, b: &MPoly, arena: &Arena) -> Option<MPoly> {
-    let big = &arena.base_big;
+    let big = arena.big_for(a.ctx.region);
     if a.ctx.nvars != b.ctx.nvars || a.is_empty() || b.is_empty() {
         return None;
     }
@@ -58,7 +58,7 @@ pub fn gcd_heuristic_z(a: &MPoly, b: &MPoly, arena: &Arena) -> Option<MPoly> {
 /// reconstructed into the parent, whose own (outermost) trial division
 /// certifies the full result.
 fn heuristic_rec(a: &MPoly, b: &MPoly, arena: &Arena, verify: bool) -> Option<MPoly> {
-    let big = &arena.base_big;
+    let big = arena.big_for(a.ctx.region);
     if a.is_empty() {
         return Some(b.clone());
     }
@@ -88,7 +88,7 @@ fn heuristic_rec(a: &MPoly, b: &MPoly, arena: &Arena, verify: bool) -> Option<MP
 /// primitive candidate; the outermost level (`verify`) certifies it by trial
 /// division, while inner levels only run the degree screen.
 fn heuristic_core(a: &MPoly, b: &MPoly, arena: &Arena, verify: bool) -> Option<MPoly> {
-    let big = &arena.base_big;
+    let big = arena.big_for(a.ctx.region);
     if a.is_empty() || b.is_empty() {
         return Some(MPoly::constant(&a.ctx, Coeff8::ONE));
     }
@@ -180,7 +180,7 @@ fn univariate_heuristic(
     arena: &Arena,
     verify: bool,
 ) -> Option<MPoly> {
-    let big = &arena.base_big;
+    let big = arena.big_for(a.ctx.region);
     let ca = dense_int_coeffs(a, var, big)?;
     let cb = dense_int_coeffs(b, var, big)?;
     let max_a = ca
@@ -304,7 +304,7 @@ fn horner_eval(coeffs: &[Integer], x: &Integer) -> Integer {
 /// Substitutes `var = xi`, produced as the constant-coefficient image in the
 /// remaining variables.
 fn eval_var_big(p: &MPoly, var: usize, xi: &Integer, arena: &Arena) -> Option<MPoly> {
-    let big = &arena.base_big;
+    let big = arena.big_for(p.ctx.region);
     let ctx = p.ctx.clone();
     let max_deg = zpoly::deg_in_var(p, var) as usize;
     let xi_c = Coeff8::demote(BigVal::from_integer(xi.clone()), big);
@@ -338,7 +338,7 @@ fn interpolate_var(
     ctx: &zym_poly::MPolyCtx,
     arena: &Arena,
 ) -> Option<MPoly> {
-    let big = &arena.base_big;
+    let big = arena.big_for(gamma.ctx.region);
     let mut out = MPoly::with_capacity(ctx.clone(), 0);
     let mut vars = vec![0u64; ctx.nvars];
     for i in 0..gamma.len() {
@@ -360,7 +360,7 @@ fn interpolate_integer(
     ctx: &zym_poly::MPolyCtx,
     arena: &Arena,
 ) -> Option<MPoly> {
-    let big = &arena.base_big;
+    let big = arena.big_for(ctx.region);
     let mut out = MPoly::with_capacity(ctx.clone(), 0);
     let mut vars = vec![0u64; ctx.nvars];
     expand_digits(g, var, xi, ctx, big, &mut vars, &mut out);

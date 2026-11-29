@@ -14,7 +14,7 @@
 //! matcher, at most `MAX_AC_DEPTH = 6` levels deep.
 
 use hashbrown::HashMap;
-use zym_core::{Arena, ExprId, FeatFlags, FunKind, Op, RegionKind, SymbolId};
+use zym_core::{Arena, ExprId, ExtKind, FeatFlags, FunKind, Op, RegionKind, SymbolId};
 
 use crate::discr_net::NodeKinds;
 
@@ -804,7 +804,8 @@ fn rebuild_with_memo(
         Op::Mul => arena.mul(region, &new_children),
         Op::Pow => {
             if new_children.len() == 2 {
-                arena.pow(region, new_children[0], new_children[1])
+                crate::engine::try_pow(arena, region, new_children[0], new_children[1])
+                    .unwrap_or(id)
             } else {
                 id
             }
@@ -817,6 +818,19 @@ fn rebuild_with_memo(
                 Some(sym) => arena.intern_custom_fun(region, sym, &new_children),
                 None => id,
             },
+        },
+        Op::Ext => match arena.ext_of(id) {
+            Some(ext)
+                if ext.kind == ExtKind::Parallel
+                    && ext.aux_u64() == 0
+                    && new_children.len() >= 2 =>
+            {
+                arena.parallel(region, &new_children)
+            }
+            Some(ext) if new_children.len() == children.len() => {
+                arena.intern_ext(region, ext, &new_children)
+            }
+            _ => id,
         },
         _ => id,
     }

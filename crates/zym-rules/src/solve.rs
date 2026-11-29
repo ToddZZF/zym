@@ -29,9 +29,9 @@ use zym_poly::roots::{
 use zym_poly::Ordering;
 
 use crate::ac_matcher::{expr_eq, free_of};
-use crate::algebra::expand;
+use crate::algebra::{cancel, expand};
 use crate::diff::{depends_on, diff, subs};
-use crate::engine::expr_rational;
+use crate::engine::{expr_rational, is_closed, simplify_fast};
 
 const MAX_SOLVE_DEPTH: u8 = 8;
 
@@ -376,6 +376,19 @@ fn invert_unary(arena: &Arena, term: ExprId, rhs: ExprId, var: SymbolId) -> Opti
                     let a = mk_sub_expr(arena, half_pi, asin);
                     vec![a, mk_neg(arena, a)]
                 }
+                FunKind::Abs => {
+                    // |u| = c: none for c < 0, u = 0 for c = 0, u = ±c for
+                    // c > 0. A symbolic c has an unknown sign, so leave the
+                    // equation to the other routers.
+                    let (n, _) = expr_rational(arena, rhs)?;
+                    if n < 0 {
+                        Vec::new()
+                    } else if n == 0 {
+                        vec![ExprId::ZERO]
+                    } else {
+                        vec![rhs, mk_neg(arena, rhs)]
+                    }
+                }
                 _ => return None,
             };
             let mut out = Vec::new();
@@ -401,6 +414,15 @@ fn invert_unary(arena: &Arena, term: ExprId, rhs: ExprId, var: SymbolId) -> Opti
                 let k = expr_rational(arena, exp)?;
                 if k.0 == 0 {
                     return None;
+                }
+                // g^k = 0: only a positive exponent admits g = 0. A
+                // non-positive one would build the non-canonical `0^-1`.
+                if is_zero_value(arena, rhs) {
+                    return Some(if k.0 > 0 {
+                        vec![ExprId::ZERO]
+                    } else {
+                        Vec::new()
+                    });
                 }
                 // g^k = rhs => g = rhs^(1/k); even k gives both signs.
                 let inv = r_div((1, 1), k)?;
@@ -546,9 +568,137 @@ fn pow_int_parts(arena: &Arena, id: ExprId) -> Option<(ExprId, i64)> {
     Some((ch[0], arena.coeff_to_i64(kind, c)?))
 }
 
+/// Whether `e` is the numeric value zero.
+fn is_zero_value(arena: &Arena, e: ExprId) -> bool {
+    e == ExprId::ZERO || arena.op(e) == Op::Zero || matches!(expr_rational(arena, e), Some((0, _)))
+}
+
+/// Whether the expression contains a value that is not finite: `NaN`, `±oo`,
+/// or an unevaluated `0^non-positive`.
+fn contains_non_finite(arena: &Arena, e: ExprId) -> bool {
+    let mut stack = vec![e];
+    let mut seen: hashbrown::HashSet<ExprId> = hashbrown::HashSet::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        if matches!(
+            arena.const_id(id),
+            Some(
+                zym_core::ConstId::NaN
+                    | zym_core::ConstId::Infinity
+                    | zym_core::ConstId::NegInfinity
+            )
+        ) {
+            return true;
+        }
+        if arena.op(id) == Op::Pow {
+            let ch = arena.children_of(id);
+            if ch.len() == 2 && is_zero_value(arena, ch[0]) {
+                if let Some((n, _)) = expr_rational(arena, ch[1]) {
+                    if n <= 0 {
+                        return true;
+                    }
+                }
+            }
+        }
+        stack.extend_from_slice(arena.children_of(id));
+    }
+    false
+}
+
+/// Whether the expression contains an explicit complex constant. Expanding
+/// such a residual (Cardano/Ferrari radicals) is outside the real-only
+/// rewriter's contract, so validation treats it as inconclusive.
+fn contains_complex_literal(arena: &Arena, e: ExprId) -> bool {
+    let mut stack = vec![e];
+    let mut seen: hashbrown::HashSet<ExprId> = hashbrown::HashSet::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        if arena.const_id(id) == Some(zym_core::ConstId::I)
+            || arena
+                .ext_of(id)
+                .map(|x| x.kind == zym_core::ExtKind::Complex)
+                .unwrap_or(false)
+        {
+            return true;
+        }
+        stack.extend_from_slice(arena.children_of(id));
+    }
+    false
+}
+
+/// Substitute `root` back into the *original* equation and reject a
+/// demonstrably invalid candidate. This removes extraneous roots introduced
+/// by squaring/inversion and roots at removed denominator zeros; an
+/// unresolved symbolic residual is kept.
+fn candidate_valid(arena: &Arena, original: ExprId, var: SymbolId, root: ExprId) -> bool {
+    let residual = subs(arena, original, &[(var, root)]);
+    if contains_non_finite(arena, residual) {
+        return false;
+    }
+    // Complex radicals (casus irreducibilis) are exact, but `expand` is a
+    // real-only pass that cannot represent them: leave the candidate.
+    if contains_complex_literal(arena, residual) {
+        return true;
+    }
+    // Radicals can hit expander sharp edges (for example a fractional power
+    // of a negative rational). Validation is best-effort: an inconclusive
+    // residual keeps the candidate rather than failing the whole solve.
+    let Some(expanded) =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| expand(arena, residual))).ok()
+    else {
+        return true;
+    };
+    if contains_non_finite(arena, expanded) {
+        return false;
+    }
+    let Some(simplified) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        simplify_fast(arena, cancel(arena, expanded))
+    }))
+    .ok() else {
+        return true;
+    };
+    if contains_non_finite(arena, simplified) {
+        return false;
+    }
+    if is_zero_value(arena, simplified) {
+        return true;
+    }
+    // A closed numeric residual can be checked directly; a non-zero value
+    // rejects the candidate, a non-finite one was handled above.
+    if is_closed(arena, simplified) {
+        match zym_jit::eval_f64(arena, simplified) {
+            // A NaN from the real-only evaluator on a complex-valued radical
+            // is inconclusive (the imaginary parts cancel exactly); keep the
+            // candidate. An infinite value is a pole.
+            Ok(v) if v.is_nan() => {}
+            Ok(v) if v.is_finite() => return v.abs() <= 1e-9,
+            Ok(_) => return false,
+            Err(_) => {}
+        }
+    }
+    // A numeric leaf that is not zero is also a definite rejection.
+    expr_rational(arena, simplified).is_none()
+}
+
 /// Solves `eq == 0` for `var`, returning the distinct roots.
 pub fn solve_expr(arena: &Arena, eq: ExprId, var: SymbolId) -> Vec<ExprId> {
-    solve_expr_inner(arena, eq, var, 0)
+    if eq == ExprId::ZERO || !depends_on(arena, eq, var) {
+        return Vec::new();
+    }
+    // Cancel removable denominator factors before inversion; validation still
+    // uses the original expression so an excluded point (for example `x = 1`
+    // in `(x^2-1)/(x-1)`) can never be returned.
+    let reduced = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cancel(arena, eq)))
+        .unwrap_or(ExprId::ZERO);
+    let target = if reduced == ExprId::ZERO { eq } else { reduced };
+    solve_expr_inner(arena, target, var, 0)
+        .into_iter()
+        .filter(|&r| candidate_valid(arena, eq, var, r))
+        .collect()
 }
 
 /// `_invert(lhs = rhs, x)`: returns the isolated right-hand side when the

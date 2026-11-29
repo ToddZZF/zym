@@ -278,9 +278,14 @@ fn add_identity(index: usize, ctx: &RuleCtx<'_>, id: ExprId) -> Option<ExprId> {
         }
         16 | 17 => {
             for (ct, tt) in [(t1, t2), (t2, t1)] {
-                let Some((sc, _)) = signed_const(ctx, ct) else {
+                let Some((sc, mag)) = signed_const(ctx, ct) else {
                     continue;
                 };
+                // `1 - cos^2 = sin^2` only for a unit constant: `4 - cos^2`
+                // must stay `4 - cos^2`, not collapse to `sin^2`.
+                if mag != ExprId::ONE {
+                    continue;
+                }
                 let Some((st, kind, arg, e)) = signed_trig(ctx, tt) else {
                     continue;
                 };
@@ -341,8 +346,18 @@ fn add_identity(index: usize, ctx: &RuleCtx<'_>, id: ExprId) -> Option<ExprId> {
             if e1 == 2 && e2 == 2 && same_arg(arena, a1, a2) && s1 == -s2 {
                 let ok = (k1 == want_a && k2 == want_b) || (k1 == want_b && k2 == want_a);
                 if ok {
+                    // `sec^2 - tan^2 = +1` and `tan^2 - sec^2 = -1` (and the
+                    // csc/cot pair): the sign belongs to the Sec/Csc term, not
+                    // to whichever term happens to sort first.
+                    let sec_sign = if k1 == want_a {
+                        s1
+                    } else if k2 == want_a {
+                        s2
+                    } else {
+                        return None;
+                    };
                     let out = ExprId::ONE;
-                    return Some(if s1 < 0 { neg(ctx, out) } else { out });
+                    return Some(if sec_sign < 0 { neg(ctx, out) } else { out });
                 }
             }
         }

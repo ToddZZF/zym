@@ -270,7 +270,7 @@ pub fn mul_univar_ks(a: &MPoly, b: &MPoly, arena: &Arena) -> Option<MPoly> {
         }
         out.exps.push(word);
         out.coeffs
-            .push(Coeff8::from_i128(value as i128, &arena.base_big));
+            .push(Coeff8::from_i128(value as i128, &arena.big_for(ctx.region)));
     }
     Some(out)
 }

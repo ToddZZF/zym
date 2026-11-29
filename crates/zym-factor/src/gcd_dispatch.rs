@@ -61,7 +61,11 @@ pub fn gcd_zippel(a: &MPoly, b: &MPoly, arena: &Arena) -> MPoly {
 }
 
 fn gcd_impl(a: &MPoly, b: &MPoly, arena: &Arena, forced: Option<GcdAlgorithm>) -> GcdOutcome {
-    let big = &arena.base_big;
+    assert_eq!(
+        a.ctx.region, b.ctx.region,
+        "gcd: coefficient regions must match"
+    );
+    let big = &arena.big_for(a.ctx.region);
     // Stage 0: zero and constant operands.
     if a.is_empty() && b.is_empty() {
         return GcdOutcome {
@@ -324,7 +328,7 @@ pub(crate) fn univariate_gcd_z_public(a: &MPoly, b: &MPoly, var: usize, arena: &
 }
 
 pub(crate) fn univariate_gcd_z(a: &MPoly, b: &MPoly, var: usize, arena: &Arena) -> MPoly {
-    let big = &arena.base_big;
+    let big = &arena.big_for(a.ctx.region);
     let Some(mut r0) = zym_poly::roots::dense_coeffs_in(a, var, arena) else {
         return MPoly::constant(&a.ctx, Coeff8::ONE);
     };

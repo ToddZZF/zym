@@ -191,6 +191,9 @@ mod avx2 {
         u12: &[u32],
         mf: &MontFp,
     ) {
+        debug_assert!(k <= end);
+        debug_assert!(end + width <= row.len());
+        debug_assert!(u12.len() >= (end - k) * width);
         let f = Fp::new(mf);
         let pv = f.pv;
         let pv_le = f.pv_le;
@@ -262,6 +265,7 @@ mod avx2 {
     /// the caller hands each Rayon task a disjoint row).
     #[target_feature(enable = "avx2")]
     pub unsafe fn panel_row(row: &mut [u32], factor: u32, pivot: &[u32], from: usize, mf: &MontFp) {
+        debug_assert!(from + pivot.len() <= row.len());
         let f = Fp::new(mf);
         let pv = f.pv;
         let fv = _mm256_set1_epi32(factor as i32);
@@ -299,6 +303,8 @@ mod avx2 {
         inv_r: u32,
         mf: &MontFp,
     ) {
+        debug_assert!(data.len() >= n * n);
+        debug_assert!(k <= r && r < n && end <= n);
         let f = Fp::new(mf);
         let pv = f.pv;
         let pv_le = f.pv_le;
@@ -403,6 +409,11 @@ const PANEL_B: usize = 32;
 /// tasks, so the crossover moved down from 64.
 const PARALLEL_LU_MIN_DIM: usize = 64;
 
+/// Number of `u32` cells in an `n x n` matrix, rejecting overflow.
+fn matrix_cells(n: usize) -> usize {
+    n.checked_mul(n).expect("matrix dimension overflow")
+}
+
 /// SIMD batched modular LU (same contract as
 /// [`crate::mat_mod::batched_lu_cpu`]) for the fixed NTT prime table.
 pub fn batched_lu_cpu_simd(
@@ -421,9 +432,12 @@ pub fn batched_lu_cpu_simd_general(
     n: usize,
 ) -> Result<LuResult, GpuError> {
     let np = primes.len();
-    if matrix.len() != np * n * n {
+    let Some(expected) = np.checked_mul(n).and_then(|v| v.checked_mul(n)) else {
+        return Err(GpuError::Backend("matrix dimension overflow".to_owned()));
+    };
+    if matrix.len() != expected {
         return Err(GpuError::LengthMismatch {
-            expected: np * n * n,
+            expected,
             got: matrix.len(),
         });
     }
@@ -461,7 +475,16 @@ pub fn batched_lu_cpu_simd_general(
 /// `det(a) mod p`.
 pub fn det_mod_batch_simd(primes: &[u32], matrices: &[u32], n: usize) -> Vec<u32> {
     let np = primes.len();
-    debug_assert_eq!(matrices.len(), np * n * n);
+    let cells = matrix_cells(n);
+    let expected = np
+        .checked_mul(cells)
+        .expect("matrix dimension overflow in det_mod_batch_simd");
+    assert_eq!(
+        matrices.len(),
+        expected,
+        "det_mod_batch_simd: expected {expected} entries for {np} matrices of {n}x{n}, got {}",
+        matrices.len()
+    );
     let mfs: Vec<MontFp> = primes.iter().map(|&p| MontFp::new(p)).collect();
     // Reuse one conversion buffer per worker: a fresh `Vec` per prime causes
     // allocation and zero-page-fault stalls inside the elimination batch.
@@ -490,6 +513,13 @@ pub fn det_mod_batch_simd(primes: &[u32], matrices: &[u32], n: usize) -> Vec<u32
 /// residues on entry and exit). This avoids the per-prime copy in
 /// [`det_mod_batch_simd`] when a caller already owns a private buffer.
 pub fn det_mod_prime_simd(p: u32, data: &mut [u32], n: usize) -> u32 {
+    let expected = matrix_cells(n);
+    assert_eq!(
+        data.len(),
+        expected,
+        "det_mod_prime_simd: expected {expected} entries for a {n}x{n} matrix, got {}",
+        data.len()
+    );
     let mf = MontFp::new(p);
     det_one_prime(&mf, data, n)
 }
@@ -540,6 +570,7 @@ fn eliminate_unblocked(
     pi: usize,
     mut pivots: Option<&mut Vec<usize>>,
 ) -> Result<u32, GpuError> {
+    debug_assert_eq!(data.len(), n * n);
     let p = mf.p;
     let mut sign = false;
     let mut det_m = mf.one;
@@ -619,6 +650,7 @@ fn eliminate_blocked(
     pi: usize,
     mut pivots: Option<&mut Vec<usize>>,
 ) -> Result<u32, GpuError> {
+    debug_assert_eq!(data.len(), n * n);
     let p = mf.p;
     let mut sign = false;
     let mut det_m = mf.one;

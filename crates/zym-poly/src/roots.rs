@@ -38,7 +38,7 @@ fn deg(v: &[Coeff8]) -> Option<usize> {
 
 /// Dense coefficient extraction for a polynomial that is univariate in `var`.
 pub fn dense_coeffs_in(p: &MPoly, var: usize, arena: &Arena) -> Option<Vec<Coeff8>> {
-    let big: &BigArena = &arena.base_big;
+    let big: &BigArena = arena.big_for(p.ctx.region);
     let mut out: Vec<Coeff8> = Vec::new();
     let mut vars = vec![0u64; p.ctx.nvars];
     for i in 0..p.len() {
@@ -637,7 +637,7 @@ fn integer_to_i128(v: &Integer) -> Option<i128> {
 /// `p(hi) != 0` unless `lo == hi`, in which case the interval is an exact
 /// rational root.
 pub fn isolate_real_roots(p: &MPoly, var: usize, arena: &Arena) -> Vec<(Coeff8, Coeff8)> {
-    let big: &BigArena = &arena.base_big;
+    let big: &BigArena = arena.big_for(p.ctx.region);
     let Some(dense) = dense_coeffs_in(p, var, arena) else {
         return Vec::new();
     };
@@ -784,7 +784,7 @@ pub fn refine_root_interval(
     var: usize,
     arena: &Arena,
 ) -> (Coeff8, Coeff8) {
-    let big: &BigArena = &arena.base_big;
+    let big: &BigArena = arena.big_for(p.ctx.region);
     if interval.0.content_eq(interval.1, big) {
         return interval;
     }
@@ -937,7 +937,7 @@ fn horner_complex_with_deriv(coeffs: &[f64], z: C64) -> (C64, C64) {
 
 /// Numerical approximations of every root, sorted by `(re, im)`.
 pub fn numerical_roots(p: &MPoly, var: usize, arena: &Arena) -> Vec<[f64; 2]> {
-    let big: &BigArena = &arena.base_big;
+    let big: &BigArena = arena.big_for(p.ctx.region);
     let Some(dense) = dense_coeffs_in(p, var, arena) else {
         return Vec::new();
     };
@@ -1051,7 +1051,17 @@ pub fn numerical_roots(p: &MPoly, var: usize, arena: &Arena) -> Vec<[f64; 2]> {
 /// `coeffs` is the ascending dense coefficient vector and `x_expr` the arena
 /// expression for the unknown. The returned vector has `deg` entries.
 pub fn closed_form_roots(arena: &Arena, coeffs: &[Coeff8], x_expr: ExprId) -> Option<Vec<ExprId>> {
-    let big: &BigArena = &arena.base_big;
+    closed_form_roots_in(arena, base(), coeffs, x_expr)
+}
+
+/// [`closed_form_roots`] with coefficients owned by `region`.
+pub fn closed_form_roots_in(
+    arena: &Arena,
+    region: RegionKind,
+    coeffs: &[Coeff8],
+    x_expr: ExprId,
+) -> Option<Vec<ExprId>> {
+    let big: &BigArena = arena.big_for(region);
     let c = trim(coeffs.to_vec(), big);
     // Strip leading zeros.
     let mut c = c;
@@ -1062,83 +1072,95 @@ pub fn closed_form_roots(arena: &Arena, coeffs: &[Coeff8], x_expr: ExprId) -> Op
     match n {
         0 => Some(Vec::new()),
         1 => {
-            let root = coeff_expr(arena, c[0].neg(big)).div_expr(arena, coeff_expr(arena, c[1]));
+            let root = coeff_expr(arena, region, c[0].neg(big)).div_expr(
+                arena,
+                region,
+                coeff_expr(arena, region, c[1]),
+            );
             Some(vec![root])
         }
-        2 => Some(quadratic_roots(arena, c[0], c[1], c[2])),
-        3 => Some(cardano_roots(arena, c[0], c[1], c[2], c[3], x_expr)),
-        4 => ferrari_roots(arena, &c, x_expr),
+        2 => Some(quadratic_roots(arena, region, c[0], c[1], c[2])),
+        3 => Some(cardano_roots(arena, region, c[0], c[1], c[2], c[3], x_expr)),
+        4 => ferrari_roots(arena, region, &c, x_expr),
         _ => None,
     }
 }
 
-fn coeff_expr(arena: &Arena, c: Coeff8) -> ExprId {
-    arena.intern_int(base(), c)
+fn coeff_expr(arena: &Arena, region: RegionKind, c: Coeff8) -> ExprId {
+    arena.intern_int(region, c)
 }
 
 trait DivExpr {
-    fn div_expr(&self, arena: &Arena, den: ExprId) -> ExprId;
+    fn div_expr(&self, arena: &Arena, region: RegionKind, den: ExprId) -> ExprId;
 }
 
 impl DivExpr for ExprId {
-    fn div_expr(&self, arena: &Arena, den: ExprId) -> ExprId {
+    fn div_expr(&self, arena: &Arena, region: RegionKind, den: ExprId) -> ExprId {
         if den == ExprId::ONE {
             *self
         } else {
             arena.mul(
-                base(),
-                &[*self, arena.pow(base(), den, arena.int(base(), -1))],
+                region,
+                &[*self, arena.pow(region, den, arena.int(region, -1))],
             )
         }
     }
 }
 
 /// `sqrt(arg)` as the principal branch expression.
-fn sqrt_expr(arena: &Arena, arg: ExprId) -> ExprId {
-    arena.pow(base(), arg, arena.rat(base(), 1, 2))
+fn sqrt_expr(arena: &Arena, region: RegionKind, arg: ExprId) -> ExprId {
+    arena.pow(region, arg, arena.rat(region, 1, 2))
 }
 
-fn cbrt_expr(arena: &Arena, arg: ExprId) -> ExprId {
-    arena.pow(base(), arg, arena.rat(base(), 1, 3))
+fn cbrt_expr(arena: &Arena, region: RegionKind, arg: ExprId) -> ExprId {
+    arena.pow(region, arg, arena.rat(region, 1, 3))
 }
 
 /// Primitive cube-root-of-unity `w = (-1 + sqrt(3) i) / 2`.
-fn omega(arena: &Arena) -> ExprId {
-    let i = arena.const_in(base(), ConstId::I);
-    let sqrt3 = sqrt_expr(arena, arena.int(base(), 3));
-    let im = arena.mul(base(), &[arena.rat(base(), 1, 2), i, sqrt3]);
-    arena.add(base(), &[arena.rat(base(), -1, 2), im])
+fn omega(arena: &Arena, region: RegionKind) -> ExprId {
+    let i = arena.const_in(region, ConstId::I);
+    let sqrt3 = sqrt_expr(arena, region, arena.int(region, 3));
+    let im = arena.mul(region, &[arena.rat(region, 1, 2), i, sqrt3]);
+    arena.add(region, &[arena.rat(region, -1, 2), im])
 }
 
-fn quadratic_roots(arena: &Arena, c: Coeff8, b: Coeff8, a: Coeff8) -> Vec<ExprId> {
-    let big: &BigArena = &arena.base_big;
+fn quadratic_roots(
+    arena: &Arena,
+    region: RegionKind,
+    c: Coeff8,
+    b: Coeff8,
+    a: Coeff8,
+) -> Vec<ExprId> {
+    let big: &BigArena = arena.big_for(region);
     let disc = b
         .mul(b, big)
         .sub(c.mul(a, big).mul(Coeff8::from_small_int_const(4), big), big);
-    let disc_expr = coeff_expr(arena, disc);
-    let sq = sqrt_expr(arena, disc_expr);
-    let neg_b = coeff_expr(arena, b.neg(big));
-    let two_a = coeff_expr(arena, a.mul(Coeff8::from_small_int_const(2), big));
-    let plus = arena.add(base(), &[neg_b, sq]);
-    let minus = arena.sub(base(), neg_b, sq);
-    let r1 = plus.div_expr(arena, two_a);
+    let disc_expr = coeff_expr(arena, region, disc);
+    let sq = sqrt_expr(arena, region, disc_expr);
+    let neg_b = coeff_expr(arena, region, b.neg(big));
+    let two_a = coeff_expr(arena, region, a.mul(Coeff8::from_small_int_const(2), big));
+    let plus = arena.add(region, &[neg_b, sq]);
+    let minus = arena.sub(region, neg_b, sq);
+    let r1 = plus.div_expr(arena, region, two_a);
     if disc.is_zero(big) {
         vec![r1]
     } else {
-        let r2 = minus.div_expr(arena, two_a);
+        let r2 = minus.div_expr(arena, region, two_a);
         vec![r1, r2]
     }
 }
 
 fn cardano_roots(
     arena: &Arena,
+    region: RegionKind,
     d0: Coeff8,
     c0: Coeff8,
     b0: Coeff8,
     a0: Coeff8,
     x_expr: ExprId,
 ) -> Vec<ExprId> {
-    let big: &BigArena = &arena.base_big;
+    let base = || region;
+    let big: &BigArena = arena.big_for(region);
     // Depressed cubic t^3 + p t + q after x = t - b/(3a).
     let b = rational_div(b0, a0, big);
     let c = rational_div(c0, a0, big);
@@ -1165,21 +1187,29 @@ fn cardano_roots(
                 .unwrap_or(Coeff8::ZERO),
             big,
         );
-    let sqrt_delta = sqrt_expr(arena, coeff_expr(arena, delta));
-    let neg_half_q = coeff_expr(arena, q.neg(big)).div_expr(arena, coeff_expr(arena, two));
-    let u = cbrt_expr(arena, arena.add(base(), &[neg_half_q, sqrt_delta]));
+    let sqrt_delta = sqrt_expr(arena, region, coeff_expr(arena, region, delta));
+    let neg_half_q = coeff_expr(arena, region, q.neg(big)).div_expr(
+        arena,
+        region,
+        coeff_expr(arena, region, two),
+    );
+    let u = cbrt_expr(arena, region, arena.add(base(), &[neg_half_q, sqrt_delta]));
     // Principal cube roots of the two conjugate operands can pick incompatible
     // branches; the classical normalization `u v = -p/3` is branch-safe.
     let v = if p.is_zero(big) {
-        cbrt_expr(arena, arena.sub(base(), neg_half_q, sqrt_delta))
+        cbrt_expr(arena, region, arena.sub(base(), neg_half_q, sqrt_delta))
     } else {
-        let neg_p_over_3 = coeff_expr(arena, p.neg(big)).div_expr(arena, coeff_expr(arena, three));
+        let neg_p_over_3 = coeff_expr(arena, region, p.neg(big)).div_expr(
+            arena,
+            region,
+            coeff_expr(arena, region, three),
+        );
         arena.mul(
             base(),
             &[neg_p_over_3, arena.pow(base(), u, arena.int(base(), -1))],
         )
     };
-    let w = omega(arena);
+    let w = omega(arena, region);
     let w2 = arena.pow(base(), w, arena.int(base(), 2));
     // t_k = w^k u + w^(2k) v
     let t0 = arena.add(base(), &[u, v]);
@@ -1189,7 +1219,8 @@ fn cardano_roots(
     let w2u = arena.mul(base(), &[w2, u]);
     let wv = arena.mul(base(), &[w, v]);
     let t2 = arena.add(base(), &[w2u, wv]);
-    let shift = coeff_expr(arena, b).div_expr(arena, coeff_expr(arena, three));
+    let shift =
+        coeff_expr(arena, region, b).div_expr(arena, region, coeff_expr(arena, region, three));
     let _ = x_expr;
     vec![
         arena.sub(base(), t0, shift),
@@ -1203,12 +1234,16 @@ fn rational_div(a: Coeff8, b: Coeff8, big: &BigArena) -> Coeff8 {
 }
 
 /// Real cube root expression: preserves the sign of a rational argument.
-fn real_cbrt_expr(arena: &Arena, v: Coeff8) -> ExprId {
-    let big = &arena.base_big;
+fn real_cbrt_expr(arena: &Arena, region: RegionKind, v: Coeff8) -> ExprId {
+    let base = || region;
+    let big = arena.big_for(region);
     if v.is_negative(big) {
-        arena.neg(base(), cbrt_expr(arena, coeff_expr(arena, v.neg(big))))
+        arena.neg(
+            base(),
+            cbrt_expr(arena, region, coeff_expr(arena, region, v.neg(big))),
+        )
     } else {
-        cbrt_expr(arena, coeff_expr(arena, v))
+        cbrt_expr(arena, region, coeff_expr(arena, region, v))
     }
 }
 
@@ -1274,8 +1309,14 @@ fn select_resolvent_root(
     best
 }
 
-fn ferrari_roots(arena: &Arena, c: &[Coeff8], x_expr: ExprId) -> Option<Vec<ExprId>> {
-    let big: &BigArena = &arena.base_big;
+fn ferrari_roots(
+    arena: &Arena,
+    region: RegionKind,
+    c: &[Coeff8],
+    x_expr: ExprId,
+) -> Option<Vec<ExprId>> {
+    let base = || region;
+    let big: &BigArena = arena.big_for(region);
     let a = c[4];
     let b = rational_div(c[3], a, big);
     let cc = rational_div(c[2], a, big);
@@ -1303,21 +1344,23 @@ fn ferrari_roots(arena: &Arena, c: &[Coeff8], x_expr: ExprId) -> Option<Vec<Expr
             big,
         );
     let shift = div_or(b, four);
-    let shift_expr = coeff_expr(arena, shift);
+    let shift_expr = coeff_expr(arena, region, shift);
     let make = |expr: ExprId| arena.sub(base(), expr, shift_expr);
     if q.is_zero(big) {
         // Biquadratic: t^2 = u with u^2 + p u + r = 0.
         let disc = p.mul(p, big).sub(r.mul(four, big), big);
-        let sq = sqrt_expr(arena, coeff_expr(arena, disc));
-        let neg_p = coeff_expr(arena, p.neg(big));
-        let two_ = coeff_expr(arena, two);
-        let u1 = arena.add(base(), &[neg_p, sq]).div_expr(arena, two_);
-        let u2 = arena.sub(base(), neg_p, sq).div_expr(arena, two_);
+        let sq = sqrt_expr(arena, region, coeff_expr(arena, region, disc));
+        let neg_p = coeff_expr(arena, region, p.neg(big));
+        let two_ = coeff_expr(arena, region, two);
+        let u1 = arena
+            .add(base(), &[neg_p, sq])
+            .div_expr(arena, region, two_);
+        let u2 = arena.sub(base(), neg_p, sq).div_expr(arena, region, two_);
         let roots = [
-            sqrt_expr(arena, u1),
-            arena.neg(base(), sqrt_expr(arena, u1)),
-            sqrt_expr(arena, u2),
-            arena.neg(base(), sqrt_expr(arena, u2)),
+            sqrt_expr(arena, region, u1),
+            arena.neg(base(), sqrt_expr(arena, region, u1)),
+            sqrt_expr(arena, region, u2),
+            arena.neg(base(), sqrt_expr(arena, region, u2)),
         ];
         return Some(roots.iter().map(|&t| make(t)).collect());
     }
@@ -1355,30 +1398,37 @@ fn ferrari_roots(arena: &Arena, c: &[Coeff8], x_expr: ExprId) -> Option<Vec<Expr
     // the stable branch and the one that avoids dividing by a vanishing
     // alpha. (alpha = 0 only when q = 0, handled separately above.)
     let k = select_resolvent_root(p, cap_p, cap_q, delta, big);
-    let sqrt_delta = sqrt_expr(arena, coeff_expr(arena, delta));
+    let sqrt_delta = sqrt_expr(arena, region, coeff_expr(arena, region, delta));
     let third_p = div_or(p, three);
     let (u, v) = if cap_p.is_zero(big) {
         // z^3 = -cap_q: the real root is u = cbrt(-cap_q), v = 0.
-        (real_cbrt_expr(arena, cap_q.neg(big)), ExprId::ZERO)
+        (real_cbrt_expr(arena, region, cap_q.neg(big)), ExprId::ZERO)
     } else {
-        let neg_half_cq = coeff_expr(arena, cap_q.neg(big)).div_expr(arena, coeff_expr(arena, two));
+        let neg_half_cq = coeff_expr(arena, region, cap_q.neg(big)).div_expr(
+            arena,
+            region,
+            coeff_expr(arena, region, two),
+        );
         let operand = arena.add(base(), &[neg_half_cq, sqrt_delta]);
         let u = if delta.is_negative(big) {
             // Casus irreducibilis: principal complex cube roots, whose
             // imaginary parts cancel in u + v.
-            cbrt_expr(arena, operand)
+            cbrt_expr(arena, region, operand)
         } else {
             // Real branch: cbrt keeps the sign of its argument, while a
             // principal complex root would leave a spurious imaginary part.
             let op_f = -coeff_to_f64(cap_q, big) / 2.0 + coeff_to_f64(delta, big).max(0.0).sqrt();
             if op_f < 0.0 {
-                arena.neg(base(), cbrt_expr(arena, arena.neg(base(), operand)))
+                arena.neg(base(), cbrt_expr(arena, region, arena.neg(base(), operand)))
             } else {
-                cbrt_expr(arena, operand)
+                cbrt_expr(arena, region, operand)
             }
         };
-        let neg_cap_p_over_3 =
-            coeff_expr(arena, cap_p.neg(big)).div_expr(arena, coeff_expr(arena, three));
+        let neg_cap_p_over_3 = coeff_expr(arena, region, cap_p.neg(big)).div_expr(
+            arena,
+            region,
+            coeff_expr(arena, region, three),
+        );
         let v = arena.mul(
             base(),
             &[
@@ -1388,7 +1438,7 @@ fn ferrari_roots(arena: &Arena, c: &[Coeff8], x_expr: ExprId) -> Option<Vec<Expr
         );
         (u, v)
     };
-    let w = omega(arena);
+    let w = omega(arena, region);
     let w2 = arena.pow(base(), w, arena.int(base(), 2));
     let z = match k {
         0 => arena.add(base(), &[u, v]),
@@ -1401,53 +1451,55 @@ fn ferrari_roots(arena: &Arena, c: &[Coeff8], x_expr: ExprId) -> Option<Vec<Expr
             &[arena.mul(base(), &[w2, u]), arena.mul(base(), &[w, v])],
         ),
     };
-    let y = arena.add(base(), &[z, coeff_expr(arena, third_p)]);
-    let z = arena.sub(base(), y, coeff_expr(arena, p));
-    let alpha = sqrt_expr(arena, z);
-    let q_expr = coeff_expr(arena, q);
+    let y = arena.add(base(), &[z, coeff_expr(arena, region, third_p)]);
+    let z = arena.sub(base(), y, coeff_expr(arena, region, p));
+    let alpha = sqrt_expr(arena, region, z);
+    let q_expr = coeff_expr(arena, region, q);
     let q_over_alpha = arena.mul(
         base(),
         &[q_expr, arena.pow(base(), alpha, arena.int(base(), -1))],
     );
-    let beta = div2(arena, arena.sub(base(), y, q_over_alpha));
-    let gamma = div2(arena, arena.add(base(), &[y, q_over_alpha]));
+    let beta = div2(arena, region, arena.sub(base(), y, q_over_alpha));
+    let gamma = div2(arena, region, arena.add(base(), &[y, q_over_alpha]));
     let alpha2 = arena.mul(base(), &[alpha, alpha]);
     let s1 = sqrt_expr(
         arena,
+        region,
         arena.sub(
             base(),
             alpha2,
-            coeff_expr(arena, four).mul_expr(arena, beta),
+            coeff_expr(arena, region, four).mul_expr(arena, region, beta),
         ),
     );
     let s2 = sqrt_expr(
         arena,
+        region,
         arena.sub(
             base(),
             alpha2,
-            coeff_expr(arena, four).mul_expr(arena, gamma),
+            coeff_expr(arena, region, four).mul_expr(arena, region, gamma),
         ),
     );
     let neg_alpha = arena.neg(base(), alpha);
-    let t1 = div2(arena, arena.add(base(), &[neg_alpha, s1]));
-    let t2 = div2(arena, arena.sub(base(), neg_alpha, s1));
-    let t3 = div2(arena, arena.add(base(), &[alpha, s2]));
-    let t4 = div2(arena, arena.sub(base(), alpha, s2));
+    let t1 = div2(arena, region, arena.add(base(), &[neg_alpha, s1]));
+    let t2 = div2(arena, region, arena.sub(base(), neg_alpha, s1));
+    let t3 = div2(arena, region, arena.add(base(), &[alpha, s2]));
+    let t4 = div2(arena, region, arena.sub(base(), alpha, s2));
     let _ = x_expr;
     Some(vec![make(t1), make(t2), make(t3), make(t4)])
 }
 
-fn div2(arena: &Arena, e: ExprId) -> ExprId {
-    e.div_expr(arena, arena.int(base(), 2))
+fn div2(arena: &Arena, region: RegionKind, e: ExprId) -> ExprId {
+    e.div_expr(arena, region, arena.int(region, 2))
 }
 
 trait MulExpr {
-    fn mul_expr(&self, arena: &Arena, other: ExprId) -> ExprId;
+    fn mul_expr(&self, arena: &Arena, region: RegionKind, other: ExprId) -> ExprId;
 }
 
 impl MulExpr for ExprId {
-    fn mul_expr(&self, arena: &Arena, other: ExprId) -> ExprId {
-        arena.mul(base(), &[*self, other])
+    fn mul_expr(&self, arena: &Arena, region: RegionKind, other: ExprId) -> ExprId {
+        arena.mul(region, &[*self, other])
     }
 }
 
