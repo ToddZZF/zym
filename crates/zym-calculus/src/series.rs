@@ -1375,7 +1375,13 @@ impl Series {
                 terms.push(arena.mul(kind, &[c, power_of(e)]));
             }
         }
-        terms.push(order_term(arena, kind, power_of(self.order)));
+        // An integer-power `O(t^N)` is only meaningful for a Taylor series.
+        // At a pole or branch point (`1/(x-1)` at 1, `sqrt(x)` at 0) the
+        // expansion is Laurent/Puiseux and SymPy deliberately omits the order
+        // term; attaching `+ O(t^N)` there would state a false remainder.
+        if self.kind == SeriesKind::Taylor {
+            terms.push(order_term(arena, kind, power_of(self.order)));
+        }
         arena.add(kind, &terms)
     }
 

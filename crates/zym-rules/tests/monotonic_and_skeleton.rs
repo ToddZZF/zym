@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use zym_core::{Arena, ExprId, FunKind, RegionKind, SymbolId};
+use zym_core::{Arena, ExprId, FunKind, NodeFlags, RegionKind, SymbolId};
 use zym_rules::*;
 
 // ----------------------------------------------------------------------
@@ -519,4 +519,55 @@ fn extract_skeleton_masks_coefficients_not_topology() {
     assert_eq!(s1.vars.len(), 2);
     assert_eq!(s1.vars.len(), s2.vars.len());
     assert_eq!(arena.op(s1.skeleton_expr), zym_core::Op::Mul);
+}
+
+/// P2-2: `Float` and numeric `Const` extension leaves participate in literal
+/// masking, so two expressions that differ only in those values share a
+/// skeleton hash.
+#[test]
+fn extract_skeleton_masks_float_and_const_ext_leaves() {
+    let arena = Arena::new(16);
+    let x = sym(&arena, "x");
+    let f1 = arena.float(RegionKind::Base, 1.5);
+    let f2 = arena.float(RegionKind::Base, 2.5);
+    let s1 = extract_skeleton(&arena, arena.add(RegionKind::Base, &[x, f1]));
+    let s2 = extract_skeleton(&arena, arena.add(RegionKind::Base, &[x, f2]));
+    assert_eq!(s1.skeleton_hash, s2.skeleton_hash);
+    assert_eq!(s1.skeleton_expr, s2.skeleton_expr);
+    assert_eq!(s1.consts, vec![1.5]);
+    assert_eq!(s2.consts, vec![2.5]);
+
+    let pi = arena.const_in(RegionKind::Base, zym_core::ConstId::Pi);
+    let e = arena.const_in(RegionKind::Base, zym_core::ConstId::E);
+    let p1 = extract_skeleton(&arena, arena.mul(RegionKind::Base, &[x, pi]));
+    let p2 = extract_skeleton(&arena, arena.mul(RegionKind::Base, &[x, e]));
+    assert_eq!(p1.skeleton_hash, p2.skeleton_hash);
+    assert_eq!(p1.consts.len(), 1);
+    assert_eq!(p2.consts.len(), 1);
+}
+
+/// P2-13: masking a `Pow` exponent must clear the stale `SMALL_INT_EXP` bit so
+/// the skeleton hashes like a structurally rebuilt `Pow(sym, sym)`.
+#[test]
+fn skeleton_pow_exponent_flags_match_canonical_nodes() {
+    let arena = Arena::new(16);
+    let x = sym(&arena, "x");
+    let pow = arena.pow(RegionKind::Base, x, arena.int(RegionKind::Base, 2));
+    assert_ne!(arena.node(pow).flags & NodeFlags::SMALL_INT_EXP, 0);
+    let sk = extract_skeleton(&arena, pow);
+    assert_eq!(
+        arena.node(sk.skeleton_expr).flags & NodeFlags::SMALL_INT_EXP,
+        0,
+        "skeleton Pow kept a stale SMALL_INT_EXP"
+    );
+    // Structurally equal canonical node built from the masked leaves.
+    let rebuilt = arena.pow(
+        RegionKind::Base,
+        sym(&arena, "$sk_v0"),
+        sym(&arena, "$sk_c"),
+    );
+    assert_eq!(
+        arena.meta(sk.skeleton_expr).hash64,
+        arena.meta(rebuilt).hash64
+    );
 }

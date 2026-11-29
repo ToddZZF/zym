@@ -298,3 +298,109 @@ def test_zero_leak_accounting():
     after = ctx.stats()
     assert after["base_big"] - before["base_big"] == 0
     assert after["scratch_nodes"] == 0
+
+
+# ----------------------------------------------------------------------
+# P0-11 / P1-7: iterators are materialized exactly once
+# ----------------------------------------------------------------------
+
+def test_simplify_batch_keeps_generator_context():
+    ctx = zym.Context()
+    syms = ctx.symbols(" ".join("v%d" % i for i in range(5000)))
+    e = syms[-1]
+    got = zym.simplify_batch(iter([e]))[0]
+    # The old double-iteration path read the foreign id in the global arena
+    # and produced `0`.
+    assert str(got) == "v4999"
+    assert got == e
+
+
+def test_groebner_and_solve_system_accept_generators():
+    x, y = zym.symbols("gb_x gb_y")
+    f = x**2 + y**2 - 1
+    g = x - y
+    from_list = zym.groebner([f, g], [x, y])
+    from_iter = zym.groebner(iter([f, g]), [x, y])
+    assert list(from_iter) == list(from_list)
+    sols_list = zym.solve_system([f, g], [x, y])
+    sols_iter = zym.solve_system(iter([f, g]), [x, y])
+    assert list(sols_iter) == list(sols_list)
+
+
+def test_compile_accepts_generators():
+    s = zym.symbols("cgen_s")
+    assert zym.compile(iter([s * 2, s * 3]), vars=[s]).num_outputs == 2
+    assert zym.compile(iter([s * 2]), vars=[s]).num_outputs == 1
+    assert zym.compile(iter([s]), vars=[s]).num_outputs == 1
+
+
+# ----------------------------------------------------------------------
+# P1-9: user callbacks must not run under the arena read lock
+# ----------------------------------------------------------------------
+
+def test_python_callbacks_do_not_deadlock_on_context_write():
+    """A `__float__` that needs `ctx.write()` must complete, not deadlock."""
+    import subprocess
+    import sys
+    import textwrap
+
+    script = textwrap.dedent(
+        """
+        import zym
+
+        ctx = zym.Context()
+        x = ctx.symbols("x")
+        y = zym.symbols("y")
+
+        class Evil:
+            def __float__(self):
+                ctx.import_expr(y)  # needs ctx.write()
+                return 1.0
+
+        # Operator coercion holds no lock while __float__ runs.
+        assert "float(1.0)" in str(x + Evil())
+        assert "x" in str(Evil() * x)
+        assert (x == Evil()) is False
+
+        # Matrix constructor and element-wise scaling.
+        m = zym.Matrix([[x, Evil()]])
+        assert m.shape == (1, 2)
+        assert "float(1.0)" in str(m * Evil())
+
+        # subs() value coercion.
+        assert "float(1.0)" in str(x.subs({x: Evil()}))
+
+        # applyfunc() callback may re-enter the context.
+        f = zym.Matrix([[x]]).applyfunc(lambda e: ctx.import_expr(y))
+        assert str(f[0, 0]) == "y"
+
+        print("ok")
+        """
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    assert "ok" in proc.stdout
+
+
+# ----------------------------------------------------------------------
+# P1-8: Matrix dimension products are checked and capped
+# ----------------------------------------------------------------------
+
+def test_matrix_rejects_overflowing_and_oversized_dimensions():
+    with pytest.raises((ValueError, OverflowError)):
+        zym.Matrix(2**63, 2, [])
+    with pytest.raises((ValueError, OverflowError)):
+        zym.Matrix(2**40, 1, [1])
+    with pytest.raises(ValueError):
+        zym.Matrix(2, 2, [1])
+    with pytest.raises(ValueError):
+        zym.Matrix(2, 2, [1, 2, 3])
+    # A legitimate small matrix still works.
+    x = zym.symbols("mat_x")
+    m = zym.Matrix(1, 2, [x, 1])
+    assert m.shape == (1, 2)

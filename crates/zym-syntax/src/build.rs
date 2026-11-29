@@ -118,13 +118,12 @@ pub(crate) fn div_expr(arena: &Arena, lhs: ExprId, rhs: ExprId) -> Result<ExprId
 pub(crate) fn pow_expr(arena: &Arena, base: ExprId, exp: ExprId) -> Result<ExprId, Fault> {
     if let Some(base_coeff) = arena.coeff_of(base) {
         if arena.coeff_is_zero(B::Base, base_coeff) {
-            return match arena.coeff_of(exp) {
-                Some(exp_coeff) if arena.coeff_is_zero(B::Base, exp_coeff) => Ok(ExprId::ONE),
-                Some(exp_coeff) if arena.coeff_is_positive(B::Base, exp_coeff) => Ok(ExprId::ZERO),
-                Some(_) => Err("zero raised to a negative power"),
-                // `0^x` with a symbolic exponent is taken as 0 (x > 0).
-                None => Ok(ExprId::ZERO),
-            };
+            // Delegate the policy to the canonical constructor: `0^0 = 1`,
+            // `0^positive = 0`, `0^negative = nan`, and a symbolic exponent
+            // stays an inert `0^x` (which the canonical form now accepts).
+            // Folding symbolic `0^(8 - y/2)` to 0 would silently lose the
+            // exponent and break `parse(to_infix(...))`.
+            return Ok(arena.pow(B::Base, base, exp));
         }
         if let Some(exp_coeff) = arena.coeff_of(exp) {
             if arena.coeff_is_one(B::Base, base_coeff) {

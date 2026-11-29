@@ -174,6 +174,15 @@ fn commutative_construction_is_order_independent() {
     assert_eq!(arena.pow(RegionKind::Base, x, one), x);
     assert_eq!(arena.pow(RegionKind::Base, zero, two_exp), ExprId::ZERO);
     assert_eq!(arena.pow(RegionKind::Base, one, x), ExprId::ONE);
+    // 0^negative is undefined: a canonical NaN (never an unparseable
+    // non-canonical Pow(0, -k)).
+    let nan = arena.pow(RegionKind::Base, zero, arena.int(RegionKind::Base, -2));
+    assert_eq!(arena.const_id(nan), Some(zym_core::ConstId::NaN));
+    assert!(arena.is_canonical(nan));
+    // 0^symbolic stays an inert, canonical power.
+    let zero_pow_x = arena.pow(RegionKind::Base, zero, x);
+    assert!(arena.is_canonical(zero_pow_x));
+    assert_eq!(arena.children_of(zero_pow_x), &[zero, x]);
     // (x^2)^3 -> x^6
     let six = arena.int(RegionKind::Base, 6);
     let x6 = arena.pow(RegionKind::Base, x, six);

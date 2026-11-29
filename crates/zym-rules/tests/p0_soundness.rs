@@ -506,3 +506,30 @@ fn solve_rejects_extraneous_roots_and_finds_removable_ones() {
         "|x| = -1 has no real root"
     );
 }
+
+/// P1-11: a trigonometric equation reports its principal-period roots
+/// (`sin(x) = 0 -> {0, pi}`, `sin(2x) = 0 -> {0, pi/2}`), matching SymPy.
+#[test]
+fn solve_reports_principal_period_for_sine() {
+    let arena = Arena::new(8);
+    let var = arena.symbol("x");
+    let x = arena.intern_sym(B, var);
+    let pi = arena.const_in(B, ConstId::Pi);
+
+    let roots = solve_expr(&arena, fun(&arena, FunKind::Sin, x), var);
+    assert_eq!(roots.len(), 2, "sin(x) = 0 -> {{0, pi}}, got {roots:?}");
+    assert!(roots.contains(&ExprId::ZERO));
+    assert!(roots.contains(&pi));
+
+    let two_x = arena.mul(B, &[int(&arena, 2), x]);
+    let roots = solve_expr(&arena, fun(&arena, FunKind::Sin, two_x), var);
+    let half_pi = rat(&arena, 1, 2);
+    let pi_half_coeff = arena.mul(B, &[half_pi, pi]);
+    let pi_half_pow = arena.mul(B, &[pi, arena.pow(B, int(&arena, 2), int(&arena, -1))]);
+    assert_eq!(roots.len(), 2, "sin(2x) = 0 -> {{0, pi/2}}, got {roots:?}");
+    assert!(roots.contains(&ExprId::ZERO));
+    assert!(
+        roots.contains(&pi_half_coeff) || roots.contains(&pi_half_pow),
+        "sin(2x) = 0 -> {{0, pi/2}}, got {roots:?}"
+    );
+}

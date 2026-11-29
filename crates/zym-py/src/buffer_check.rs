@@ -108,11 +108,24 @@ pub struct Checked {
 
 impl Checked {
     /// Byte range of row `row` (identical to [`Checked::range`] for 1-D).
+    ///
+    /// `check_buffer` proved `rows * n * itemsize == range.len()` without
+    /// overflow, so this arithmetic cannot overflow for a validated value.
     #[inline]
     pub fn row_range(&self, row: usize, elem: Elem) -> ByteRange {
-        let stride = self.n * elem.size();
+        let stride = self
+            .n
+            .checked_mul(elem.size())
+            .expect("validated buffer stride overflowed");
         debug_assert!(row < self.rows);
-        let start = self.range.start + row * stride;
+        let start = self
+            .range
+            .start
+            .checked_add(
+                row.checked_mul(stride)
+                    .expect("validated buffer row offset overflowed"),
+            )
+            .expect("validated buffer row range overflowed");
         ByteRange {
             start,
             end: start + stride,
@@ -210,7 +223,10 @@ pub fn check_buffer(meta: &BufferMeta<'_>, elem: Elem, role: Role) -> Result<Che
                 ));
             }
             let n = meta.shape[0];
-            if n * elem.size() != range.len() {
+            // `n * itemsize` must not wrap: a malformed exporter can report a
+            // huge shape with `len == 0`, which would otherwise pass as an
+            // empty buffer and later build an enormous slice.
+            if n.checked_mul(elem.size()) != Some(range.len()) {
                 return Err(format!(
                     "input buffer shape {:?} does not match its {} bytes",
                     meta.shape,
@@ -246,7 +262,11 @@ pub fn check_buffer(meta: &BufferMeta<'_>, elem: Elem, role: Role) -> Result<Che
                     ))
                 }
             };
-            if rows * n * elem.size() != range.len() {
+            if rows
+                .checked_mul(n)
+                .and_then(|total| total.checked_mul(elem.size()))
+                != Some(range.len())
+            {
                 return Err(format!(
                     "output buffer shape {:?} does not match its {} bytes",
                     meta.shape,
@@ -412,6 +432,38 @@ mod tests {
         assert!(check_buffer(&m, Elem::F64, Role::Input).is_err());
         let m = meta(0, 12, &[2], false);
         assert!(check_buffer(&m, Elem::F64, Role::Input).is_err());
+    }
+
+    #[test]
+    fn guard_field_arithmetic_cannot_wrap() {
+        // A broken PEP-688 exporter with `len == 0` and a huge 1-D shape used
+        // to pass `n * itemsize == len` by wrapping to zero.
+        let m = meta(0, 0, &[usize::MAX], false);
+        assert!(
+            check_buffer(&m, Elem::F64, Role::Input).is_err(),
+            "huge input shape with zero bytes must be rejected"
+        );
+        // Same for a 2-D output: `rows * n * itemsize` wraps.
+        let m = meta(0, 0, &[usize::MAX, 2], false);
+        assert!(
+            check_buffer(
+                &m,
+                Elem::F64,
+                Role::Output {
+                    n_outputs: usize::MAX
+                }
+            )
+            .is_err(),
+            "huge output shape with zero bytes must be rejected"
+        );
+        let m = meta(0, 16, &[2, usize::MAX], false);
+        assert!(
+            check_buffer(&m, Elem::F64, Role::Output { n_outputs: 2 }).is_err(),
+            "overflowing 2-D output shape must be rejected"
+        );
+        // A valid empty buffer still validates.
+        let m = meta(0, 0, &[0], false);
+        assert!(check_buffer(&m, Elem::F64, Role::Input).is_ok());
     }
 
     #[test]

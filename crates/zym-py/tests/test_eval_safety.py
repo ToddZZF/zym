@@ -287,3 +287,98 @@ def test_session_requires_matching_params_count():
             sess.run_params([1.0])
         with pytest.raises(ValueError, match="params"):
             sess.run_params(None)
+
+
+# ----------------------------------------------------------------------
+# P0-10: exported memory may be moved by the exporter between runs
+# ----------------------------------------------------------------------
+
+def test_session_rejects_resized_output_instead_of_using_stale_pointer():
+    """Exact audit reproducer: resize after bind must not write stale memory."""
+    prog = real_program()
+    n = 32
+    ins = np.linspace(0.0, 1.0, n)
+    out = np.zeros(n)
+    with prog.bind_real([ins], out) as sess:
+        sess.run_params([2.0, 3.0])
+        assert np.allclose(out, ins * 2.0 + 3.0)
+
+        # `refcheck=False` frees/moves the old data even though the array was
+        # previously exported. No `Py_buffer` is held between runs, so this
+        # succeeds; the next run must re-acquire the new pointer or reject.
+        out.resize((2 * n,), refcheck=False)
+        with pytest.raises(ValueError, match="points"):
+            sess.run_params([2.0, 3.0])
+
+        # A consistent shape again is evaluated through the (possibly new)
+        # pointer without any stale-span write.
+        out.resize((n,), refcheck=False)
+        out[:] = 0.0
+        sess.run_params([2.0, 3.0])
+        assert np.allclose(out, ins * 2.0 + 3.0)
+
+
+def test_session_rejects_resized_input():
+    prog = real_program()
+    n = 16
+    # `np.linspace` may return a non-owning array in newer NumPy versions.
+    ins = np.array(np.linspace(0.0, 1.0, n))
+    assert ins.flags.owndata
+    out = np.zeros(n)
+    with prog.bind_real([ins], out) as sess:
+        sess.run_params([2.0, 3.0])
+        ins.resize((2 * n,), refcheck=False)
+        with pytest.raises(ValueError, match="points"):
+            sess.run_params([2.0, 3.0])
+        # Restoring the shape makes the session usable again.
+        ins.resize((n,), refcheck=False)
+        sess.run_params([2.0, 3.0])
+        assert np.allclose(out, ins * 2.0 + 3.0)
+
+
+def test_session_rejects_moved_output_shape_in_complex_sweep():
+    prog = complex_program()
+    n = 8
+    s = np.zeros(n, dtype=np.complex128)
+    s.imag = np.linspace(1.0, 10.0, n)
+    out = np.zeros((1, n), dtype=np.complex128)
+    with prog.bind_complex([s], out) as sess:
+        sess.run_params([2.0, 3.0])
+        out.resize((2 * n,), refcheck=False)
+        with pytest.raises(ValueError, match="points"):
+            sess.run_params([2.0, 3.0])
+
+
+# ----------------------------------------------------------------------
+# P1-7 / P1-14: generators are consumed once and bounded
+# ----------------------------------------------------------------------
+
+import itertools
+
+
+def test_eval_accepts_generator_inputs():
+    prog = real_program()
+    ins = np.arange(8.0) + 1.0
+    out = prog.eval(iter([ins]), params=[2.0, 3.0])
+    assert np.allclose(out, ins * 2.0 + 3.0)
+
+    cx = complex_program()
+    s = np.zeros(8, dtype=np.complex128)
+    s.imag = np.linspace(1.0, 10.0, 8)
+    got = cx.eval_complex(iter([s]), params=[2.0, 3.0])
+    assert np.all(np.isfinite(got.view(np.float64)))
+
+
+def test_unbounded_params_iterator_is_rejected():
+    prog = real_program()
+    with pytest.raises(ValueError, match="params"):
+        prog.eval_into([np.zeros(4)], np.zeros(4), params=itertools.repeat(1.0))
+    with prog.bind_real([np.zeros(4)], np.zeros(4)) as sess:
+        with pytest.raises(ValueError, match="params"):
+            sess.run_params(itertools.repeat(1.0))
+
+
+def test_unbounded_buffer_iterator_is_rejected():
+    prog = real_program()
+    with pytest.raises(ValueError, match="buffer"):
+        prog.eval_into(itertools.repeat(np.zeros(4)), np.zeros(4), params=[1.0, 2.0])

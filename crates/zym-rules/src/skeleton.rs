@@ -12,7 +12,7 @@
 //! region; the input DAG is never mutated.
 
 use hashbrown::HashMap;
-use zym_core::{Arena, ExprId, NodeFlags, Op, RegionKind, SymbolId};
+use zym_core::{Arena, ExprId, ExtKind, NodeFlags, Op, RegionKind, SymbolId};
 
 /// Prefix of the placeholder symbols used for skeleton variables.
 pub const SKELETON_VAR_SYMBOL: &str = "$sk_v";
@@ -175,14 +175,23 @@ fn copy_view(arena: &Arena, expr: ExprId, mode: Mode) -> (ExprId, Vec<SymbolId>,
                     mapped_children.sort_by(|&a, &b| arena.cmp_canonical(a, b));
                 }
                 let mut flags = arena.node(id).flags;
-                if mode == Mode::Skeleton && flags & NodeFlags::HAS_COEFF != 0 {
-                    // Masked coefficients are symbols, not numeric leaves.
-                    let numeric_first = mapped_children
-                        .first()
-                        .and_then(|&c| arena.coeff_of(c))
-                        .is_some();
-                    if !numeric_first {
-                        flags &= !NodeFlags::HAS_COEFF;
+                if mode == Mode::Skeleton {
+                    if flags & NodeFlags::HAS_COEFF != 0 {
+                        // Masked coefficients are symbols, not numeric leaves.
+                        let numeric_first = mapped_children
+                            .first()
+                            .and_then(|&c| arena.coeff_of(c))
+                            .is_some();
+                        if !numeric_first {
+                            flags &= !NodeFlags::HAS_COEFF;
+                        }
+                    }
+                    if op == Op::Pow {
+                        // A skeleton exponent is always the `$sk_c` symbol, so
+                        // the canonical constructor would not set
+                        // SMALL_INT_EXP. Clear the copied bit or the skeleton
+                        // hash differs from a structurally rebuilt node.
+                        flags &= !NodeFlags::SMALL_INT_EXP;
                     }
                 }
                 if op == Op::Fun {
@@ -200,12 +209,30 @@ fn copy_view(arena: &Arena, expr: ExprId, mode: Mode) -> (ExprId, Vec<SymbolId>,
             }
             Op::Ext => {
                 let ext = arena.ext_of(id).expect("extension record");
-                let children = arena.children_of(id);
-                let mapped_children: Vec<ExprId> = children
-                    .iter()
-                    .map(|&c| memo.get(&c).copied().unwrap_or(c))
-                    .collect();
-                arena.intern_ext(RegionKind::Base, ext, &mapped_children)
+                // Skeleton mode masks every numeric literal. `Float` leaves
+                // carry their bits in the extension record and numeric `Const`
+                // leaves (`pi`, `e`, ...) carry a `ConstId`, so neither may
+                // leak its value into the topology hash.
+                let maskable = mode == Mode::Skeleton
+                    && arena.children_of(id).is_empty()
+                    && matches!(ext.kind, ExtKind::Float | ExtKind::Const);
+                if maskable {
+                    let value = match ext.kind {
+                        ExtKind::Float => f64::from_bits(ext.aux_u64()),
+                        ExtKind::Const => ext.const_id().map(|c| c.to_f64()).unwrap_or(f64::NAN),
+                        _ => unreachable!(),
+                    };
+                    consts.push(value);
+                    let sym = *const_sym.get_or_insert_with(|| arena.symbol(SKELETON_CONST_SYMBOL));
+                    arena.intern_sym(RegionKind::Base, sym)
+                } else {
+                    let children = arena.children_of(id);
+                    let mapped_children: Vec<ExprId> = children
+                        .iter()
+                        .map(|&c| memo.get(&c).copied().unwrap_or(c))
+                        .collect();
+                    arena.intern_ext(RegionKind::Base, ext, &mapped_children)
+                }
             }
         };
         memo.insert(id, mapped);

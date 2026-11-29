@@ -771,7 +771,12 @@ impl Arena {
                     }
                 }
                 if let Some(c) = self.const_coeff(ch[0]) {
-                    if self.coeff_is_zero(kind, c) || self.coeff_is_one(kind, c) {
+                    // `1^x` is always folded. `0^x` folds for constant
+                    // exponents (0, positive -> 0, negative -> NaN); only a
+                    // symbolic exponent keeps a genuine `Pow(0, x)` node.
+                    let symbolic_exp = self.const_coeff(ch[1]).is_none();
+                    if self.coeff_is_one(kind, c) || (self.coeff_is_zero(kind, c) && !symbolic_exp)
+                    {
                         return false;
                     }
                 }
@@ -1290,10 +1295,17 @@ impl Arena {
         let mut base = base;
         let mut exp = exp;
 
-        // 1^x = 1 for every exponent, including symbolic ones.
+        // 1^x = 1 for every exponent, including symbolic ones, except the
+        // non-finite constants where IEEE/SymPy semantics give NaN
+        // (`1^nan`, `1^oo`, `1^-oo`).
         if let Some(bc) = self.const_coeff(base) {
             if self.coeff_is_one(kind, bc) {
-                return ExprId::ONE;
+                return match self.const_id(exp) {
+                    Some(ConstId::NaN | ConstId::Infinity | ConstId::NegInfinity) => {
+                        self.const_in(kind, ConstId::NaN)
+                    }
+                    _ => ExprId::ONE,
+                };
             }
         }
 
@@ -1324,6 +1336,13 @@ impl Arena {
             if bn.op() == Op::Zero {
                 if self.coeff_is_positive(kind, ec) {
                     return ExprId::ZERO;
+                }
+                if self.coeff_is_negative(kind, ec) {
+                    // `0^-k` is undefined (division by zero). Returning a
+                    // canonical `NaN` keeps `is_canonical`, `to_infix` and
+                    // `parse` consistent instead of emitting an unparseable
+                    // non-canonical `Pow(0, -k)`.
+                    return self.const_in(kind, ConstId::NaN);
                 }
                 break;
             }

@@ -29,7 +29,10 @@ pub struct SymMatrix {
 
 impl SymMatrix {
     pub fn new(rows: usize, cols: usize, entries: Vec<ExprId>) -> Self {
-        assert_eq!(entries.len(), rows * cols, "entry count mismatch");
+        let expected = rows
+            .checked_mul(cols)
+            .expect("matrix dimensions overflow usize");
+        assert_eq!(entries.len(), expected, "entry count mismatch");
         Self {
             rows,
             cols,
@@ -39,15 +42,19 @@ impl SymMatrix {
 
     pub fn zeros(arena: &Arena, rows: usize, cols: usize) -> Self {
         let _ = arena;
+        let len = rows
+            .checked_mul(cols)
+            .expect("matrix dimensions overflow usize");
         Self {
             rows,
             cols,
-            entries: vec![ExprId::ZERO; rows * cols],
+            entries: vec![ExprId::ZERO; len],
         }
     }
 
     pub fn identity(arena: &Arena, n: usize) -> Self {
-        let mut entries = vec![ExprId::ZERO; n * n];
+        let len = n.checked_mul(n).expect("matrix dimensions overflow usize");
+        let mut entries = vec![ExprId::ZERO; len];
         for i in 0..n {
             entries[i * n + i] = ExprId::ONE;
         }
@@ -263,10 +270,13 @@ struct RatMat {
 
 impl RatMat {
     fn zero(ctx: &MPolyCtx, rows: usize, cols: usize) -> Self {
+        let len = rows
+            .checked_mul(cols)
+            .expect("matrix dimensions overflow usize");
         Self {
             rows,
             cols,
-            data: vec![RatFun::zero(ctx); rows * cols],
+            data: vec![RatFun::zero(ctx); len],
         }
     }
 

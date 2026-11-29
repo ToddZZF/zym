@@ -1745,8 +1745,22 @@ pub(crate) fn mul_array_nmod_with_max(
 
 /// Naive pairwise reference multiplication (for tests and differential
 /// verification).
+///
+/// The product can need a wider exponent field than either operand (a degree
+/// > 127 in an 8-bit context sets the guard bit). Exactly like the production
+/// `mul` router, this helper repacks both operands before multiplying so the
+/// result is always a valid encoding for its context.
 pub fn mul_naive(a: &MPoly, b: &MPoly, arena: &Arena) -> MPoly {
+    if a.is_empty() || b.is_empty() {
+        return MPoly::zero(&a.ctx);
+    }
     let ctx = a.ctx.clone();
+    let amax = a.max_per_var();
+    let bmax = b.max_per_var();
+    let req = required_product_bits(&ctx, a, b, &amax, &bmax);
+    if req > ctx.bits {
+        return mul_naive(&a.repack(req), &b.repack(req), arena);
+    }
     let big = arena.big_for(ctx.region);
     let mut out = MPoly::with_capacity(ctx.clone(), a.len() * b.len());
     for i in 0..a.len() {

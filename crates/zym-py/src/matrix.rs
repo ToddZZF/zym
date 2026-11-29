@@ -10,20 +10,38 @@ use zym_linalg::{IntMatrix, SymMatrix};
 
 use crate::context::CtxState;
 use crate::error::{from_int_forms, type_err, value};
-use crate::expr::{coerce, expr_symbol, parse_subs_pairs, PyExpr};
+use crate::expr::{
+    expr_symbol, mount_subs_pairs, prepare, prepare_all, prepare_subs_pairs, Coerced, PyExpr,
+};
 
-/// Reads a list of rows (`Matrix([[a, b], [c, d]])`).
-fn read_rows(
-    arena: &Arena,
-    ctx: &Arc<CtxState>,
-    data: &Bound<'_, PyAny>,
-) -> PyResult<Vec<Vec<ExprId>>> {
+/// Maximum number of entries a Python symbolic matrix may request.
+///
+/// The cap runs before any allocation so `Matrix(2**63, 2, [])` and
+/// `Matrix(2**40, 1, [1])` raise `ValueError` instead of wrapping the dimension
+/// product or aborting the interpreter on an impossible allocation.
+pub(crate) const MAX_SYMBOLIC_MATRIX_ENTRIES: usize = 1_000_000;
+
+/// Checks a `(rows, cols)` pair and returns the entry count.
+pub(crate) fn checked_entry_count(rows: usize, cols: usize, what: &str) -> PyResult<usize> {
+    let total = rows
+        .checked_mul(cols)
+        .ok_or_else(|| value(format!("{what} dimensions {rows}x{cols} overflow usize")))?;
+    if total > MAX_SYMBOLIC_MATRIX_ENTRIES {
+        return Err(value(format!(
+            "{what} has {total} entries; the maximum is {MAX_SYMBOLIC_MATRIX_ENTRIES}"
+        )));
+    }
+    Ok(total)
+}
+
+/// Reads and prepares a list of rows without taking the arena lock.
+fn prepare_rows(ctx: &Arc<CtxState>, data: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<Coerced>>> {
     let mut rows = Vec::new();
     for row in data.try_iter()? {
         let row = row?;
         let mut entries = Vec::new();
         for item in row.try_iter()? {
-            entries.push(coerce(arena, ctx, &item?)?);
+            entries.push(prepare(ctx, &item?)?);
         }
         if entries.is_empty() {
             return Err(value("matrix rows must not be empty"));
@@ -37,7 +55,27 @@ fn read_rows(
     if rows.iter().any(|r| r.len() != cols) {
         return Err(value("all matrix rows must have the same length"));
     }
+    checked_entry_count(rows.len(), cols, "matrix")?;
     Ok(rows)
+}
+
+/// Mounts prepared rows under one arena lock.
+fn mount_rows(rows: &[Vec<Coerced>], arena: &Arena) -> PyResult<Vec<Vec<ExprId>>> {
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        out.push(
+            row.iter()
+                .map(|entry| entry.mount(arena))
+                .collect::<PyResult<Vec<_>>>()?,
+        );
+    }
+    Ok(out)
+}
+
+/// Materializes and prepares a flat value sequence without the arena lock.
+fn prepare_flat(ctx: &Arc<CtxState>, data: &Bound<'_, PyAny>) -> PyResult<Vec<Coerced>> {
+    let items: Vec<Bound<'_, PyAny>> = data.try_iter()?.collect::<PyResult<_>>()?;
+    prepare_all(ctx, items)
 }
 
 /// Converts an exact integer to a Python `int` of any size.
@@ -299,22 +337,34 @@ impl PyMatrix {
             let n_rows: usize = data
                 .extract()
                 .map_err(|_| type_err("Matrix(rows, cols, values) needs integer row count"))?;
+            // Check the product *before* allocating: `rows * cols` can wrap,
+            // and a multi-terabyte `Vec::with_capacity` aborts the interpreter.
+            let expected = checked_entry_count(n_rows, n_cols, "Matrix(rows, cols, values)")?;
             let values = values
                 .ok_or_else(|| type_err("Matrix(rows, cols, values) needs the value sequence"))?;
             let ctx = flat_expr_ctx(values).unwrap_or_else(crate::context::global_state);
-            let arena = ctx.read()?;
-            let mut entries = Vec::with_capacity(n_rows * n_cols);
+            // Materialize at most `expected + 1` items; this validates the
+            // length before any expected-sized allocation.
+            let mut raw: Vec<Bound<'_, PyAny>> = Vec::new();
             for item in values.try_iter()? {
-                entries.push(coerce(&arena, &ctx, &item?)?);
+                if raw.len() == expected {
+                    return Err(value(format!(
+                        "Matrix({n_rows}, {n_cols}, ...) needs {expected} value(s), got more"
+                    )));
+                }
+                raw.push(item?);
             }
-            if entries.len() != n_rows * n_cols {
+            if raw.len() != expected {
                 return Err(value(format!(
-                    "Matrix({n_rows}, {n_cols}, ...) needs {} value(s), got {}",
-                    n_rows * n_cols,
-                    entries.len()
+                    "Matrix({n_rows}, {n_cols}, ...) needs {expected} value(s), got {}",
+                    raw.len()
                 )));
             }
-            drop(arena);
+            let pending = prepare_all(&ctx, raw)?;
+            let entries = {
+                let arena = ctx.read()?;
+                crate::expr::mount_all(&arena, &pending)?
+            };
             return Ok(Self::from_matrix(
                 ctx,
                 SymMatrix::new(n_rows, n_cols, entries),
@@ -333,22 +383,24 @@ impl PyMatrix {
             .map(|first| first.is_instance_of::<PyList>() || first.is_instance_of::<PyTuple>())
             .unwrap_or(false);
         if nested {
-            let rows = {
+            let pending = prepare_rows(&ctx, data)?;
+            let (r, c) = (pending.len(), pending[0].len());
+            let entries = {
                 let arena = ctx.read()?;
-                read_rows(&arena, &ctx, data)?
+                mount_rows(&pending, &arena)?
+                    .into_iter()
+                    .flatten()
+                    .collect()
             };
-            let (r, c) = (rows.len(), rows[0].len());
-            let entries: Vec<ExprId> = rows.into_iter().flatten().collect();
             return Ok(Self::from_matrix(ctx, SymMatrix::new(r, c, entries)));
         }
         // Flat sequence -> column vector.
-        let arena = ctx.read()?;
-        let mut entries = Vec::new();
-        for item in data.try_iter()? {
-            entries.push(coerce(&arena, &ctx, &item?)?);
-        }
+        let pending = prepare_flat(&ctx, data)?;
+        let entries = {
+            let arena = ctx.read()?;
+            crate::expr::mount_all(&arena, &pending)?
+        };
         let rows = entries.len();
-        drop(arena);
         Ok(Self::from_matrix(ctx, SymMatrix::new(rows, 1, entries)))
     }
 
@@ -470,13 +522,11 @@ impl PyMatrix {
         let ctx = Arc::clone(&self.ctx);
         let worker = Arc::clone(&ctx);
         let m = Arc::clone(&self.m);
+        let rhs_items: Vec<Bound<'_, PyAny>> = b.try_iter()?.collect::<PyResult<_>>()?;
+        let rhs_pending = prepare_all(&self.ctx, rhs_items)?;
         let rhs = {
             let arena = self.ctx.read()?;
-            let mut items = Vec::new();
-            for item in b.try_iter()? {
-                items.push(coerce(&arena, &self.ctx, &item?)?);
-            }
-            items
+            crate::expr::mount_all(&arena, &rhs_pending)?
         };
         let sol = py.detach(move || -> PyResult<Option<Vec<ExprId>>> {
             let arena = worker.read()?;
@@ -510,12 +560,10 @@ impl PyMatrix {
 
     /// Characteristic polynomial in `var`.
     fn charpoly(&self, py: Python<'_>, var: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
+        let var_pending = prepare(&self.ctx, var)?;
         let var = {
             let arena = self.ctx.read()?;
-            expr_symbol(&arena, {
-                let tmp = crate::expr::coerce(&arena, &self.ctx, var)?;
-                tmp
-            })?
+            expr_symbol(&arena, var_pending.mount(&arena)?)?
         };
         let ctx = Arc::clone(&self.ctx);
         let worker = Arc::clone(&ctx);
@@ -694,9 +742,10 @@ impl PyMatrix {
     ) -> PyResult<PyMatrix> {
         let ctx = Arc::clone(&self.ctx);
         let m = Arc::clone(&self.m);
+        let pending = prepare_subs_pairs(&ctx, args, kwargs)?;
         let pairs = {
             let arena = ctx.read()?;
-            parse_subs_pairs(&arena, &ctx, args, kwargs)?
+            mount_subs_pairs(&arena, &ctx, &pending)?
         };
         let entries = py.detach(move || -> PyResult<Vec<ExprId>> {
             let arena = ctx.read()?;
@@ -713,15 +762,20 @@ impl PyMatrix {
 
     /// Applies a Python callable to every entry (`M.applyfunc(lambda e: ...)`).
     fn applyfunc(&self, py: Python<'_>, f: &Bound<'_, PyAny>) -> PyResult<PyMatrix> {
-        let mut entries = Vec::with_capacity(self.m.entries.len());
+        // Run the user callable and extract every result before taking the
+        // arena lock, so a callback that touches this context cannot deadlock.
+        let mut pending = Vec::with_capacity(self.m.entries.len());
         for r in 0..self.m.rows {
             for c in 0..self.m.cols {
                 let arg = Bound::new(py, PyExpr::new(Arc::clone(&self.ctx), self.m.get(r, c)))?;
                 let out = f.call1((arg,))?;
-                let arena = self.ctx.read()?;
-                entries.push(coerce(&arena, &self.ctx, &out)?);
+                pending.push(prepare(&self.ctx, &out)?);
             }
         }
+        let entries = {
+            let arena = self.ctx.read()?;
+            crate::expr::mount_all(&arena, &pending)?
+        };
         Ok(PyMatrix::from_matrix(
             Arc::clone(&self.ctx),
             SymMatrix::new(self.m.rows, self.m.cols, entries),
@@ -774,8 +828,9 @@ impl PyMatrix {
             return self.mul_matrix(&rhs.get());
         }
         // Scalar scaling.
+        let factor_pending = prepare(&self.ctx, other)?;
         let arena = self.ctx.read()?;
-        let factor = coerce(&arena, &self.ctx, other)?;
+        let factor = factor_pending.mount(&arena)?;
         let entries = self
             .m
             .entries

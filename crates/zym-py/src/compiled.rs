@@ -11,17 +11,21 @@
 //!    shape, writability, byte-range overflow, and **byte-range disjointness**
 //!    (each output against every input and every other output; read-only
 //!    inputs may alias each other).
-//! 2. The `Py_buffer` views are kept alive for the whole call (and, in a
-//!    [`SweepSession`], until `close()`), which pins the memory: the exporter
-//!    cannot reallocate or free it while the view is held.
+//! 2. The `Py_buffer` views are held for the duration of each call only. A
+//!    `Py_buffer` does **not** pin a NumPy exporter: `ndarray.resize(...,
+//!    refcheck=False)` may still move or free its data. A [`SweepSession`]
+//!    therefore retains the original Python exporter objects and re-acquires
+//!    fresh views (re-running every check) on every `run_params`, so a moved
+//!    or resized array is either evaluated through its new pointer or rejected
+//!    cleanly — a stale address is never dereferenced.
 //! 3. Slices are only built for non-empty buffers, so a zero-length call never
 //!    passes a raw pointer to `slice::from_raw_parts`.
 //! 4. `SweepSession::run_params` takes `&mut self`, so a concurrent `close()`
 //!    or second run from another Python thread is rejected by PyO3's borrow
-//!    flag instead of releasing a pinned view while the spin pool is writing.
-//!
-//! As with any Python buffer-protocol consumer, *other* threads writing the
-//! same array while the GIL is released remains the caller's responsibility.
+//!    flag. Disjointness is checked per call: two sessions (or a session and a
+//!    one-shot call) sharing the same output memory is the caller's
+//!    responsibility, and so is another thread writing a buffer while the GIL
+//!    is released.
 
 use std::sync::Arc;
 
@@ -45,8 +49,9 @@ const INLINE_PARAMS: usize = 32;
 
 /// A validated memory span: a raw address plus its byte length.
 ///
-/// `Send`/`Sync` because the span is only ever dereferenced while the pinned
-/// `Py_buffer` views that produced it are alive (see the module docs).
+/// `Send`/`Sync` because the span is only ever dereferenced while the
+/// `Py_buffer` views acquired for that same call are alive (see the module
+/// docs); sessions never reuse spans across calls.
 #[derive(Clone, Copy, Debug)]
 struct Span {
     ptr: *mut u8,
@@ -54,8 +59,8 @@ struct Span {
 }
 
 // SAFETY: see the module-level safety model. Spans are plain addresses into
-// memory pinned by live `PyBuffer` views; they are handed to the spin pool
-// which writes disjoint point ranges only.
+// memory described by the `PyBuffer` views live for this call; they are handed
+// to the spin pool which writes disjoint point ranges only.
 unsafe impl Send for Span {}
 unsafe impl Sync for Span {}
 
@@ -227,32 +232,83 @@ impl Binding {
 /// (so `eval_into([s], out)` and `eval_into(s, out)` both work for `n_vars = 1`);
 /// otherwise `obj` must be a sequence of buffer objects. `None` is accepted for
 /// a zero-column argument.
+/// Buffer views plus the exporter objects they were acquired from.
+type Acquired = (
+    SmallVec<[PyUntypedBuffer; INLINE_COLS]>,
+    SmallVec<[Py<PyAny>; INLINE_COLS]>,
+);
+
 fn collect_buffers(
     obj: Option<&Bound<'_, PyAny>>,
     expected: usize,
-) -> PyResult<SmallVec<[PyUntypedBuffer; INLINE_COLS]>> {
-    let mut out: SmallVec<[PyUntypedBuffer; INLINE_COLS]> = SmallVec::new();
+    what: &str,
+) -> PyResult<Acquired> {
+    let mut views: SmallVec<[PyUntypedBuffer; INLINE_COLS]> = SmallVec::new();
+    let mut exports: SmallVec<[Py<PyAny>; INLINE_COLS]> = SmallVec::new();
     let Some(obj) = obj else {
-        return Ok(out);
+        return Ok((views, exports));
     };
     if obj.is_none() {
-        return Ok(out);
+        return Ok((views, exports));
     }
     // A single buffer object may hold every column (2-D `(K, N)` outputs, or
     // the single column of a one-variable programme). Trying the buffer
     // protocol first also keeps a plain 1-D array from being iterated into
     // scalar elements, which would produce a confusing error.
     if let Ok(buf) = PyUntypedBuffer::get(obj) {
-        out.push(buf);
-        return Ok(out);
+        views.push(buf);
+        exports.push(obj.clone().unbind());
+        return Ok((views, exports));
     }
-    let _ = expected;
     for item in obj.try_iter()? {
         let item = item?;
         if item.is_none() {
             continue;
         }
-        out.push(buffer_check::get_buffer(&item)?);
+        if exports.len() >= expected {
+            return Err(value(format!(
+                "expected {expected} {what} buffer(s), got more than {expected}"
+            )));
+        }
+        views.push(buffer_check::get_buffer(&item)?);
+        exports.push(item.unbind());
+    }
+    Ok((views, exports))
+}
+
+/// Materializes a possibly-iterable argument exactly once into a stable list.
+///
+/// A single buffer object is kept as one item; a `None` argument is empty. The
+/// list is what all subsequent passes iterate, so a caller's generator is never
+/// consumed twice.
+fn materialize_buffers(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<Py<PyAny>>> {
+    let Some(obj) = obj else {
+        return Ok(Vec::new());
+    };
+    if obj.is_none() {
+        return Ok(Vec::new());
+    }
+    if PyUntypedBuffer::get(obj).is_ok() {
+        return Ok(vec![obj.clone().unbind()]);
+    }
+    let mut out = Vec::new();
+    for item in obj.try_iter()? {
+        let item = item?;
+        if !item.is_none() {
+            out.push(item.unbind());
+        }
+    }
+    Ok(out)
+}
+
+/// Materializes an `Expr` or an iterable of outputs exactly once.
+fn materialize_exprs(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Py<PyAny>>> {
+    if obj.cast::<PyExpr>().is_ok() {
+        return Ok(vec![obj.clone().unbind()]);
+    }
+    let mut out = Vec::new();
+    for item in obj.try_iter()? {
+        out.push(item?.unbind());
     }
     Ok(out)
 }
@@ -415,6 +471,13 @@ fn collect_params(
     if let Some(obj) = obj {
         if !obj.is_none() {
             for item in obj.try_iter()? {
+                // Bound the consumption: an infinite iterable must error, not
+                // hang or exhaust memory.
+                if out.len() == expected {
+                    return Err(value(format!(
+                        "expected {expected} {what} value(s), got more than {expected}"
+                    )));
+                }
                 out.push(item?.extract::<f64>()?);
             }
         }
@@ -448,7 +511,8 @@ impl CompiledProgram {
         }
     }
 
-    /// Validates and snapshots a call, keeping the `Py_buffer` views alive.
+    /// Validates and snapshots a single call, keeping its `Py_buffer` views
+    /// alive for one evaluation.
     fn prepare(
         &self,
         kind: Kind,
@@ -457,10 +521,13 @@ impl CompiledProgram {
         outs: &Bound<'_, PyAny>,
         outs_im: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<(SmallVec<[PyUntypedBuffer; INLINE_COLS]>, Binding)> {
-        let in_bufs = collect_buffers(vars, self.program.n_vars())?;
-        let in_im_bufs = collect_buffers(vars_im, self.program.n_vars())?;
-        let out_bufs = collect_buffers(Some(outs), self.program.n_outputs())?;
-        let out_im_bufs = collect_buffers(outs_im, self.program.n_outputs())?;
+        let (in_bufs, in_exports) = collect_buffers(vars, self.program.n_vars(), "input")?;
+        let (in_im_bufs, in_im_exports) =
+            collect_buffers(vars_im, self.program.n_vars(), "imaginary input")?;
+        let (out_bufs, out_exports) =
+            collect_buffers(Some(outs), self.program.n_outputs(), "output")?;
+        let (out_im_bufs, out_im_exports) =
+            collect_buffers(outs_im, self.program.n_outputs(), "imaginary output")?;
         let bound = validate(
             &self.program,
             kind,
@@ -474,9 +541,105 @@ impl CompiledProgram {
         pinned.extend(in_im_bufs);
         pinned.extend(out_bufs);
         pinned.extend(out_im_bufs);
+        // The exporter objects only need to live as long as the views for a
+        // one-shot call; `pinned` owns the views and dropping it releases
+        // them before the exporters go out of scope.
+        drop((in_exports, in_im_exports, out_exports, out_im_exports));
         Ok((pinned, bound))
     }
+
+    /// Collects the exporter objects for a [`SweepSession`] and validates the
+    /// initial binding.
+    ///
+    /// The `Py_buffer` views are intentionally dropped after validation: a
+    /// held view does not stop NumPy from moving the data, so every
+    /// `run_params` re-acquires and re-validates them instead.
+    fn prepare_session(
+        &self,
+        kind: Kind,
+        vars: Option<&Bound<'_, PyAny>>,
+        vars_im: Option<&Bound<'_, PyAny>>,
+        outs: &Bound<'_, PyAny>,
+        outs_im: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<(Exporters, Binding)> {
+        let (in_bufs, in_exports) = collect_buffers(vars, self.program.n_vars(), "input")?;
+        let (in_im_bufs, in_im_exports) =
+            collect_buffers(vars_im, self.program.n_vars(), "imaginary input")?;
+        let (out_bufs, out_exports) =
+            collect_buffers(Some(outs), self.program.n_outputs(), "output")?;
+        let (out_im_bufs, out_im_exports) =
+            collect_buffers(outs_im, self.program.n_outputs(), "imaginary output")?;
+        let bound = validate(
+            &self.program,
+            kind,
+            &in_bufs,
+            &in_im_bufs,
+            &out_bufs,
+            &out_im_bufs,
+        )?;
+        drop((in_bufs, in_im_bufs, out_bufs, out_im_bufs));
+        Ok((
+            Exporters {
+                vars: in_exports,
+                vars_im: in_im_exports,
+                outs: out_exports,
+                outs_im: out_im_exports,
+            },
+            bound,
+        ))
+    }
 }
+
+/// The Python buffer-exporter objects retained by a [`SweepSession`].
+///
+/// Keeping the objects alive is enough to keep them from being garbage
+/// collected; the memory itself is re-validated through fresh
+/// [`PyUntypedBuffer`] views on every run.
+struct Exporters {
+    vars: SmallVec<[Py<PyAny>; INLINE_COLS]>,
+    vars_im: SmallVec<[Py<PyAny>; INLINE_COLS]>,
+    outs: SmallVec<[Py<PyAny>; INLINE_COLS]>,
+    outs_im: SmallVec<[Py<PyAny>; INLINE_COLS]>,
+}
+
+impl Exporters {
+    /// Re-acquires a fresh `Py_buffer` view for every retained exporter.
+    ///
+    /// The returned views must stay alive for the whole evaluation; dropping
+    /// them releases the CPython buffer references.
+    fn acquire(&self, py: Python<'_>) -> PyResult<Acquired4> {
+        fn acquire_group(
+            py: Python<'_>,
+            objs: &[Py<PyAny>],
+        ) -> PyResult<SmallVec<[PyUntypedBuffer; INLINE_COLS]>> {
+            let mut views: SmallVec<[PyUntypedBuffer; INLINE_COLS]> = SmallVec::new();
+            for obj in objs {
+                views.push(buffer_check::get_buffer(obj.bind(py))?);
+            }
+            Ok(views)
+        }
+        Ok((
+            acquire_group(py, &self.vars)?,
+            acquire_group(py, &self.vars_im)?,
+            acquire_group(py, &self.outs)?,
+            acquire_group(py, &self.outs_im)?,
+        ))
+    }
+
+    fn clear(&mut self) {
+        self.vars.clear();
+        self.vars_im.clear();
+        self.outs.clear();
+        self.outs_im.clear();
+    }
+}
+
+type Acquired4 = (
+    SmallVec<[PyUntypedBuffer; INLINE_COLS]>,
+    SmallVec<[PyUntypedBuffer; INLINE_COLS]>,
+    SmallVec<[PyUntypedBuffer; INLINE_COLS]>,
+    SmallVec<[PyUntypedBuffer; INLINE_COLS]>,
+);
 
 #[pymethods]
 impl CompiledProgram {
@@ -611,10 +774,14 @@ impl CompiledProgram {
         vars: Option<&Bound<'_, PyAny>>,
         params: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        let n = self.discover_n(vars, Elem::F64)?;
+        // Materialize `vars` once: a generator cannot be probed and then
+        // iterated again (it would silently look like zero columns).
+        let items = materialize_buffers(vars)?;
+        let n = self.discover_n_items(py, &items, Elem::F64)?;
         let outs = alloc_zeros(py, self.program.n_outputs(), n, false)?;
+        let vars = PyList::new(py, items.iter().map(|b| b.clone_ref(py)))?;
         let list = PyList::new(py, outs.iter().map(|b| b.clone_ref(py)))?;
-        self.eval_into(py, vars, list.as_any(), params)?;
+        self.eval_into(py, Some(vars.as_any()), list.as_any(), params)?;
         finish_outputs(py, outs)
     }
 
@@ -626,10 +793,12 @@ impl CompiledProgram {
         vars: Option<&Bound<'_, PyAny>>,
         params: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        let n = self.discover_n(vars, Elem::Complex128)?;
+        let items = materialize_buffers(vars)?;
+        let n = self.discover_n_items(py, &items, Elem::Complex128)?;
         let outs = alloc_zeros(py, self.program.n_outputs(), n, true)?;
+        let vars = PyList::new(py, items.iter().map(|b| b.clone_ref(py)))?;
         let list = PyList::new(py, outs.iter().map(|b| b.clone_ref(py)))?;
-        self.eval_complex_into(py, vars, list.as_any(), params)?;
+        self.eval_complex_into(py, Some(vars.as_any()), list.as_any(), params)?;
         finish_outputs(py, outs)
     }
 
@@ -640,8 +809,12 @@ impl CompiledProgram {
         vars: Option<&Bound<'_, PyAny>>,
         out: &Bound<'_, PyAny>,
     ) -> PyResult<SweepSession> {
-        let (pinned, bound) = self.prepare(Kind::Real, vars, None, out, None)?;
-        Ok(SweepSession::new(Arc::clone(&self.program), pinned, bound))
+        let (exporters, bound) = self.prepare_session(Kind::Real, vars, None, out, None)?;
+        Ok(SweepSession::new(
+            Arc::clone(&self.program),
+            exporters,
+            bound,
+        ))
     }
 
     /// Pins a `complex128` `(vars, out)` pair for repeated parameter sweeps.
@@ -651,8 +824,12 @@ impl CompiledProgram {
         vars: Option<&Bound<'_, PyAny>>,
         out: &Bound<'_, PyAny>,
     ) -> PyResult<SweepSession> {
-        let (pinned, bound) = self.prepare(Kind::ComplexAos, vars, None, out, None)?;
-        Ok(SweepSession::new(Arc::clone(&self.program), pinned, bound))
+        let (exporters, bound) = self.prepare_session(Kind::ComplexAos, vars, None, out, None)?;
+        Ok(SweepSession::new(
+            Arc::clone(&self.program),
+            exporters,
+            bound,
+        ))
     }
 
     /// Pins a complex SoA quadruple for repeated parameter sweeps.
@@ -664,19 +841,22 @@ impl CompiledProgram {
         out_re: &Bound<'_, PyAny>,
         out_im: &Bound<'_, PyAny>,
     ) -> PyResult<SweepSession> {
-        let (pinned, bound) =
-            self.prepare(Kind::ComplexSoa, vars_re, vars_im, out_re, Some(out_im))?;
-        Ok(SweepSession::new(Arc::clone(&self.program), pinned, bound))
+        let (exporters, bound) =
+            self.prepare_session(Kind::ComplexSoa, vars_re, vars_im, out_re, Some(out_im))?;
+        Ok(SweepSession::new(
+            Arc::clone(&self.program),
+            exporters,
+            bound,
+        ))
     }
 }
 
 impl CompiledProgram {
-    /// Point count implied by the input buffers (used by the allocating
-    /// wrappers before any output exists).
-    fn discover_n(&self, vars: Option<&Bound<'_, PyAny>>, elem: Elem) -> PyResult<usize> {
-        let bufs = collect_buffers(vars, self.program.n_vars())?;
-        if let Some(first) = bufs.first() {
-            return Ok(buffer_check::check_py_buffer(first, elem, Role::Input)?.n);
+    /// Point count implied by already-materialized input exporters.
+    fn discover_n_items(&self, py: Python<'_>, items: &[Py<PyAny>], elem: Elem) -> PyResult<usize> {
+        if let Some(first) = items.first() {
+            let view = buffer_check::get_buffer(first.bind(py))?;
+            return Ok(buffer_check::check_py_buffer(&view, elem, Role::Input)?.n);
         }
         // No variables (a parameter-only programme): every point is identical,
         // so a single point is the only useful batch size.
@@ -739,32 +919,31 @@ fn finish_outputs(py: Python<'_>, mut outs: Vec<Py<PyAny>>) -> PyResult<Py<PyAny
 // SweepSession
 // ----------------------------------------------------------------------
 
-/// A pined [`CompiledProgram`] + buffer binding for repeated parameter sweeps.
+/// A bound [`CompiledProgram`] + buffer exporters for repeated parameter
+/// sweeps.
 ///
-/// Validation, alignment, shape and disjointness run **once** here; every
-/// `run_params` then dispatches straight into the spin-pool kernels. The class
-/// is `unsendable`: the pinned `Py_buffer` views belong to one thread, and
-/// PyO3 rejects cross-thread access. `run_params`/`close` take `&mut self`, so
-/// a second thread can never release a view (or mutate the output) while the
-/// pool is writing.
+/// The exporter objects are retained, but the actual memory is re-acquired and
+/// re-validated (alignment, format, C-contiguity, shape, writability,
+/// disjointness) on **every** `run_params`. This is required because holding a
+/// `Py_buffer` does not stop a NumPy array from being resized or moved; it
+/// costs about a hundred nanoseconds per buffer and prevents a stale-pointer
+/// write. The class is `unsendable`, and `run_params`/`close` take
+/// `&mut self`, so PyO3 rejects concurrent cross-thread use.
 #[pyclass(name = "SweepSession", module = "zym", unsendable)]
 pub struct SweepSession {
     program: Arc<FlatProgram>,
-    /// Pinned buffer views; released by `close()`.
-    pinned: Vec<PyUntypedBuffer>,
+    /// Retained buffer-exporting Python objects (inputs and outputs).
+    exporters: Exporters,
+    /// Last validated snapshot; also carries the point count and layout.
     bound: Binding,
     closed: bool,
 }
 
 impl SweepSession {
-    fn new(
-        program: Arc<FlatProgram>,
-        pinned: SmallVec<[PyUntypedBuffer; INLINE_COLS]>,
-        bound: Binding,
-    ) -> Self {
+    fn new(program: Arc<FlatProgram>, exporters: Exporters, bound: Binding) -> Self {
         Self {
             program,
-            pinned: pinned.into_vec(),
+            exporters,
             bound,
             closed: false,
         }
@@ -817,12 +996,10 @@ impl SweepSession {
         Ok(false)
     }
 
-    /// Releases the pinned buffer views. Idempotent.
-    fn close(&mut self, py: Python<'_>) -> PyResult<()> {
+    /// Releases the retained buffer-exporter objects. Idempotent.
+    fn close(&mut self, _py: Python<'_>) -> PyResult<()> {
         self.closed = true;
-        for buf in self.pinned.drain(..) {
-            buf.release(py);
-        }
+        self.exporters.clear();
         Ok(())
     }
 
@@ -851,13 +1028,32 @@ impl SweepSession {
                 "params_im is only meaningful for a bind_complex_soa() session",
             ));
         }
-        let bound = self.bound.clone();
+        // A `Py_buffer` does not pin NumPy memory: `ndarray.resize(...,
+        // refcheck=False)` can move/free it. Re-acquire fresh views from the
+        // retained exporter objects and re-run every check before touching any
+        // span. The views are locals and stay alive until this call (including
+        // the `detach` region) returns.
+        let (in_vars, in_vars_im, out_vars, out_vars_im) = self.exporters.acquire(py)?;
+        let bound = validate(
+            &self.program,
+            self.bound.kind,
+            &in_vars,
+            &in_vars_im,
+            &out_vars,
+            &out_vars_im,
+        )?;
+        // Publish the fresh point count/shape for `num_points`/`__repr__`.
+        self.bound = bound;
+        let eval = self.bound.clone();
         let program = Arc::clone(&self.program);
-        py.detach(move || {
-            bound
-                .eval(&program, &params, params_im.as_deref())
+        let result = py.detach(move || {
+            eval.eval(&program, &params, params_im.as_deref())
                 .map_err(from_jit)
-        })
+        });
+        // Explicitly release the re-acquired buffer views after the kernel has
+        // finished (and before Python can run arbitrary code again).
+        drop((in_vars, in_vars_im, out_vars, out_vars_im));
+        result
     }
 }
 
@@ -873,29 +1069,10 @@ impl Drop for SweepSession {
 // zym.compile
 // ----------------------------------------------------------------------
 
-/// Collects a single `Expr` or a sequence of `Expr`/numbers.
-fn collect_exprs(
-    arena: &Arena,
-    ctx: &Arc<crate::context::CtxState>,
-    obj: &Bound<'_, PyAny>,
-) -> PyResult<Vec<zym_core::ExprId>> {
-    if obj.cast::<PyExpr>().is_ok() {
-        return Ok(vec![crate::expr::coerce(arena, ctx, obj)?]);
-    }
-    let mut out = Vec::new();
-    for item in obj.try_iter()? {
-        let item = item?;
-        out.push(crate::expr::coerce(arena, ctx, &item)?);
-    }
-    Ok(out)
-}
-
-/// Collects symbol arguments (`Expr` symbols or names) into `SymbolId`s.
-fn collect_symbols(
-    arena: &Arena,
-    ctx: &Arc<crate::context::CtxState>,
-    obj: Option<&Bound<'_, PyAny>>,
-) -> PyResult<Vec<zym_core::SymbolId>> {
+/// Materializes a symbol argument (`Expr`, name, or iterable of either) once.
+fn materialize_symbol_args<'py>(
+    obj: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Vec<Bound<'py, PyAny>>> {
     let Some(obj) = obj else {
         return Ok(Vec::new());
     };
@@ -903,14 +1080,21 @@ fn collect_symbols(
         return Ok(Vec::new());
     }
     if obj.cast::<PyExpr>().is_ok() || obj.extract::<String>().is_ok() {
-        return Ok(vec![crate::expr::coerce_symbol(arena, ctx, obj)?]);
+        return Ok(vec![obj.clone()]);
     }
-    let mut out = Vec::new();
-    for item in obj.try_iter()? {
-        let item = item?;
-        out.push(crate::expr::coerce_symbol(arena, ctx, &item)?);
-    }
-    Ok(out)
+    obj.try_iter()?.collect()
+}
+
+/// Resolves materialized symbol arguments into `SymbolId`s under one lock.
+fn resolve_symbols(
+    arena: &Arena,
+    ctx: &Arc<crate::context::CtxState>,
+    items: &[Bound<'_, PyAny>],
+) -> PyResult<Vec<zym_core::SymbolId>> {
+    items
+        .iter()
+        .map(|item| crate::expr::coerce_symbol(arena, ctx, item))
+        .collect()
 }
 
 /// `zym.compile(outputs, vars, params=None)`.
@@ -922,29 +1106,32 @@ pub fn compile(
     vars: Option<&Bound<'_, PyAny>>,
     params: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<CompiledProgram> {
-    // The context of the first output expression owns the programme.
+    // Materialize the outputs exactly once: probing `.next()` on a generator
+    // would silently drop its first expression.
+    let items = materialize_exprs(outputs)?;
+    if items.is_empty() {
+        return Err(value("compile() needs at least one output"));
+    }
     let ctx = {
-        let first = outputs
+        let first = items[0]
+            .bind(py)
             .cast::<PyExpr>()
-            .map(|e| Arc::clone(&e.get().ctx))
-            .or_else(|_| {
-                outputs
-                    .try_iter()
-                    .ok()
-                    .and_then(|it| it.filter_map(|i| i.ok()).next())
-                    .and_then(|i| i.cast::<PyExpr>().ok().map(|e| Arc::clone(&e.get().ctx)))
-                    .ok_or_else(|| type_err("outputs must be an Expr or a sequence of Expr"))
-            })?;
-        first
+            .map_err(|_| type_err("outputs must be an Expr or a sequence of Expr"))?;
+        Arc::clone(&first.get().ctx)
     };
+    // Every Python callback (`__float__`, `__iter__`, ...) happens before the
+    // arena lock; the lock only interns already-extracted values.
+    let var_items = materialize_symbol_args(vars)?;
+    let param_items = materialize_symbol_args(params)?;
+    let pending: Vec<crate::expr::Coerced> = items
+        .iter()
+        .map(|item| crate::expr::prepare(&ctx, item.bind(py)))
+        .collect::<PyResult<_>>()?;
     let (out_ids, var_syms, param_syms) = {
         let arena = ctx.read()?;
-        let out_ids = collect_exprs(&arena, &ctx, outputs)?;
-        if out_ids.is_empty() {
-            return Err(value("compile() needs at least one output"));
-        }
-        let var_syms = collect_symbols(&arena, &ctx, vars)?;
-        let param_syms = collect_symbols(&arena, &ctx, params)?;
+        let out_ids = crate::expr::mount_all(&arena, &pending)?;
+        let var_syms = resolve_symbols(&arena, &ctx, &var_items)?;
+        let param_syms = resolve_symbols(&arena, &ctx, &param_items)?;
         (out_ids, var_syms, param_syms)
     };
 

@@ -104,15 +104,14 @@ fn collect_shared(
 /// `zym.simplify_batch([e1, e2, ...])` — parallel Stage-1 simplification.
 #[pyfunction]
 fn simplify_batch(py: Python<'_>, exprs: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+    // Materialize and extract the context exactly once: a caller may pass a
+    // generator, which is exhausted after the first pass.
     let (ctx, ids) = collect_shared(exprs, "simplify_batch() inputs")?;
+    let batch_ctx = Arc::clone(&ctx);
     let out = py.detach(move || -> PyResult<Vec<zym_core::ExprId>> {
-        let mut arena = ctx.write()?;
+        let mut arena = batch_ctx.write()?;
         Ok(zym_rules::simplify_fast_batch(&mut arena, &ids))
     })?;
-    let ctx = {
-        let (ctx, _) = collect_shared(exprs, "simplify_batch() inputs")?;
-        ctx
-    };
     let items: Vec<Py<PyAny>> = Python::attach(|py| {
         out.into_iter()
             .map(|id| {
@@ -147,22 +146,24 @@ fn groebner(
 ) -> PyResult<Py<PyAny>> {
     let order = parse_order(order)?;
     let (ctx, ids) = collect_shared(polys, "groebner() generators")?;
+    // Traverse the caller's iterable before taking the arena lock: its
+    // `__iter__`/`__next__` may re-enter this context.
+    let var_items: Vec<Bound<'_, PyAny>> = match vars {
+        Some(v) if !v.is_none() => v.try_iter()?.collect::<PyResult<_>>()?,
+        _ => Vec::new(),
+    };
     let var_ids = {
         let arena = ctx.read()?;
-        let mut out = Vec::new();
-        if let Some(vars) = vars {
-            if !vars.is_none() {
-                for item in vars.try_iter()? {
-                    let item = item?;
-                    let sym = expr::coerce_symbol(&arena, &ctx, &item)?;
-                    out.push(arena.intern_sym(RegionKind::Base, sym));
-                }
-            }
+        let mut out = Vec::with_capacity(var_items.len());
+        for item in &var_items {
+            let sym = expr::coerce_symbol(&arena, &ctx, item)?;
+            out.push(arena.intern_sym(RegionKind::Base, sym));
         }
         out
     };
+    let basis_ctx = Arc::clone(&ctx);
     let basis = py.detach(move || -> PyResult<Vec<zym_core::ExprId>> {
-        let arena = ctx.read()?;
+        let arena = basis_ctx.read()?;
         match mod_p {
             Some(p) => {
                 zym_groebner::groebner_basis_expr_fp_with_vars(&arena, &ids, &var_ids, order, p)
@@ -171,7 +172,6 @@ fn groebner(
         }
         .map_err(from_groebner)
     })?;
-    let (ctx, _) = collect_shared(polys, "groebner() generators")?;
     let items: Vec<Py<PyAny>> = Python::attach(|py| {
         basis
             .into_iter()
@@ -192,25 +192,26 @@ fn solve_system(
     vars: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
     let (ctx, ids) = collect_shared(polys, "solve_system() equations")?;
+    // Traverse the caller's iterable before taking the arena lock: its
+    // `__iter__`/`__next__` may re-enter this context.
+    let var_items: Vec<Bound<'_, PyAny>> = match vars {
+        Some(v) if !v.is_none() => v.try_iter()?.collect::<PyResult<_>>()?,
+        _ => Vec::new(),
+    };
     let var_ids = {
         let arena = ctx.read()?;
-        let mut out = Vec::new();
-        if let Some(vars) = vars {
-            if !vars.is_none() {
-                for item in vars.try_iter()? {
-                    let item = item?;
-                    let sym = expr::coerce_symbol(&arena, &ctx, &item)?;
-                    out.push(arena.intern_sym(RegionKind::Base, sym));
-                }
-            }
+        let mut out = Vec::with_capacity(var_items.len());
+        for item in &var_items {
+            let sym = expr::coerce_symbol(&arena, &ctx, item)?;
+            out.push(arena.intern_sym(RegionKind::Base, sym));
         }
         out
     };
+    let solve_ctx = Arc::clone(&ctx);
     let status = py.detach(move || -> PyResult<zym_groebner::SolveStatus> {
-        let arena = ctx.read()?;
+        let arena = solve_ctx.read()?;
         zym_groebner::solve_poly_system_expr(&arena, &ids, &var_ids).map_err(from_groebner)
     })?;
-    let (ctx, _) = collect_shared(polys, "solve_system() equations")?;
     let solutions = match status {
         zym_groebner::SolveStatus::ZeroDimensional(sols) => sols,
         zym_groebner::SolveStatus::Inconsistent => Vec::new(),
@@ -251,8 +252,10 @@ fn operand_ctx(values: &[&Bound<'_, PyAny>]) -> Arc<CtxState> {
 /// Builds `kind(arg)` in the operand's context (or the default one).
 fn unary_fun(obj: &Bound<'_, PyAny>, kind: FunKind) -> PyResult<PyExpr> {
     let ctx = operand_ctx(&[obj]);
+    // All Python interaction (`__float__`, ...) happens before the lock.
+    let pending = expr::prepare(&ctx, obj)?;
     let arena = ctx.read()?;
-    let id = expr::coerce(&arena, &ctx, obj)?;
+    let id = pending.mount(&arena)?;
     Ok(PyExpr::new(
         Arc::clone(&ctx),
         arena.fun(RegionKind::Base, kind, &[id]),
@@ -311,11 +314,9 @@ pub fn py_add(args: &Bound<'_, PyTuple>) -> PyResult<PyExpr> {
     let items: Vec<Bound<'_, PyAny>> = args.iter().collect();
     let refs: Vec<&Bound<'_, PyAny>> = items.iter().collect();
     let ctx = operand_ctx(&refs);
+    let pending = expr::prepare_all(&ctx, items.iter().cloned())?;
     let arena = ctx.read()?;
-    let mut ids = Vec::with_capacity(items.len());
-    for item in &items {
-        ids.push(expr::coerce(&arena, &ctx, item)?);
-    }
+    let ids = expr::mount_all(&arena, &pending)?;
     Ok(PyExpr::new(
         Arc::clone(&ctx),
         arena.add(RegionKind::Base, &ids),
@@ -329,11 +330,9 @@ pub fn py_mul(args: &Bound<'_, PyTuple>) -> PyResult<PyExpr> {
     let items: Vec<Bound<'_, PyAny>> = args.iter().collect();
     let refs: Vec<&Bound<'_, PyAny>> = items.iter().collect();
     let ctx = operand_ctx(&refs);
+    let pending = expr::prepare_all(&ctx, items.iter().cloned())?;
     let arena = ctx.read()?;
-    let mut ids = Vec::with_capacity(items.len());
-    for item in &items {
-        ids.push(expr::coerce(&arena, &ctx, item)?);
-    }
+    let ids = expr::mount_all(&arena, &pending)?;
     Ok(PyExpr::new(
         Arc::clone(&ctx),
         arena.mul(RegionKind::Base, &ids),
@@ -345,9 +344,11 @@ pub fn py_mul(args: &Bound<'_, PyTuple>) -> PyResult<PyExpr> {
 #[pyo3(name = "Pow")]
 pub fn py_pow(base: &Bound<'_, PyAny>, exp: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
     let ctx = operand_ctx(&[base, exp]);
+    let b = expr::prepare(&ctx, base)?;
+    let e = expr::prepare(&ctx, exp)?;
     let arena = ctx.read()?;
-    let b = expr::coerce(&arena, &ctx, base)?;
-    let e = expr::coerce(&arena, &ctx, exp)?;
+    let b = b.mount(&arena)?;
+    let e = e.mount(&arena)?;
     Ok(PyExpr::new(
         Arc::clone(&ctx),
         arena.pow(RegionKind::Base, b, e),
@@ -367,9 +368,11 @@ pub fn py_symbol(name: &str, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<PyE
 #[pyo3(name = "Eq")]
 pub fn py_eq(lhs: &Bound<'_, PyAny>, rhs: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
     let ctx = operand_ctx(&[lhs, rhs]);
+    let l = expr::prepare(&ctx, lhs)?;
+    let r = expr::prepare(&ctx, rhs)?;
     let arena = ctx.read()?;
-    let l = expr::coerce(&arena, &ctx, lhs)?;
-    let r = expr::coerce(&arena, &ctx, rhs)?;
+    let l = l.mount(&arena)?;
+    let r = r.mount(&arena)?;
     let id = arena.intern_ext(
         RegionKind::Base,
         ExtNode::new(ExtKind::Relation, RelOp::Eq as u16, 0, 0),
@@ -390,12 +393,10 @@ pub fn py_custom_fun(name: &str, args: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
     };
     let refs: Vec<&Bound<'_, PyAny>> = plain.iter().collect();
     let ctx = operand_ctx(&refs);
+    let pending = expr::prepare_all(&ctx, plain.iter().cloned())?;
     let arena = ctx.read()?;
     let sym = ctx.symbol(&arena, name)?;
-    let mut ids = Vec::with_capacity(plain.len());
-    for item in &plain {
-        ids.push(expr::coerce(&arena, &ctx, item)?);
-    }
+    let ids = expr::mount_all(&arena, &pending)?;
     Ok(PyExpr::new(
         Arc::clone(&ctx),
         arena.fun_custom(RegionKind::Base, sym, &ids),
@@ -412,15 +413,24 @@ pub fn py_integral(
     hi: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyExpr> {
     let ctx = operand_ctx(&[body, var]);
+    let body = expr::prepare(&ctx, body)?;
+    let lo = match lo {
+        Some(o) => Some(expr::prepare(&ctx, o)?),
+        None => None,
+    };
+    let hi = match hi {
+        Some(o) => Some(expr::prepare(&ctx, o)?),
+        None => None,
+    };
     let arena = ctx.read()?;
-    let body = expr::coerce(&arena, &ctx, body)?;
+    let body = body.mount(&arena)?;
     let sym = expr::coerce_symbol(&arena, &ctx, var)?;
     let var_expr = arena.intern_sym(RegionKind::Base, sym);
     let ext = ExtNode::new(ExtKind::Integral, 0, 0, 0);
-    let id = match (lo, hi) {
+    let id = match (&lo, &hi) {
         (Some(lo), Some(hi)) => {
-            let lo = expr::coerce(&arena, &ctx, lo)?;
-            let hi = expr::coerce(&arena, &ctx, hi)?;
+            let lo = lo.mount(&arena)?;
+            let hi = hi.mount(&arena)?;
             arena.intern_ext(RegionKind::Base, ext, &[body, var_expr, lo, hi])
         }
         (None, None) => arena.intern_ext(RegionKind::Base, ext, &[body, var_expr]),
@@ -439,12 +449,15 @@ pub fn py_sum(
     hi: &Bound<'_, PyAny>,
 ) -> PyResult<PyExpr> {
     let ctx = operand_ctx(&[body, var, lo, hi]);
+    let body = expr::prepare(&ctx, body)?;
+    let lo = expr::prepare(&ctx, lo)?;
+    let hi = expr::prepare(&ctx, hi)?;
     let arena = ctx.read()?;
-    let body = expr::coerce(&arena, &ctx, body)?;
+    let body = body.mount(&arena)?;
     let sym = expr::coerce_symbol(&arena, &ctx, var)?;
     let var_expr = arena.intern_sym(RegionKind::Base, sym);
-    let lo = expr::coerce(&arena, &ctx, lo)?;
-    let hi = expr::coerce(&arena, &ctx, hi)?;
+    let lo = lo.mount(&arena)?;
+    let hi = hi.mount(&arena)?;
     let id = arena.intern_ext(
         RegionKind::Base,
         ExtNode::new(ExtKind::Sum, 0, 0, 0),
@@ -463,12 +476,15 @@ pub fn py_product(
     hi: &Bound<'_, PyAny>,
 ) -> PyResult<PyExpr> {
     let ctx = operand_ctx(&[body, var, lo, hi]);
+    let body = expr::prepare(&ctx, body)?;
+    let lo = expr::prepare(&ctx, lo)?;
+    let hi = expr::prepare(&ctx, hi)?;
     let arena = ctx.read()?;
-    let body = expr::coerce(&arena, &ctx, body)?;
+    let body = body.mount(&arena)?;
     let sym = expr::coerce_symbol(&arena, &ctx, var)?;
     let var_expr = arena.intern_sym(RegionKind::Base, sym);
-    let lo = expr::coerce(&arena, &ctx, lo)?;
-    let hi = expr::coerce(&arena, &ctx, hi)?;
+    let lo = lo.mount(&arena)?;
+    let hi = hi.mount(&arena)?;
     let id = arena.intern_ext(
         RegionKind::Base,
         ExtNode::new(ExtKind::Product, 0, 0, 0),
@@ -497,11 +513,13 @@ pub fn py_limit(
         }
     };
     let ctx = operand_ctx(&[body, var, point]);
+    let body = expr::prepare(&ctx, body)?;
+    let point = expr::prepare(&ctx, point)?;
     let arena = ctx.read()?;
-    let body = expr::coerce(&arena, &ctx, body)?;
+    let body = body.mount(&arena)?;
     let sym = expr::coerce_symbol(&arena, &ctx, var)?;
     let var_expr = arena.intern_sym(RegionKind::Base, sym);
-    let point = expr::coerce(&arena, &ctx, point)?;
+    let point = point.mount(&arena)?;
     let id = arena.intern_ext(
         RegionKind::Base,
         ExtNode::new(ExtKind::Limit, code, 0, 0),
@@ -515,8 +533,9 @@ pub fn py_limit(
 #[pyo3(name = "Order")]
 pub fn py_order(arg: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
     let ctx = operand_ctx(&[arg]);
+    let arg = expr::prepare(&ctx, arg)?;
     let arena = ctx.read()?;
-    let arg = expr::coerce(&arena, &ctx, arg)?;
+    let arg = arg.mount(&arena)?;
     let id = arena.intern_ext(
         RegionKind::Base,
         ExtNode::new(ExtKind::Order, 0, 0, 0),

@@ -707,6 +707,49 @@ if (BENCH) {
 }
 
 // ----------------------------------------------------------------------
+// 6. P1-10: impossible point counts must be clean JS errors
+// ----------------------------------------------------------------------
+section("n_pts overflow hardening");
+
+function throwsClean(fn, what) {
+  let err = null;
+  try {
+    fn();
+  } catch (e) {
+    err = e;
+  }
+  checks += 1;
+  if (!err) {
+    failures += 1;
+    console.error(`  FAIL  ${what} must throw`);
+    return;
+  }
+  const trap =
+    err instanceof WebAssembly.RuntimeError ||
+    String(err).includes("unreachable");
+  if (trap) {
+    failures += 1;
+    console.error(`  FAIL  ${what} trapped instead of a clean error: ${err}`);
+  }
+}
+
+// A zero-variable, one-output programme makes the point count the only
+// size input, which is exactly where the old arithmetic wrapped.
+const zeroVar = zym.compile([zym.parse("7")], [], []);
+throwsClean(() => zeroVar.evalComplex(new Float64Array(0), 2 ** 31), "evalComplex nPts=2**31");
+throwsClean(() => zeroVar.createComplexSession(2 ** 31), "createComplexSession nPts=2**31");
+throwsClean(() => zeroVar.createComplexSession(2 ** 31 + 1), "createComplexSession nPts=2**31+1");
+throwsClean(() => zeroVar.createRealSession(2 ** 29), "createRealSession nPts=2**29");
+// A small zero-variable session is still valid and evaluates the constant.
+{
+  const sess = zeroVar.createRealSession(4);
+  sess.run();
+  const out = sess.outView();
+  check(out.length === 4 && out[0] === 7 && out[3] === 7, "small zero-var session works");
+  sess.close();
+}
+
+// ----------------------------------------------------------------------
 // Summary
 // ----------------------------------------------------------------------
 results.checks = checks;

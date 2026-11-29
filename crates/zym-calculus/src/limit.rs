@@ -316,6 +316,51 @@ fn simplify_directional_abs(
     memo.get(&expr).copied().unwrap_or(expr)
 }
 
+/// Rewrites `base^exp` as `exp(exp * log(base))` when both sides depend on the
+/// variable, resolving `0^0`/`1^inf`-style indeterminate powers.
+///
+/// Returns `None` when the rewritten limit is not finite/extended-real or when
+/// neither the base nor the exponent is variable-dependent.
+fn pow_via_log(
+    arena: &Arena,
+    expr: ExprId,
+    var: SymbolId,
+    point: ExprId,
+    side: i8,
+    depth: usize,
+) -> Option<ExprId> {
+    if arena.op(expr) != Op::Pow {
+        return None;
+    }
+    let children = arena.children_of(expr);
+    if children.len() != 2 {
+        return None;
+    }
+    let (base, exp) = (children[0], children[1]);
+    if !zym_rules::depends_on(arena, base, var) || !zym_rules::depends_on(arena, exp, var) {
+        return None;
+    }
+    let log_base = arena.intern_fun(RegionKind::Base, FunKind::Log, &[base]);
+    let product = arena.mul(RegionKind::Base, &[exp, log_base]);
+    let dir = if side > 0 {
+        Direction::Right
+    } else {
+        Direction::Left
+    };
+    let l = limit_local(arena, product, var, point, dir, depth + 1)?;
+    if util::is_nan(arena, l) {
+        return None;
+    }
+    if util::is_numeric_zero(arena, l) {
+        return Some(ExprId::ONE);
+    }
+    match util::infinity_sign(arena, l) {
+        Some(s) if s > 0 => Some(inf(arena, 1)),
+        Some(_) => Some(ExprId::ZERO),
+        None => Some(arena.intern_fun(RegionKind::Base, FunKind::Exp, &[l])),
+    }
+}
+
 fn limit_finite(
     arena: &Arena,
     expr: ExprId,
@@ -333,7 +378,15 @@ fn limit_finite(
     // Resolve `abs` against the approach direction before any engine that
     // cannot represent it (`abs(x)` as `x -> 0+` is `x`, as `x -> 0-` `-x`).
     let expr = simplify_directional_abs(arena, expr, var, point, side);
-    // 1. Direct substitution with extended-real folding.
+    // 1. A variable power `f(x)^g(x)` is evaluated through
+    // `exp(g(x) * log(f(x)))` before any structural substitution. Direct
+    // substitution of `(1+x)^(1/x)` would replace the base by its limiting 1
+    // and then apply `1^x = 1`, losing the `e` from the exponent; the log form
+    // keeps both sides variable until the limit is resolved.
+    if let Some(v) = pow_via_log(arena, expr, var, point, side, depth) {
+        return Some(v);
+    }
+    // 2. Direct substitution with extended-real folding.
     let substituted = util::subs_symbol(arena, RegionKind::Base, expr, var, point);
     let direct = fold_val(arena, substituted, var, Val::Fin(point), side);
     if let Some(v) = direct.into_expr(arena) {

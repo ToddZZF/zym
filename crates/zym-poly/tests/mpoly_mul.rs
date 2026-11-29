@@ -769,3 +769,27 @@ fn exact_single_prime_ntt_matches_johnson_and_falls_back() {
         assert_poly_eq(&want, &got, &arena, &format!("len={len} coeff={coeff_max}"));
     }
 }
+
+/// P1-12: `mul_naive` must widen the exponent field when the product degree
+/// would touch the 8-bit guard bit (the same repack the production router
+/// performs).
+#[test]
+fn mul_naive_repacks_guard_field_overflow() {
+    let arena = Arena::new(8);
+    let ctx = MPolyCtx::with_bits(1, MonoOrder::DegLex, 8);
+    let mut a = MPoly::new(ctx.clone());
+    let mut b = MPoly::new(ctx.clone());
+    for i in 0..101u64 {
+        a.push_term(&ctx.pack(&[i]), Coeff8::from_small_int_const(1));
+        b.push_term(&ctx.pack(&[i + 1]), Coeff8::from_small_int_const(1));
+    }
+    a.normalize(&arena);
+    b.normalize(&arena);
+    assert_eq!(a.bits, 8);
+    assert_eq!(b.bits, 8);
+
+    let naive = mul_naive(&a, &b, &arena);
+    let array = mul_array(&a, &b, &arena);
+    assert_eq!(naive.bits, 16, "degree-201 product needs a 16-bit field");
+    assert_poly_eq(&naive, &array, &arena, "mul_naive repack");
+}

@@ -81,16 +81,42 @@ fn rational_from_str(arena: &Arena, num: &str, den: &str) -> PyResult<ExprId> {
     Ok(arena.intern_int(RegionKind::Base, coeff))
 }
 
-/// Converts a Python object into an expression id in `arena`.
+/// A Python value converted to an expression *representation* without holding
+/// the arena lock.
+///
+/// Two-phase coercion exists because `extract::<f64>()` calls `__float__`,
+/// `getattr("numerator")` calls `__getattr__`, and `str()` calls `__str__`:
+/// user code that itself needs `ctx.write()` would deadlock against a held
+/// `ctx.read()`. Callers must run [`prepare`] first and only then acquire the
+/// arena lock to [`mount`](Coerced::mount) the value.
+pub(crate) enum Coerced {
+    Existing(ExprId),
+    Int(i64),
+    BigInt(String),
+    Rational(String, String),
+    Float(f64),
+}
+
+impl Coerced {
+    /// Interns the prepared value; performs no Python calls.
+    pub(crate) fn mount(&self, arena: &Arena) -> PyResult<ExprId> {
+        match self {
+            Coerced::Existing(id) => Ok(*id),
+            Coerced::Int(v) => Ok(arena.int(RegionKind::Base, *v)),
+            Coerced::BigInt(text) => big_int_from_str(arena, text),
+            Coerced::Rational(num, den) => rational_from_str(arena, num, den),
+            Coerced::Float(v) => Ok(arena.float(RegionKind::Base, *v)),
+        }
+    }
+}
+
+/// Converts a Python object into a [`Coerced`] value.
 ///
 /// Accepts `Expr` (same context), `bool`/`int` (any size), `float`, and any
 /// object exposing integer `numerator` / `denominator` attributes such as
-/// `fractions.Fraction`.
-pub(crate) fn coerce(
-    arena: &Arena,
-    ctx: &Arc<CtxState>,
-    obj: &Bound<'_, PyAny>,
-) -> PyResult<ExprId> {
+/// `fractions.Fraction`. Every Python callback happens here, before any arena
+/// lock is acquired.
+pub(crate) fn prepare(ctx: &Arc<CtxState>, obj: &Bound<'_, PyAny>) -> PyResult<Coerced> {
     if let Ok(expr) = obj.cast::<PyExpr>() {
         let expr = expr.get();
         if !Arc::ptr_eq(&expr.ctx, ctx) {
@@ -98,14 +124,14 @@ pub(crate) fn coerce(
                 "cannot combine expressions from different zym.Context instances",
             ));
         }
-        return Ok(expr.id);
+        return Ok(Coerced::Existing(expr.id));
     }
     if obj.is_instance_of::<PyInt>() {
         if let Ok(v) = obj.extract::<i64>() {
-            return Ok(arena.int(RegionKind::Base, v));
+            return Ok(Coerced::Int(v));
         }
         let text = obj.str()?.to_string();
-        return big_int_from_str(arena, &text);
+        return Ok(Coerced::BigInt(text));
     }
     // `fractions.Fraction` and friends: exact numerator / denominator pair.
     // This must run *before* the `f64` extraction, otherwise `Fraction(1, 3)`
@@ -114,16 +140,29 @@ pub(crate) fn coerce(
         if num.is_instance_of::<PyInt>() && den.is_instance_of::<PyInt>() {
             let n = num.str()?.to_string();
             let d = den.str()?.to_string();
-            return rational_from_str(arena, &n, &d);
+            return Ok(Coerced::Rational(n, d));
         }
     }
     if let Ok(v) = obj.extract::<f64>() {
-        return Ok(arena.float(RegionKind::Base, v));
+        return Ok(Coerced::Float(v));
     }
     Err(type_err(format!(
         "expected zym.Expr, int, float or Fraction, got {}",
         obj.get_type().name()?
     )))
+}
+
+/// Prepares every item before the caller acquires an arena lock.
+pub(crate) fn prepare_all<'py>(
+    ctx: &Arc<CtxState>,
+    items: impl IntoIterator<Item = Bound<'py, PyAny>>,
+) -> PyResult<Vec<Coerced>> {
+    items.into_iter().map(|item| prepare(ctx, &item)).collect()
+}
+
+/// Mounts every prepared item under one lock.
+pub(crate) fn mount_all(arena: &Arena, items: &[Coerced]) -> PyResult<Vec<ExprId>> {
+    items.iter().map(|item| item.mount(arena)).collect()
 }
 
 /// Resolves a symbol argument given either as an `Expr` or as a name.
@@ -170,8 +209,12 @@ impl PyExpr {
     /// Shared binary-operator implementation; `lhs` is always `self` unless
     /// `reversed`.
     fn binary(&self, other: &Bound<'_, PyAny>, op: &str, reversed: bool) -> PyResult<PyExpr> {
+        // `__float__`/`__index__`/`__getattr__` may run arbitrary Python. Do
+        // that before taking the arena read lock; a callback needing
+        // `ctx.write()` would otherwise deadlock.
+        let rhs_pending = prepare(&self.ctx, other)?;
         let arena = self.ctx.read()?;
-        let rhs = coerce(&arena, &self.ctx, other)?;
+        let rhs = rhs_pending.mount(&arena)?;
         let (lhs, rhs) = if reversed {
             (rhs, self.id)
         } else {
@@ -315,8 +358,11 @@ impl PyExpr {
             }
             return Ok(self.id == o.id);
         }
+        let Ok(pending) = prepare(&self.ctx, other) else {
+            return Ok(false);
+        };
         let arena = self.ctx.read()?;
-        match coerce(&arena, &self.ctx, other) {
+        match pending.mount(&arena) {
             Ok(id) => Ok(id == self.id),
             Err(_) => Ok(false),
         }
@@ -378,12 +424,11 @@ impl PyExpr {
     /// `parallel(self, other, ...)`: `a || b = 1 / (1/a + 1/b)`.
     #[pyo3(signature = (*others))]
     fn parallel(&self, others: &Bound<'_, pyo3::types::PyTuple>) -> PyResult<PyExpr> {
+        let pending = prepare_all(&self.ctx, others.iter())?;
         let arena = self.ctx.read()?;
         let mut args = Vec::with_capacity(others.len() + 1);
         args.push(self.id);
-        for item in others.iter() {
-            args.push(coerce(&arena, &self.ctx, &item)?);
-        }
+        args.extend(mount_all(&arena, &pending)?);
         let id = arena.parallel(RegionKind::Base, &args);
         drop(arena);
         Ok(PyExpr::new(Arc::clone(&self.ctx), id))
@@ -547,9 +592,10 @@ impl PyExpr {
         let state = Arc::clone(&self.ctx);
         let worker = Arc::clone(&state);
         let id = self.id;
+        let pending = prepare_subs_pairs(&self.ctx, args, kwargs)?;
         let pairs = {
             let arena = self.ctx.read()?;
-            parse_subs_pairs(&arena, &self.ctx, args, kwargs)?
+            mount_subs_pairs(&arena, &self.ctx, &pending)?
         };
         let out = py.detach(move || -> PyResult<ExprId> {
             let arena = worker.read()?;
@@ -615,11 +661,15 @@ impl PyExpr {
         let state = Arc::clone(&self.ctx);
         let worker = Arc::clone(&state);
         let id = self.id;
+        let point_pending = match x0 {
+            Some(o) => Some(prepare(&self.ctx, o)?),
+            None => None,
+        };
         let (var, point) = {
             let arena = self.ctx.read()?;
             let var = coerce_symbol(&arena, &self.ctx, var)?;
-            let point = match x0 {
-                Some(o) => coerce(&arena, &self.ctx, o)?,
+            let point = match &point_pending {
+                Some(p) => p.mount(&arena)?,
                 None => arena.int(RegionKind::Base, 0),
             };
             (var, point)
@@ -653,10 +703,11 @@ impl PyExpr {
         let state = Arc::clone(&self.ctx);
         let worker = Arc::clone(&state);
         let id = self.id;
+        let point_pending = prepare(&self.ctx, x0)?;
         let (var, point) = {
             let arena = self.ctx.read()?;
             let var = coerce_symbol(&arena, &self.ctx, var)?;
-            let point = coerce(&arena, &self.ctx, x0)?;
+            let point = point_pending.mount(&arena)?;
             (var, point)
         };
         let out = py.detach(move || -> PyResult<ExprId> {
@@ -678,15 +729,23 @@ impl PyExpr {
         let state = Arc::clone(&self.ctx);
         let worker = Arc::clone(&state);
         let id = self.id;
+        let lo_pending = match lo {
+            Some(o) => Some(prepare(&self.ctx, o)?),
+            None => None,
+        };
+        let hi_pending = match hi {
+            Some(o) => Some(prepare(&self.ctx, o)?),
+            None => None,
+        };
         let (var, lo, hi) = {
             let arena = self.ctx.read()?;
             let var = coerce_symbol(&arena, &self.ctx, var)?;
-            let lo = match lo {
-                Some(o) => Some(coerce(&arena, &self.ctx, o)?),
+            let lo = match &lo_pending {
+                Some(p) => Some(p.mount(&arena)?),
                 None => None,
             };
-            let hi = match hi {
-                Some(o) => Some(coerce(&arena, &self.ctx, o)?),
+            let hi = match &hi_pending {
+                Some(p) => Some(p.mount(&arena)?),
                 None => None,
             };
             (var, lo, hi)
@@ -715,11 +774,13 @@ impl PyExpr {
         let state = Arc::clone(&self.ctx);
         let worker = Arc::clone(&state);
         let id = self.id;
+        let lo_pending = prepare(&self.ctx, lo)?;
+        let hi_pending = prepare(&self.ctx, hi)?;
         let (var, lo, hi) = {
             let arena = self.ctx.read()?;
             let var = coerce_symbol(&arena, &self.ctx, var)?;
-            let lo = coerce(&arena, &self.ctx, lo)?;
-            let hi = coerce(&arena, &self.ctx, hi)?;
+            let lo = lo_pending.mount(&arena)?;
+            let hi = hi_pending.mount(&arena)?;
             (var, lo, hi)
         };
         let out = py.detach(move || -> PyResult<ExprId> {
@@ -1265,11 +1326,9 @@ pub fn parallel(args: &Bound<'_, pyo3::types::PyTuple>) -> PyResult<PyExpr> {
                 .map(|e| Arc::clone(&e.get().ctx))
         })
         .unwrap_or_else(crate::context::global_state);
+    let pending = prepare_all(&ctx, args.iter())?;
     let arena = ctx.read()?;
-    let mut ids = Vec::with_capacity(args.len());
-    for item in args.iter() {
-        ids.push(coerce(&arena, &ctx, &item)?);
-    }
+    let ids = mount_all(&arena, &pending)?;
     let id = arena.parallel(RegionKind::Base, &ids);
     drop(arena);
     Ok(PyExpr::new(ctx, id))
@@ -1468,7 +1527,42 @@ fn is_scalar_target(obj: &Bound<'_, PyAny>) -> bool {
         || obj.is_none()
 }
 
-/// Parses every supported `subs` argument form into `(SymbolId, ExprId)` pairs.
+/// A substitution target before the arena lock is taken.
+pub(crate) enum SymbolKey {
+    Expr(ExprId),
+    Name(String),
+}
+
+/// One `(target, value)` substitution pending arena interning.
+pub(crate) struct PendingPair {
+    key: SymbolKey,
+    value: Coerced,
+}
+
+fn prepare_symbol(ctx: &Arc<CtxState>, obj: &Bound<'_, PyAny>) -> PyResult<SymbolKey> {
+    if let Ok(expr) = obj.cast::<PyExpr>() {
+        let expr = expr.get();
+        if !Arc::ptr_eq(&expr.ctx, ctx) {
+            return Err(value(
+                "cannot combine expressions from different zym.Context instances",
+            ));
+        }
+        return Ok(SymbolKey::Expr(expr.id));
+    }
+    if let Ok(name) = obj.extract::<String>() {
+        return Ok(SymbolKey::Name(name));
+    }
+    Err(type_err("expected a symbol expression or a symbol name"))
+}
+
+fn mount_symbol(arena: &Arena, ctx: &Arc<CtxState>, key: &SymbolKey) -> PyResult<SymbolId> {
+    match key {
+        SymbolKey::Expr(id) => expr_symbol(arena, *id),
+        SymbolKey::Name(name) => ctx.symbol(arena, name),
+    }
+}
+
+/// Parses every supported `subs` argument form into prepared pairs.
 ///
 /// Accepted, mirroring SymPy:
 /// * `subs({x: 1, y: z + 1})`
@@ -1476,21 +1570,25 @@ fn is_scalar_target(obj: &Bound<'_, PyAny>) -> bool {
 /// * `subs([(x, 1), (y, 2)])`
 /// * `subs([x, y], [1, 2])` (simultaneous)
 /// * `subs(x=1)` keyword form
-pub(crate) fn parse_subs_pairs(
-    arena: &Arena,
+///
+/// This phase may call arbitrary Python (`__iter__`, `__float__`, ...) and
+/// must run before the caller acquires the arena lock.
+pub(crate) fn prepare_subs_pairs(
     ctx: &Arc<CtxState>,
     args: &Bound<'_, PyTuple>,
     kwargs: Option<&Bound<'_, PyDict>>,
-) -> PyResult<Vec<(SymbolId, ExprId)>> {
-    let mut pairs: Vec<(SymbolId, ExprId)> = Vec::new();
+) -> PyResult<Vec<PendingPair>> {
+    let mut pairs: Vec<PendingPair> = Vec::new();
     if let Some(kwargs) = kwargs {
         for (key, val) in kwargs.iter() {
             let name: String = key.extract()?;
-            let sym = ctx.symbol(arena, &name)?;
-            pairs.push((sym, coerce(arena, ctx, &val)?));
+            pairs.push(PendingPair {
+                key: SymbolKey::Name(name),
+                value: prepare(ctx, &val)?,
+            });
         }
     }
-    let collect_pairs = |obj: &Bound<'_, PyAny>| -> PyResult<Vec<(SymbolId, ExprId)>> {
+    let collect_pairs = |obj: &Bound<'_, PyAny>| -> PyResult<Vec<PendingPair>> {
         let mut out = Vec::new();
         for item in obj.try_iter()? {
             let item = item?;
@@ -1498,10 +1596,10 @@ pub(crate) fn parse_subs_pairs(
             if parts.len() != 2 {
                 return Err(type_err("subs() pairs must contain exactly 2 items"));
             }
-            out.push((
-                coerce_symbol(arena, ctx, &parts[0])?,
-                coerce(arena, ctx, &parts[1])?,
-            ));
+            out.push(PendingPair {
+                key: prepare_symbol(ctx, &parts[0])?,
+                value: prepare(ctx, &parts[1])?,
+            });
         }
         Ok(out)
     };
@@ -1511,7 +1609,10 @@ pub(crate) fn parse_subs_pairs(
             let obj = args.get_item(0)?;
             if let Ok(dict) = obj.cast::<PyDict>() {
                 for (key, val) in dict.iter() {
-                    pairs.push((coerce_symbol(arena, ctx, &key)?, coerce(arena, ctx, &val)?));
+                    pairs.push(PendingPair {
+                        key: prepare_symbol(ctx, &key)?,
+                        value: prepare(ctx, &val)?,
+                    });
                 }
             } else if is_scalar_target(&obj) {
                 return Err(type_err(
@@ -1525,7 +1626,10 @@ pub(crate) fn parse_subs_pairs(
             let old = args.get_item(0)?;
             let new = args.get_item(1)?;
             if is_scalar_target(&old) || is_scalar_target(&new) {
-                pairs.push((coerce_symbol(arena, ctx, &old)?, coerce(arena, ctx, &new)?));
+                pairs.push(PendingPair {
+                    key: prepare_symbol(ctx, &old)?,
+                    value: prepare(ctx, &new)?,
+                });
             } else {
                 // Simultaneous `subs([x, y], [1, 2])`.
                 let olds: Vec<Bound<'_, PyAny>> = old.try_iter()?.collect::<PyResult<_>>()?;
@@ -1534,7 +1638,10 @@ pub(crate) fn parse_subs_pairs(
                     return Err(value("subs() needs the same number of old and new values"));
                 }
                 for (o, n) in olds.iter().zip(news.iter()) {
-                    pairs.push((coerce_symbol(arena, ctx, o)?, coerce(arena, ctx, n)?));
+                    pairs.push(PendingPair {
+                        key: prepare_symbol(ctx, o)?,
+                        value: prepare(ctx, n)?,
+                    });
                 }
             }
         }
@@ -1547,6 +1654,22 @@ pub(crate) fn parse_subs_pairs(
     Ok(pairs)
 }
 
+/// Interns prepared substitution pairs. Performs no Python calls.
+pub(crate) fn mount_subs_pairs(
+    arena: &Arena,
+    ctx: &Arc<CtxState>,
+    pairs: &[PendingPair],
+) -> PyResult<Vec<(SymbolId, ExprId)>> {
+    let mut out = Vec::with_capacity(pairs.len());
+    for pair in pairs {
+        out.push((
+            mount_symbol(arena, ctx, &pair.key)?,
+            pair.value.mount(arena)?,
+        ));
+    }
+    Ok(out)
+}
+
 impl PyExpr {
     /// Applies a mapping / list-of-pairs substitution object (`evalf(subs=...)`).
     fn subs_from_object(&self, py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
@@ -1554,9 +1677,10 @@ impl PyExpr {
         let state = Arc::clone(&self.ctx);
         let worker = Arc::clone(&state);
         let id = self.id;
+        let pending = prepare_subs_pairs(&self.ctx, &args, None)?;
         let pairs = {
             let arena = self.ctx.read()?;
-            parse_subs_pairs(&arena, &self.ctx, &args, None)?
+            mount_subs_pairs(&arena, &self.ctx, &pending)?
         };
         let out = py.detach(move || -> PyResult<ExprId> {
             let arena = worker.read()?;

@@ -100,28 +100,36 @@ fn live_ptr(value: &JsValue) -> Option<u32> {
     }
     let p = js_sys::Reflect::get(value, &JsValue::from_str("__wbg_ptr")).ok()?;
     let n = p.as_f64()?;
-    if n == 0.0 {
-        None
-    } else {
-        Some(n as u32)
+    // Reject anything that cannot be a live wasm pointer: zero, negative,
+    // fractional, out of u32 range or unaligned.
+    if !n.is_finite() || n <= 0.0 || n.fract() != 0.0 || n > u32::MAX as f64 || (n as u32) % 4 != 0
+    {
+        return None;
     }
+    Some(n as u32)
 }
 
-/// Borrows a `ZymExpr` out of a JavaScript value without taking ownership.
+/// Takes a safe snapshot of a `ZymExpr` out of a JavaScript value.
 ///
 /// `wasm-bindgen` exports a class instance as `Rc<ZymExpr>`, so `__wbg_ptr` is
-/// an `Rc` pointer, not the address of the value. The pointer is therefore run
-/// through the same [`RefFromWasmAbi`] conversion that backs `&ZymExpr`
-/// parameters — that guard bumps the strong count, which is released again
-/// immediately (the JS wrapper keeps its own reference alive for the whole
-/// call).
+/// an `Rc` pointer, not the address of the value. The pointer is run through
+/// the same [`RefFromWasmAbi`] conversion that backs `&ZymExpr` parameters:
+/// that guard bumps the strong count, and we copy the `(Arc<CtxState>, ExprId)`
+/// pair **while the guard is still alive**. The guard is dropped only after the
+/// copy, so there is no window in which a `&ZymExpr` points into a freed
+/// allocation.
+///
+/// The returned value is an owned snapshot (a cheap `Arc` clone), not a
+/// borrow. The trade-off is one atomic increment per argument, which is
+/// negligible compared with the symbolic operation itself.
 ///
 /// # Safety
 ///
-/// [`live_ptr`] checks the object is a live `ZymExpr` wrapper. The returned
-/// reference is only valid while that wrapper is reachable, i.e. for the
-/// duration of the current Wasm call.
-pub(crate) fn borrow(value: &JsValue) -> Option<&ZymExpr> {
+/// [`live_ptr`] validates the JS object's shape; the raw pointer is still only
+/// trusted to the extent that the caller's JavaScript is trusted not to forge
+/// a `ZymExpr` wrapper or cross module instances (wasm-bindgen's own `&T`
+/// argument glue has the same caveat).
+pub(crate) fn borrow(value: &JsValue) -> Option<ZymExpr> {
     use wasm_bindgen::convert::RefFromWasmAbi;
 
     let ptr = live_ptr(value)?;
@@ -132,12 +140,10 @@ pub(crate) fn borrow(value: &JsValue) -> Option<&ZymExpr> {
     // SAFETY: `abi` is the live pointer stored by the wrapper; the wrapper
     // outlives this call.
     let anchor = unsafe { <ZymExpr as RefFromWasmAbi>::ref_from_abi(abi) };
-    let raw: *const ZymExpr = &*anchor;
-    // Dropping the guard only decrements the temporary strong count; the JS
-    // wrapper's reference keeps the allocation alive.
+    // Copy while the guard pins the allocation. No reference escapes.
+    let snapshot = ZymExpr::new(Arc::clone(&anchor.ctx), anchor.id);
     drop(anchor);
-    // SAFETY: the allocation is still owned by the still-reachable JS wrapper.
-    Some(unsafe { &*raw })
+    Some(snapshot)
 }
 
 /// Reports whether the value is a live `ZymExpr` wrapper.

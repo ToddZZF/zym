@@ -366,11 +366,24 @@ fn invert_unary(arena: &Arena, term: ExprId, rhs: ExprId, var: SymbolId) -> Opti
                 FunKind::Exp => vec![mk_fun(arena, FunKind::Log, rhs)],
                 FunKind::Log => vec![mk_fun(arena, FunKind::Exp, rhs)],
                 FunKind::Sqrt => vec![mk_pow(arena, rhs, arena.int(base_region(), 2))],
-                FunKind::Sin => vec![mk_fun(arena, FunKind::Asin, rhs)],
+                FunKind::Sin => {
+                    // sin g = rhs => g = asin(rhs) + 2πk or π - asin(rhs) + 2πk.
+                    // `solve` reports one principal period (SymPy returns
+                    // `[0, pi]` for `sin(x)`). `asin(0)` is folded explicitly
+                    // so the roots are the symbolic zero and π.
+                    let pi = arena.const_in(base_region(), zym_core::ConstId::Pi);
+                    if is_zero_value(arena, rhs) {
+                        vec![ExprId::ZERO, pi]
+                    } else {
+                        let asin = mk_fun(arena, FunKind::Asin, rhs);
+                        vec![asin, mk_sub_expr(arena, pi, asin)]
+                    }
+                }
                 FunKind::Tan => vec![mk_fun(arena, FunKind::Atan, rhs)],
                 FunKind::Cos => {
-                    // cos g = rhs => g = ±(pi/2 - asin(rhs))
-                    let pi = arena.intern_sym(base_region(), arena.symbol("pi"));
+                    // cos g = rhs => g = ±(π/2 - asin(rhs)), one principal
+                    // period.
+                    let pi = arena.const_in(base_region(), zym_core::ConstId::Pi);
                     let half_pi = mk_mul(arena, &[arena.rat(base_region(), 1, 2), pi]);
                     let asin = mk_fun(arena, FunKind::Asin, rhs);
                     let a = mk_sub_expr(arena, half_pi, asin);

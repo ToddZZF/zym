@@ -78,3 +78,72 @@ fn infinity_limit_does_not_leak_the_variable() {
         "limit(Gamma(x), x, oo) must stay inert"
     );
 }
+
+/// P2-4: a Laurent/Puiseux expansion (pole/branch point) must not carry an
+/// integer-power `O(t^N)` remainder; a Taylor expansion still does.
+#[test]
+fn series_order_term_only_for_taylor_expansions() {
+    use zym_calculus::series;
+
+    let arena = Arena::new(16);
+    let var = arena.symbol("x");
+    let x = arena.intern_sym(B, var);
+    let zero = arena.int(B, 0);
+    let one = arena.int(B, 1);
+    let half = arena.rat(B, 1, 2);
+
+    // sqrt(x) at 0 is a branch point.
+    let sqrt = arena.pow(B, x, half);
+    let branch = series(&arena, sqrt, var, zero, 5);
+    assert_eq!(
+        remove_o(&arena, branch),
+        branch,
+        "sqrt(x) at 0 must not claim an O(x^5) integer remainder"
+    );
+
+    // 1/(x-1) at 1 is a pole.
+    let pole = arena.pow(B, arena.sub(B, x, one), arena.int(B, -1));
+    let laurent = series(&arena, pole, var, one, 4);
+    assert_eq!(
+        remove_o(&arena, laurent),
+        laurent,
+        "1/(x-1) at 1 must not claim an O((x-1)^4) integer remainder"
+    );
+
+    // A genuine Taylor series keeps its order term.
+    let sin = arena.intern_fun(B, FunKind::Sin, &[x]);
+    let taylor = series(&arena, sin, var, zero, 5);
+    assert_ne!(
+        remove_o(&arena, taylor),
+        taylor,
+        "a Taylor series must keep its order term"
+    );
+}
+
+/// P2-5: `lim_{x->0+} x^x = 1` (the `0^0` indeterminate resolved through
+/// `exp(x log x)`), and the neighbouring `(1+x)^(1/x) -> e`.
+#[test]
+fn limit_variable_powers_use_exp_log() {
+    use zym_calculus::{limit, Direction};
+
+    let arena = Arena::new(16);
+    let var = arena.symbol("x");
+    let x = arena.intern_sym(B, var);
+    let zero = arena.int(B, 0);
+
+    let xx = arena.pow(B, x, x);
+    assert_eq!(
+        limit(&arena, xx, var, zero, Direction::Right),
+        arena.int(B, 1),
+        "limit(x^x, x, 0, +) must be 1"
+    );
+
+    let one_plus = arena.add(B, &[arena.int(B, 1), x]);
+    let inv_x = arena.pow(B, x, arena.int(B, -1));
+    let tower = arena.pow(B, one_plus, inv_x);
+    assert_eq!(
+        limit(&arena, tower, var, zero, Direction::Right),
+        arena.const_in(B, ConstId::E),
+        "(1+x)^(1/x) at 0+ must be e"
+    );
+}

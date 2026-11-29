@@ -51,11 +51,16 @@ enum Kind {
 
 impl Kind {
     /// f64 elements per variable/output plane.
+    ///
+    /// `2 * n_pts` must not wrap on 32-bit Wasm: a wrapped plane used to
+    /// silently evaluate a single-point layout.
     #[inline]
-    fn plane_len(self, n_pts: usize) -> usize {
+    fn plane_len(self, n_pts: usize) -> Result<usize> {
         match self {
-            Kind::Real | Kind::ComplexSoa => n_pts,
-            Kind::ComplexAos => 2 * n_pts,
+            Kind::Real | Kind::ComplexSoa => Ok(n_pts),
+            Kind::ComplexAos => n_pts
+                .checked_mul(2)
+                .ok_or_else(|| invalid("nPts * 2 overflows the Wasm address space")),
         }
     }
 
@@ -63,6 +68,27 @@ impl Kind {
     fn is_soa(self) -> bool {
         matches!(self, Kind::ComplexSoa)
     }
+}
+
+/// Converts an element count to bytes and enforces the pinned-memory cap.
+fn checked_bytes(elems: usize, what: &str) -> Result<usize> {
+    let bytes = elems
+        .checked_mul(8)
+        .ok_or_else(|| invalid(format!("{what} byte size overflows usize")))?;
+    if bytes > MAX_SESSION_BYTES {
+        return Err(invalid(format!(
+            "{what} would need {} MiB; the maximum is {} MiB",
+            bytes / (1 << 20),
+            MAX_SESSION_BYTES / (1 << 20)
+        )));
+    }
+    Ok(bytes)
+}
+
+/// `a * b`, or a clean JS error instead of a wrapping product.
+fn checked_mul(a: usize, b: usize, what: &str) -> Result<usize> {
+    a.checked_mul(b)
+        .ok_or_else(|| invalid(format!("{what} overflows usize")))
 }
 
 /// Reinterprets an interleaved `f64` column as `[f64; 2]` complex values.
@@ -375,7 +401,9 @@ impl ZymProgram {
         if n_pts == 0 {
             return Ok(Vec::new());
         }
-        let mut outs = vec![0.0f64; n_out * n_pts];
+        let out_elems = checked_mul(n_out, n_pts, "real output length")?;
+        checked_bytes(out_elems, "real output")?;
+        let mut outs = vec![0.0f64; out_elems];
         let vars: SmallVec<[&[f64]; INLINE_COLS]> = vars_flat.chunks_exact(n_pts).collect();
         let mut outs_cols: SmallVec<[&mut [f64]; INLINE_COLS]> =
             outs.chunks_exact_mut(n_pts).collect();
@@ -398,7 +426,9 @@ impl ZymProgram {
         self.check_params(&params)?;
         let n_vars = self.program.n_vars();
         let n_out = self.program.n_outputs();
-        let plane = 2 * n_pts;
+        let plane = n_pts
+            .checked_mul(2)
+            .ok_or_else(|| invalid("nPts * 2 overflows the Wasm address space"))?;
         let expected = n_vars
             .checked_mul(plane)
             .ok_or_else(|| invalid("vars length overflows"))?;
@@ -412,7 +442,9 @@ impl ZymProgram {
         if n_pts == 0 {
             return Ok(Vec::new());
         }
-        let mut outs = vec![0.0f64; n_out * plane];
+        let out_elems = checked_mul(n_out, plane, "complex output length")?;
+        checked_bytes(out_elems, "complex output")?;
+        let mut outs = vec![0.0f64; out_elems];
         let vars: SmallVec<[&[[f64; 2]]; INLINE_COLS]> = vars_interleaved
             .chunks_exact(plane)
             // SAFETY: each chunk is exactly `2 * n_pts` f64 values.
@@ -437,32 +469,35 @@ impl ZymProgram {
         }
         let n_vars = self.program.n_vars();
         let n_out = self.program.n_outputs();
-        let plane = kind.plane_len(n_pts);
-        let total_elems = plane
-            .checked_mul(n_vars + n_out)
-            .and_then(|n| n.checked_add(self.program.n_params() * 2))
+        let plane = kind.plane_len(n_pts)?;
+        // Cap the nominal plane even for a zero-variable programme: otherwise
+        // `createRealSession(2**29)` would "pin" nothing yet claim 4 GiB worth
+        // of points.
+        checked_bytes(plane, "session plane")?;
+        let planes = n_vars
+            .checked_add(n_out)
+            .ok_or_else(|| invalid("session plane count overflows"))?;
+        let total_elems = checked_mul(plane, planes, "session size")?
+            .checked_add(checked_mul(self.program.n_params(), 2, "session params")?)
             .ok_or_else(|| invalid("session size overflows"))?;
-        if total_elems * 8 > MAX_SESSION_BYTES {
-            return Err(invalid(format!(
-                "session would pin more than {} MiB of linear memory",
-                MAX_SESSION_BYTES / (1 << 20)
-            )));
-        }
+        checked_bytes(total_elems, "session")?;
+        let vars_elems = checked_mul(plane, n_vars, "session input length")?;
+        let outs_elems = checked_mul(plane, n_out, "session output length")?;
         let zeros = |n: usize| vec![0.0f64; n];
         Ok(ZymSweepSession {
             program: Arc::clone(&self.program),
             kind,
             n_pts,
             plane,
-            vars: zeros(plane * n_vars),
+            vars: zeros(vars_elems),
             vars_im: if kind.is_soa() {
-                zeros(plane * n_vars)
+                zeros(vars_elems)
             } else {
                 Vec::new()
             },
-            outs: zeros(plane * n_out),
+            outs: zeros(outs_elems),
             outs_im: if kind.is_soa() {
-                zeros(plane * n_out)
+                zeros(outs_elems)
             } else {
                 Vec::new()
             },

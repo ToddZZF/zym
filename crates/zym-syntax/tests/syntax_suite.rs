@@ -1551,3 +1551,36 @@ fn custom_function_arities_round_trip() {
         arena.intern_custom_fun(B, f, &[arena.mul(B, &[arena.int(B, 2), x])])
     );
 }
+
+/// P2-3: a zero base with a symbolic exponent must round-trip instead of being
+/// folded to `0` (which would lose the exponent's possible non-positive values).
+#[test]
+fn zero_to_symbolic_power_round_trips() {
+    let arena = Arena::new(16);
+    let y = sym(&arena, "y");
+    let eight = arena.int(B, 8);
+    let half = arena.rat(B, 1, 2);
+    let y_half = arena.mul(B, &[half, y]);
+    let exp = arena.sub(B, eight, y_half);
+    let pow = arena.pow(B, ExprId::ZERO, exp);
+    assert!(arena.is_canonical(pow), "0^(symbolic) must be canonical");
+    assert_eq!(arena.op(pow), zym_core::Op::Pow);
+    let text = format_infix(&arena, pow);
+    let reparsed = parse_ok(&arena, &text);
+    assert_eq!(
+        reparsed, pow,
+        "0^x round-trip changed the expression: {text}"
+    );
+
+    // 0^negative folds to the same canonical NaN that `to_infix`/`parse` round
+    // trip through.
+    let nan = arena.pow(B, ExprId::ZERO, arena.int(B, -1));
+    assert_eq!(arena.const_id(nan), Some(ConstId::NaN));
+    assert!(arena.is_canonical(nan));
+    let nan_text = format_infix(&arena, nan);
+    assert_eq!(
+        parse_ok(&arena, &nan_text),
+        nan,
+        "nan round-trip: {nan_text}"
+    );
+}
