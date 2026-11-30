@@ -874,10 +874,16 @@ fn matrix_construction_and_ops() {
     )
     .unwrap();
     assert!(singular.inv().is_err());
-    // A consistent singular system still has a particular solution...
-    assert!(singular.solve(&[ctx.one(), ctx.one()]).is_ok());
-    // ...but an inconsistent one does not.
+    // A rank-deficient coefficient matrix is rejected even when the system is
+    // consistent: returning one arbitrary point would silently drop the
+    // affine solution family. Use `gauss_jordan_solve` for the family.
+    assert!(singular.solve(&[ctx.one(), ctx.one()]).is_err());
     assert!(singular.solve(&[ctx.one(), ctx.int(2)]).is_err());
+    let (solution, params) = singular
+        .gauss_jordan_solve(&[ctx.one(), ctx.one()])
+        .unwrap();
+    assert_eq!(solution.shape(), (2, 1));
+    assert_eq!(params.shape(), (1, 1));
 
     // Shape validation.
     assert!(Matrix::new(&ctx, vec![vec![a.clone()], vec![b.clone(), c.clone()]]).is_err());

@@ -97,7 +97,7 @@ def _verify_numeric(
     atol: float,
 ) -> tuple[bool, float]:
     core = _core()
-    free = list(zym_expr.free_symbols())
+    free = list(zym_expr.free_symbols)
     if not free:
         zym_value = complex(zym_expr)
         sympy_value = complex(sympy_expr.evalf())

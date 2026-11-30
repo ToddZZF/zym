@@ -11,12 +11,13 @@
 //! needs no boilerplate, while `with zym.Context() as ctx:` gives an isolated
 //! universe for tests and for callers that want to drop everything at once.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
-use zym_core::{Arena, Assumptions, RegionKind, SymbolAttributes, SymbolId};
+use zym_core::{Arena, Assumptions, ExprId, RegionKind, SymbolAttributes, SymbolId};
 
 use crate::error::{runtime, value};
 use crate::expr::PyExpr;
@@ -30,6 +31,11 @@ pub(crate) struct CtxState {
     pub arena: Arc<RwLock<Arena>>,
     /// Stack of active `with ctx.assuming(...)` blocks (union of the bits).
     assumptions: Mutex<Vec<Assumptions>>,
+    /// Requested decimal precision for explicit `Float` leaves.
+    ///
+    /// Step 1 still evaluates at binary64; the metadata is retained so Step 2
+    /// can switch to multi-precision without changing the public surface.
+    float_dps: Mutex<HashMap<ExprId, u32>>,
 }
 
 impl CtxState {
@@ -39,7 +45,29 @@ impl CtxState {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             arena: Arc::new(RwLock::new(Arena::new(shards))),
             assumptions: Mutex::new(Vec::new()),
+            float_dps: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Records the requested decimal precision of a float leaf.
+    pub(crate) fn set_float_dps(&self, id: ExprId, dps: u32) {
+        if dps == 15 {
+            return;
+        }
+        if let Ok(mut map) = self.float_dps.lock() {
+            if map.len() < 1_000_000 {
+                map.insert(id, dps);
+            }
+        }
+    }
+
+    /// Requested decimal precision of a float leaf (binary64 default `15`).
+    pub(crate) fn float_dps(&self, id: ExprId) -> u32 {
+        self.float_dps
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&id).copied())
+            .unwrap_or(15)
     }
 
     /// Read guard over the arena.

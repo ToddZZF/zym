@@ -53,6 +53,11 @@ def _builtin_sympy(sympy):
         "tanh": sympy.tanh,
         "asin": sympy.asin,
         "atan": sympy.atan,
+        "re": sympy.re,
+        "im": sympy.im,
+        "conjugate": sympy.conjugate,
+        "arg": sympy.arg,
+        "Max": sympy.Max,
     }
 
 
@@ -73,6 +78,11 @@ def _builtin_core(core):
         "tanh": core.tanh,
         "asin": core.asin,
         "atan": core.atan,
+        "re": lambda *args: core.custom_fun("re", args),
+        "im": lambda *args: core.custom_fun("im", args),
+        "conjugate": lambda *args: core.custom_fun("conjugate", args),
+        "arg": lambda *args: core.custom_fun("arg", args),
+        "Max": lambda *args: core.custom_fun("Max", args),
     }
 
 
@@ -83,6 +93,7 @@ _CONST_NAMES = {
     "oo": "oo",
     "-oo": "neg_oo",
     "nan": "nan",
+    "zoo": "zoo",
 }
 
 
@@ -94,6 +105,7 @@ def _const_to_sympy(sympy, name):
         "oo": sympy.oo,
         "-oo": sympy.S.NegativeInfinity,
         "nan": sympy.nan,
+        "zoo": sympy.zoo,
         "EulerGamma": sympy.EulerGamma,
         "Catalan": sympy.Catalan,
         "GoldenRatio": sympy.GoldenRatio,
@@ -239,6 +251,7 @@ def _is_leaf(sympy, node) -> bool:
         type(sympy.oo),
         type(sympy.S.NegativeInfinity),
         type(sympy.nan),
+        type(sympy.zoo),
         type(sympy.EulerGamma),
         type(sympy.Catalan),
         type(sympy.GoldenRatio),
@@ -264,6 +277,7 @@ def _leaf_from_sympy(sympy, core, node, ctx):
         id(sympy.oo): "oo",
         id(sympy.S.NegativeInfinity): "neg_oo",
         id(sympy.nan): "nan",
+        id(sympy.zoo): "zoo",
     }
     name = const_table.get(id(node))
     if name is not None:
@@ -308,6 +322,8 @@ def _build_core(sympy, core, node, plan, children, ctx):
         return core.Limit(body, var, point, plan[1] or "+-")
     if kind == "Order":
         return core.Order(children[0])
+    if kind == "Max":
+        return core.custom_fun("Max", children)
     if isinstance(node, sympy.Eq):
         return core.Eq(children[0], children[1])
     if isinstance(node, sympy.Add):
@@ -355,6 +371,10 @@ def _from_sympy_expr(sympy, core, root, ctx):
             children = [node.lhs, node.rhs]
         elif isinstance(node, (sympy.Add, sympy.Mul, sympy.Pow)):
             plans[key] = (type(node).__name__, ())
+            children = list(node.args)
+        elif isinstance(node, sympy.Max):
+            # SymPy's Max is an Expr/BooleanFunction, not a sympy.Function.
+            plans[key] = ("Max", ())
             children = list(node.args)
         elif isinstance(node, sympy.Function):
             plans[key] = ("Function", ())

@@ -500,6 +500,19 @@ fn facts_const(id: ConstId) -> Facts {
             f.set_false(Predicate::Finite);
             f
         }
+        ConstId::Zoo => {
+            let mut f = Facts::default();
+            f.set_false(Predicate::Finite);
+            f.set_false(Predicate::Real);
+            f.set_false(Predicate::Integer);
+            f.set_false(Predicate::Rational);
+            f.set_true(Predicate::NonZero);
+            f.set_false(Predicate::Positive);
+            f.set_false(Predicate::Negative);
+            f.set_false(Predicate::NonNegative);
+            f.set_false(Predicate::NonPositive);
+            f
+        }
     }
 }
 

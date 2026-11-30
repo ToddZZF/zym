@@ -1,9 +1,15 @@
 """SymPy-compatible facade over Zym — ``import zym.sympy_compat as sp``.
 
 Drop-in names for the common SymPy workflow, so existing scripts migrate
-without edits and can be cross-checked side by side. This module **never imports
-SymPy**: every name is either a native ``zym._zym`` object or a thin Python
-wrapper over the engine, so importing it costs nothing.
+without edits and can be cross-checked side by side. This package **never
+imports SymPy**: every name is either a native ``zym._zym`` object or a thin
+Python wrapper over the engine, so importing it costs nothing.
+
+The v2 surface additionally covers the circuit-MNA / linear-system /
+sampled-data / polynomial workflow: mutable sliceable matrices, exact ``Poly``
+extraction, ``factor_list``/``roots`` with multiplicities, ``re``/``im``/
+``conjugate``/``arg``/``Max``, tri-state assumptions, set-valued
+``free_symbols`` and the ``matrices``/``exceptions`` submodules.
 
 Example::
 
@@ -18,25 +24,27 @@ Example::
 
 from __future__ import annotations
 
+import itertools as _itertools
+import math as _math
+from decimal import Decimal as _Decimal
 from fractions import Fraction as _Fraction
 from typing import Any as _Any
 
-from . import _zym as _core
-from ._zym import (
+from .. import _zym as _core
+from .._zym import (
     Abs,
     Add,
     Context,
     Eq,
     Expr,
-    Float,
+    Float as _NativeFloat,
     I,
     IntMatrix,
-    Integer,
-    Matrix,
+    Integer as _NativeInteger,
     Mul,
     Pow,
-    Rational,
-    Symbol,
+    Rational as _NativeRational,
+    Symbol as _NativeSymbol,
     _const_from_id,
     abs_,
     asin,
@@ -47,7 +55,6 @@ from ._zym import (
     csc,
     custom_fun,
     exp,
-    log,
     ln,
     nan,
     neg_oo,
@@ -61,8 +68,10 @@ from ._zym import (
     sqrt,
     tan,
     tanh,
+    zoo,
 )
-from ._zym import symbols as _symbols
+from .._zym import symbols as _symbols
+from .._zym import Matrix as _NativeMatrix
 
 __version__ = _core.__version__
 
@@ -72,9 +81,125 @@ false = False
 #: SymPy spelling of the circuit parallel constructor.
 Parallel = parallel
 
+#: SymPy's abstract base class for every expression.
+Basic = Expr
 
-def init_printing(*args: _Any, **kwargs: _Any) -> None:
-    """No-op accepted for SymPy script compatibility (Jupyter uses ``_repr_latex_``)."""
+
+# ----------------------------------------------------------------------
+# Kind classes (isinstance-compatible constructors)
+# ----------------------------------------------------------------------
+
+
+class _KindMeta(type):
+    """Metaclass making ``isinstance(expr, sp.Float)`` work.
+
+    The constructors return native ``zym.Expr`` objects rather than Python
+    instances, so ``isinstance`` dispatches on the expression's node kind
+    instead of its Python class.
+    """
+
+    def __instancecheck__(cls, obj):
+        check = cls.__dict__.get("_matches")
+        if check is None:
+            return False
+        return bool(check(obj))
+
+
+def _op_kind(obj) -> str:
+    return getattr(obj, "op_kind", "")
+
+
+class Symbol(metaclass=_KindMeta):
+    """``Symbol("x", positive=True)`` — a named indeterminant."""
+
+    _matches = staticmethod(lambda obj: _op_kind(obj) == "Sym")
+
+    def __new__(cls, name, **assumptions):
+        return _NativeSymbol(str(name), **assumptions)
+
+
+class Integer(metaclass=_KindMeta):
+    """``Integer(3)`` — an exact integer leaf."""
+
+    _matches = staticmethod(lambda obj: _op_kind(obj) in ("Int", "Zero"))
+
+    def __new__(cls, value=0):
+        if isinstance(value, Expr):
+            return value
+        if isinstance(value, str):
+            value = int(value)
+        elif isinstance(value, _Fraction):
+            value = value.numerator // value.denominator
+        elif isinstance(value, float):
+            value = int(value)
+        return _NativeInteger(value)
+
+
+class Rational(metaclass=_KindMeta):
+    """``Rational("1.380649e-23")`` / ``Rational(3, 4)`` — exact rational."""
+
+    _matches = staticmethod(lambda obj: _op_kind(obj) in ("Rat", "Int", "Zero"))
+
+    def __new__(cls, numerator, denominator=None):
+        if isinstance(numerator, Expr) or isinstance(denominator, Expr):
+            if denominator is None:
+                return numerator
+            return numerator / denominator
+        if denominator is None:
+            value = _as_fraction(numerator)
+            return _NativeRational(value.numerator, value.denominator)
+        value = _as_fraction(numerator) / _as_fraction(denominator)
+        return _NativeRational(value.numerator, value.denominator)
+
+
+def _as_fraction(value) -> _Fraction:
+    if isinstance(value, _Fraction):
+        return value
+    if isinstance(value, bool):
+        return _Fraction(int(value))
+    if isinstance(value, int):
+        return _Fraction(value)
+    if isinstance(value, str):
+        # ``Fraction`` parses decimal/scientific strings exactly and also
+        # accepts ``"3/4"`` — no binary64 round-trip.
+        return _Fraction(value)
+    if isinstance(value, _Decimal):
+        return _Fraction(value)
+    if isinstance(value, float):
+        return _Fraction(value)
+    raise TypeError(f"cannot convert {type(value).__name__} to a rational")
+
+
+class Float(metaclass=_KindMeta):
+    """``Float("1e-12")`` / ``Float(1, 50)`` — binary64 leaf + precision metadata."""
+
+    _matches = staticmethod(lambda obj: _op_kind(obj) == "Float")
+
+    def __new__(cls, value=0.0, precision=None):
+        if isinstance(value, Expr):
+            if prec := (None if precision is None else int(precision)):
+                _core._set_float_dps(value, prec)
+            return value
+        if isinstance(value, str):
+            value = float(value)
+        elif isinstance(value, _Decimal):
+            value = float(value)
+        elif isinstance(value, _Fraction):
+            value = float(value)
+        elif isinstance(value, int):
+            value = float(value)
+        expr = _NativeFloat(value)
+        if precision is not None:
+            _core._set_float_dps(expr, int(precision))
+        return expr
+
+
+class Number(metaclass=_KindMeta):
+    """``Number`` — exact/float numeric leaves (for ``isinstance``)."""
+
+    _matches = staticmethod(
+        lambda obj: _op_kind(obj) in ("Zero", "Int", "Rat", "Float")
+    )
 
 
 # ----------------------------------------------------------------------
@@ -127,6 +252,19 @@ def symbols(names: str, *, cls: _Any = None, seq: bool = False, **assumptions: b
     return created
 
 
+_dummy_counter = _itertools.count()
+
+
+def Dummy(name: str | None = None, **assumptions: bool):
+    """``Dummy()`` — a symbol guaranteed unique within the process."""
+    index = next(_dummy_counter)
+    if name is None:
+        identifier = f"_Dummy_{index}"
+    else:
+        identifier = f"_{name}_{index}"
+    return _NativeSymbol(identifier, **assumptions)
+
+
 class _S:
     """The common attributes of SymPy's ``S`` singleton; ``S(x)`` sympifies."""
 
@@ -140,6 +278,7 @@ class _S:
     Infinity = oo
     NegativeInfinity = neg_oo
     NaN = nan
+    ComplexInfinity = zoo
     true = True
     false = False
 
@@ -188,10 +327,14 @@ def sympify(obj: _Any) -> Expr:
         return Integer(obj)
     if isinstance(obj, _Fraction):
         return Rational(obj.numerator, obj.denominator)
+    if isinstance(obj, _Decimal):
+        return Rational(str(obj))
     if isinstance(obj, float):
         return Float(obj)
     if isinstance(obj, complex):
         return Float(obj.real) + I * Float(obj.imag)
+    if isinstance(obj, (list, tuple)):
+        return type(obj)(sympify(item) for item in obj)
     raise SympifyError(f"cannot sympify {type(obj).__name__}")
 
 
@@ -289,6 +432,180 @@ def expand_parallel(expr: _Any, cancel: bool = False) -> _Any:
     return _apply(expr, "expand_parallel", cancel)
 
 
+def fraction(expr: _Any):
+    """``sp.fraction(expr) -> (numerator, denominator)``."""
+    return sympify(expr).as_numer_denom()
+
+
+# ----------------------------------------------------------------------
+# Complex helpers (symbolic via custom functions, exact on constants)
+# ----------------------------------------------------------------------
+
+_REAL_CONSTANT_NAMES = frozenset(
+    {"Pi", "E", "EulerGamma", "Catalan", "GoldenRatio"}
+)
+
+
+def _exact_number(value: _Any):
+    """Exact ``Fraction``/``float`` of a numeric leaf, else ``None``."""
+    kind = getattr(value, "op_kind", None)
+    if kind == "Zero":
+        return _Fraction(0)
+    if kind == "Int":
+        return _Fraction(int(value.as_int_str()))
+    if kind == "Rat":
+        numerator, denominator = value.as_rat_strs()
+        return _Fraction(int(numerator), int(denominator))
+    if kind == "Float":
+        number = value.as_float()
+        if not _math.isfinite(number):
+            return None
+        return number
+    if isinstance(value, (int, _Fraction, _Decimal)):
+        return _as_fraction(value)
+    if isinstance(value, float):
+        return value if _math.isfinite(value) else None
+    return None
+
+
+def _real_number(value: _Any) -> bool:
+    return isinstance(value, (int, float, _Fraction))
+
+
+def _is_zero(value: _Any) -> bool:
+    if isinstance(value, Expr):
+        return value == 0
+    return value == 0
+
+
+def _known_positive(value: _Any) -> bool:
+    if _real_number(value):
+        return value > 0
+    if isinstance(value, Expr):
+        return value.is_positive is True
+    return False
+
+
+def _known_negative(value: _Any) -> bool:
+    if _real_number(value):
+        return value < 0
+    if isinstance(value, Expr):
+        return value.is_positive is False and value.is_real is True
+    return False
+
+
+def _to_expr(value: _Any):
+    if isinstance(value, Expr):
+        return value
+    if isinstance(value, _Fraction):
+        return Rational(value.numerator, value.denominator)
+    if isinstance(value, float):
+        return Float(value)
+    return Integer(value)
+
+
+def _complex_parts(value: _Any):
+    """Exact ``(real, imaginary)`` parts, or ``None`` for symbolic inputs."""
+    if not isinstance(value, Expr):
+        return (_exact_number(value), _Fraction(0))
+    kind = value.op_kind
+    number = _exact_number(value)
+    if number is not None:
+        return (number, _Fraction(0))
+    if kind == "Const":
+        name = value.const_name()
+        if name == "I":
+            return (_Fraction(0), _Fraction(1))
+        if name in _REAL_CONSTANT_NAMES:
+            return (value, _Fraction(0))
+        return None
+    if kind == "Add":
+        total_real: _Any = _Fraction(0)
+        total_imag: _Any = _Fraction(0)
+        for child in value.args:
+            part = _complex_parts(child)
+            if part is None:
+                return None
+            total_real = total_real + part[0]
+            total_imag = total_imag + part[1]
+        return (total_real, total_imag)
+    if kind == "Mul":
+        total_real: _Any = _Fraction(1)
+        total_imag: _Any = _Fraction(0)
+        for child in value.args:
+            part = _complex_parts(child)
+            if part is None:
+                return None
+            other_real, other_imag = part
+            total_real, total_imag = (
+                total_real * other_real - total_imag * other_imag,
+                total_real * other_imag + total_imag * other_real,
+            )
+        return (total_real, total_imag)
+    return None
+
+
+def re(value: _Any):
+    """Real part; exact on concrete complex constants."""
+    value = sympify(value)
+    parts = _complex_parts(value)
+    if parts is not None:
+        return _to_expr(parts[0])
+    return custom_fun("re", [value])
+
+
+def im(value: _Any):
+    """Imaginary part; exact on concrete complex constants."""
+    value = sympify(value)
+    parts = _complex_parts(value)
+    if parts is not None:
+        return _to_expr(parts[1])
+    return custom_fun("im", [value])
+
+
+def conjugate(value: _Any):
+    """Complex conjugate; exact on concrete complex constants."""
+    value = sympify(value)
+    parts = _complex_parts(value)
+    if parts is not None:
+        return _to_expr(parts[0]) - I * _to_expr(parts[1])
+    return custom_fun("conjugate", [value])
+
+
+def arg(value: _Any):
+    """Argument; exact for positive/negative real and pure imaginary values."""
+    value = sympify(value)
+    parts = _complex_parts(value)
+    if parts is not None:
+        real, imag = parts
+        if _is_zero(imag):
+            if _is_zero(real):
+                return Integer(0)
+            if _known_positive(real):
+                return Integer(0)
+            if _known_negative(real):
+                return pi
+        elif _is_zero(real) and _real_number(imag):
+            return pi / 2 if imag > 0 else -pi / 2
+    return custom_fun("arg", [value])
+
+
+def Max(*args: _Any):
+    """``Max(1, 3, 2) == 3`` for numeric arguments; symbolic otherwise."""
+    if len(args) == 1 and isinstance(args[0], (list, tuple)):
+        args = tuple(args[0])
+    if not args:
+        raise ValueError("Max() needs at least one argument")
+    values = [_exact_number(value) for value in args]
+    if all(value is not None for value in values):
+        best = max(range(len(values)), key=lambda index: values[index])
+        return sympify(args[best])
+    # SymPy's Max sorts its arguments; doing it here keeps `Max(x, 1)` and
+    # `Max(1, x)` structurally equal (and stable across a bridge round-trip).
+    ordered = sorted((sympify(value) for value in args), key=default_sort_key)
+    return custom_fun("Max", ordered)
+
+
 # ----------------------------------------------------------------------
 # Calculus
 # ----------------------------------------------------------------------
@@ -349,10 +666,10 @@ def series(
 ) -> _Any:
     del dir
     if x is None:
-        free = expr.free_symbols()
+        free = expr.free_symbols
         if not free:
             return expr
-        x = free[0]
+        x = sorted(free, key=str)[0]
     return expr.series(x, x0, n)
 
 
@@ -391,11 +708,12 @@ def solve(f: _Any, *symbols: _Any, **flags: _Any) -> _Any:
     core = _core
     if isinstance(f, (list, tuple)):
         equations = [_equation_expr(item) for item in f]
-        vars_ = _flatten_symbols(symbols) or list(equations[0].free_symbols())
+        vars_ = _flatten_symbols(symbols) or sorted(equations[0].free_symbols, key=str)
         solutions = core.solve_system(equations, vars_)
         return [dict(zip(vars_, solution)) for solution in solutions]
     equation = _equation_expr(f)
-    vars_ = _flatten_symbols(symbols) or list(equation.free_symbols())
+    vars_ = _flatten_symbols(symbols) or list(equation.free_symbols)
+    vars_ = sorted(vars_, key=str)
     if not vars_:
         return []
     if len(vars_) != 1:
@@ -415,6 +733,104 @@ def groebner(
     if len(gens) == 1 and isinstance(gens[0], (list, tuple)):
         gens = tuple(gens[0])
     return _core.groebner(list(polys), list(gens), order=order, mod_p=modulus)
+
+
+def roots(expression: _Any, x: _Any = None, *, multiple: bool = False):
+    """Exact roots with multiplicities: ``roots((x-1)**2*(x-2), x)``.
+
+    Returns ``{root: multiplicity}`` by default and the repeated root list when
+    ``multiple=True`` (SymPy's contract). Factors above degree 4 that have no
+    closed form in the current engine are skipped.
+    """
+    from .poly import PolynomialError
+
+    expression = sympify(expression)
+    if x is None:
+        free = sorted(expression.free_symbols, key=str)
+        x = free[0] if free else None
+    if x is None:
+        return [] if multiple else {}
+    x = sympify(x)
+    try:
+        _unit, factors = _core._factor_list(expression)
+    except ValueError as exc:
+        raise PolynomialError(str(exc)) from exc
+    found: dict = {}
+    for factor, multiplicity in factors:
+        try:
+            _coeffs, degree = _core._poly_all_coeffs(factor, x)
+        except ValueError:
+            continue
+        if degree <= 0:
+            continue
+        if degree > 4:
+            continue
+        try:
+            factor_roots = list(factor.solve(x))
+        except Exception:
+            continue
+        for root in factor_roots:
+            found[root] = found.get(root, 0) + multiplicity
+    if multiple:
+        out: list = []
+        for root, multiplicity in found.items():
+            out.extend([root] * multiplicity)
+        return out
+    return found
+
+
+def factor_list(expression: _Any, *gens: _Any):
+    """``factor_list(expr) -> (unit, [(factor, multiplicity), ...])``."""
+    del gens
+    expression = sympify(expression)
+    try:
+        return _core._factor_list(expression)
+    except ValueError as exc:
+        from .poly import PolynomialError
+
+        raise PolynomialError(str(exc)) from exc
+
+
+# ----------------------------------------------------------------------
+# Introspection helpers
+# ----------------------------------------------------------------------
+
+
+def count_ops(expr: _Any) -> int:
+    """SymPy's operation count (saturated at 65535)."""
+    return sympify(expr).count_ops()
+
+
+def default_sort_key(expr: _Any):
+    """Deterministic total-order key used for stable result ordering."""
+    value = _exact_number(expr)
+    if value is not None:
+        return (0, float(value), "")
+    kind = getattr(expr, "op_kind", "")
+    order = {
+        "Zero": 0,
+        "Int": 1,
+        "Rat": 2,
+        "Float": 3,
+        "Const": 4,
+        "Sym": 5,
+        "Add": 6,
+        "Mul": 7,
+        "Pow": 8,
+        "Fun": 9,
+        "Parallel": 10,
+    }
+    return (1, order.get(kind, 99), sstr(expr))
+
+
+def preorder_traversal(expr: _Any):
+    """Yields every subexpression in preorder (explicit stack, no recursion)."""
+    expression = sympify(expr)
+    stack = [expression]
+    while stack:
+        node = stack.pop()
+        yield node
+        stack.extend(reversed(list(node.args)))
 
 
 # ----------------------------------------------------------------------
@@ -500,49 +916,42 @@ class Limit:
         return f"Limit({self.expr}, {self.var}, {self.point})"
 
 
-# ----------------------------------------------------------------------
-# Matrix helpers
-# ----------------------------------------------------------------------
+class AccumBounds:
+    """A lightweight bounded interval, enough for ``isinstance`` checks."""
 
+    def __init__(self, minimum: _Any, maximum: _Any):
+        self.min = minimum
+        self.max = maximum
 
-def eye(n: int) -> Matrix:
-    """``sp.eye(n)`` — ``n x n`` identity matrix."""
-    values = [
-        Integer(1) if row == col else Integer(0)
-        for row in range(n)
-        for col in range(n)
-    ]
-    return Matrix(n, n, values)
+    def __repr__(self) -> str:
+        return f"AccumBounds({self.min}, {self.max})"
 
+    def __eq__(self, other: _Any) -> bool:
+        return (
+            isinstance(other, AccumBounds)
+            and self.min == other.min
+            and self.max == other.max
+        )
 
-def zeros(rows: int, cols: _Any = None) -> Matrix:
-    """``sp.zeros(r, c)`` — zero matrix (``c`` defaults to ``r``)."""
-    cols = rows if cols is None else cols
-    return Matrix(rows, cols, [Integer(0)] * (rows * cols))
-
-
-def ones(rows: int, cols: _Any = None) -> Matrix:
-    """``sp.ones(r, c)`` — all-ones matrix (``c`` defaults to ``r``)."""
-    cols = rows if cols is None else cols
-    return Matrix(rows, cols, [Integer(1)] * (rows * cols))
-
-
-def diag(*values: _Any) -> Matrix:
-    """``sp.diag(a, b, ...)`` — diagonal matrix."""
-    n = len(values)
-    return Matrix(
-        n,
-        n,
-        [
-            values[row] if row == col else Integer(0)
-            for row in range(n)
-            for col in range(n)
-        ],
-    )
+    def __hash__(self) -> int:
+        return hash((self.min, self.max))
 
 
 # ----------------------------------------------------------------------
-# Numeric helpers
+# Matrices
+# ----------------------------------------------------------------------
+
+# The constructors live in the ``matrices`` subpackage and are re-exported
+# here, so ``sp.eye is matrices.eye`` and both import paths share one object.
+from .matrices import diag, eye, ones, zeros  # noqa: E402
+
+Matrix = _NativeMatrix
+MatrixBase = _NativeMatrix
+MutableDenseMatrix = _NativeMatrix
+
+
+# ----------------------------------------------------------------------
+# Numeric helpers and printing
 # ----------------------------------------------------------------------
 
 
@@ -603,9 +1012,7 @@ def lambdify(
 
     def _lambdified(*values: _Any, out: _Any = None) -> _Any:
         if len(values) != len(syms):
-            raise TypeError(
-                f"expected {len(syms)} argument(s), got {len(values)}"
-            )
+            raise TypeError(f"expected {len(syms)} argument(s), got {len(values)}")
         try:
             import numpy as np
         except ImportError as exc:  # pragma: no cover
@@ -617,25 +1024,15 @@ def lambdify(
         if array_values:
             n_points = int(array_values[0].shape[0])
             if any(int(value.shape[0]) != n_points for value in array_values):
-                raise ValueError(
-                    "all array arguments must have the same length"
-                )
+                raise ValueError("all array arguments must have the same length")
         complex_input = any(
-            np.iscomplexobj(value)
-            for value, flag in zip(values, mask)
-            if flag
+            np.iscomplexobj(value) for value, flag in zip(values, mask) if flag
         ) or any(
-            isinstance(value, complex)
-            for value, flag in zip(values, mask)
-            if not flag
+            isinstance(value, complex) for value, flag in zip(values, mask) if not flag
         )
 
         program = _program(mask)
-        var_planes = [
-            np.ascontiguousarray(value)
-            for value, flag in zip(values, mask)
-            if flag
-        ]
+        var_planes = [np.ascontiguousarray(value) for value, flag in zip(values, mask) if flag]
         param_values = [value for value, flag in zip(values, mask) if not flag]
 
         results = None
@@ -689,9 +1086,7 @@ def lambdify(
                     params=params_re,
                     params_im=params_im,
                 )
-                results = [
-                    re + 1j * im for re, im in zip(out_re, out_im)
-                ]
+                results = [re + 1j * im for re, im in zip(out_re, out_im)]
 
         scalar_call = not array_values
         if scalar_call:
@@ -708,16 +1103,14 @@ def lambdify(
         if kind == "matrix":
             rows, cols = matrix_shape
             if scalar_call:
-                payload = [
+                key = [
                     [wrapped[row * cols + col] for col in range(cols)]
                     for row in range(rows)
                 ]
-                final: _Any = payload
+                final: _Any = key
             else:
                 flat = [array.reshape(n_points) for array in wrapped]
-                final = [
-                    flat[row * cols:(row + 1) * cols] for row in range(rows)
-                ]
+                final = [flat[row * cols:(row + 1) * cols] for row in range(rows)]
         elif kind == "list":
             final = wrapped
         else:
@@ -747,6 +1140,9 @@ def latex(expr: _Any) -> str:
 
 
 def sstr(expr: _Any) -> str:
+    """SymPy-style plain text: powers use ``**`` (native ``str`` uses ``^``)."""
+    if isinstance(expr, (Expr, Matrix)):
+        return str(expr).replace("^", "**")
     return str(expr)
 
 
@@ -755,11 +1151,39 @@ def pprint(expr: _Any, **kwargs: _Any) -> None:
     print(sstr(expr))
 
 
+def init_printing(*args: _Any, **kwargs: _Any) -> None:
+    """No-op accepted for SymPy script compatibility (Jupyter uses ``_repr_latex_``)."""
+
+
+def log(x: _Any, base: _Any = None) -> _Any:
+    """``log(x)`` or ``log(x, base) == log(x) / log(base)``."""
+    if base is None:
+        return _core.log(x)
+    return _core.log(x) / _core.log(base)
+
+
+# ----------------------------------------------------------------------
+# Submodules and exceptions
+# ----------------------------------------------------------------------
+
+from .matrices import (  # noqa: E402  (re-exported after the core surface)
+    Matrix,
+    MatrixBase,
+    MutableDenseMatrix,
+    NonInvertibleMatrixError,
+)
+from .matrices.exceptions import PoleError, PolynomialError  # noqa: E402
+from .poly import Poly  # noqa: E402
+
+
 __all__ = [
     "Abs",
+    "AccumBounds",
     "Add",
+    "Basic",
     "Context",
     "Derivative",
+    "Dummy",
     "E",
     "Eq",
     "Expr",
@@ -771,9 +1195,17 @@ __all__ = [
     "Integral",
     "Limit",
     "Matrix",
+    "MatrixBase",
+    "Max",
     "Mul",
+    "MutableDenseMatrix",
     "N",
+    "NonInvertibleMatrixError",
+    "Number",
     "Parallel",
+    "PoleError",
+    "Poly",
+    "PolynomialError",
     "Pow",
     "Rational",
     "S",
@@ -782,15 +1214,19 @@ __all__ = [
     "SympifyError",
     "abs_",
     "apart",
+    "arg",
     "asin",
     "atan",
     "cancel",
     "collect",
+    "conjugate",
     "cos",
     "cosh",
     "cot",
+    "count_ops",
     "csc",
     "custom_fun",
+    "default_sort_key",
     "diag",
     "diff",
     "exp",
@@ -799,10 +1235,13 @@ __all__ = [
     "expand_parallel",
     "eye",
     "factor",
+    "factor_list",
     "false",
     "fold_parallel",
+    "fraction",
     "fu",
     "groebner",
+    "im",
     "init_printing",
     "integrate",
     "lambdify",
@@ -821,8 +1260,11 @@ __all__ = [
     "powdenest",
     "powsimp",
     "pprint",
+    "preorder_traversal",
     "radsimp",
+    "re",
     "refine",
+    "roots",
     "sec",
     "series",
     "simplify",
@@ -842,4 +1284,5 @@ __all__ = [
     "trigsimp",
     "true",
     "zeros",
+    "zoo",
 ]

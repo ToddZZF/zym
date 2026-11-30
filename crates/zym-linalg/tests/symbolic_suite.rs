@@ -379,22 +379,71 @@ fn symbolic_rectangular_edge_cases() {
     let zero_rows = SymMatrix::new(0, 3, Vec::new());
     let (r, pivots) = symbolic::rref(&a, &zero_rows);
     assert_eq!((r.rows, r.cols, pivots.len()), (0, 3, 0));
-    assert_eq!(
-        symbolic::solve(&a, &zero_rows, &[]),
-        Some(vec![ExprId::ZERO; 3])
-    );
+    // Strict solve requires a square, full-rank coefficient matrix; a 0x3
+    // system is underdetermined, so the general solver must not invent one
+    // particular solution.
+    assert_eq!(symbolic::solve(&a, &zero_rows, &[]), None);
+    let gj = symbolic::gauss_jordan_solve(&a, &zero_rows, &[]).unwrap();
+    assert_eq!((gj.solution.rows, gj.params.rows), (3, 3));
+    assert_eq!(gj.free_columns, vec![0, 1, 2]);
     assert_eq!(symbolic::nullspace(&a, &zero_rows).len(), 3);
 
     let zero_cols = SymMatrix::new(3, 0, Vec::new());
-    assert_eq!(
-        symbolic::solve(&a, &zero_cols, &[ExprId::ZERO; 3]),
-        Some(Vec::new())
-    );
+    assert_eq!(symbolic::solve(&a, &zero_cols, &[ExprId::ZERO; 3]), None);
     assert_eq!(
         symbolic::solve(&a, &zero_cols, &[ExprId::ONE, ExprId::ZERO, ExprId::ZERO]),
         None
     );
+    let gj = symbolic::gauss_jordan_solve(&a, &zero_cols, &[ExprId::ZERO; 3]).unwrap();
+    assert_eq!((gj.solution.rows, gj.params.rows), (0, 0));
     assert!(symbolic::nullspace(&a, &zero_cols).is_empty());
+}
+
+#[test]
+fn strict_solve_and_gauss_jordan_parametrises_free_columns() {
+    let a = Arena::new(4);
+    let one = int(&a, 1);
+    let two = int(&a, 2);
+    let singular = matrix(
+        &a,
+        2,
+        2,
+        &[&[one.clone(), one.clone()], &[one.clone(), one.clone()]],
+    );
+    // `x + y = 1` has infinitely many solutions: a full-rank solver must not
+    // return one arbitrary point.
+    assert_eq!(
+        symbolic::solve(&a, &singular, &[one.clone(), one.clone()]),
+        None
+    );
+    let gj = symbolic::gauss_jordan_solve(&a, &singular, &[one.clone(), one.clone()]).unwrap();
+    assert_eq!(gj.free_columns, vec![1]);
+    assert_eq!((gj.solution.rows, gj.solution.cols), (2, 1));
+    assert_eq!((gj.params.rows, gj.params.cols), (1, 1));
+    let tau = gj.params.get(0, 0);
+    assert_eq!(gj.solution.get(1, 0), tau);
+    assert_eq!(gj.solution.get(0, 0), sub(&a, one.clone(), tau));
+
+    assert_eq!(
+        symbolic::gauss_jordan_solve(&a, &singular, &[one, two]).unwrap_err(),
+        symbolic::GaussJordanError::Inconsistent
+    );
+
+    // A non-square strict solve is rejected even when consistent.
+    let wide = SymMatrix::new(1, 2, vec![one.clone(), one]);
+    assert_eq!(symbolic::solve(&a, &wide, &[int(&a, 1)]), None);
+}
+
+#[test]
+fn full_rank_symbolic_solve_is_accepted() {
+    let a = Arena::new(4);
+    let r1 = sym(&a, "R1");
+    let r2 = sym(&a, "R2");
+    let one = int(&a, 1);
+    let m = matrix(&a, 2, 2, &[&[r1.clone(), one.clone()], &[one.clone(), r2]]);
+    let sol = symbolic::solve(&a, &m, &[one.clone(), one]).unwrap();
+    assert_eq!(sol.len(), 2);
+    assert!(!sol.iter().any(|&v| v == ExprId::ZERO));
 }
 
 #[test]

@@ -1858,9 +1858,11 @@ dependencies = [
  "smallvec",
  "zym-calculus",
  "zym-core",
+ "zym-factor",
  "zym-groebner",
  "zym-jit",
  "zym-linalg",
+ "zym-poly",
  "zym-rules",
  "zym-syntax",
 ]

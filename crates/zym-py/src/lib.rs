@@ -45,6 +45,7 @@ mod context;
 mod error;
 mod expr;
 mod matrix;
+mod poly;
 
 use context::{Context, CtxState};
 use error::{expect_expr, from_groebner, type_err, value};
@@ -544,6 +545,13 @@ pub fn py_order(arg: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
     Ok(PyExpr::new(Arc::clone(&ctx), id))
 }
 
+/// Records the requested decimal precision of a `Float` leaf.
+#[pyfunction]
+#[pyo3(name = "_set_float_dps")]
+pub fn py_set_float_dps(expr: &PyExpr, dps: u32) {
+    expr.ctx.set_float_dps(expr.id, dps);
+}
+
 /// Rebuilds a constant leaf from its [`zym_core::ConstId`] (`Expr.func`).
 #[pyfunction]
 #[pyo3(name = "_const_from_id", signature = (cid, *args))]
@@ -558,9 +566,20 @@ pub fn py_const_from_id(cid: u16, args: &Bound<'_, PyTuple>) -> PyResult<PyExpr>
     ))
 }
 
+pyo3::create_exception!(
+    zym,
+    NonInvertibleMatrixError,
+    pyo3::exceptions::PyValueError,
+    "The matrix is singular or not of full rank."
+);
+
 #[pymodule]
 fn _zym(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    m.add(
+        "NonInvertibleMatrixError",
+        m.py().get_type::<NonInvertibleMatrixError>(),
+    )?;
     m.add_class::<PyExpr>()?;
     m.add_class::<Context>()?;
     m.add_class::<context::Assuming>()?;
@@ -605,6 +624,11 @@ fn _zym(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_eq, m)?)?;
     m.add_function(wrap_pyfunction!(py_custom_fun, m)?)?;
     m.add_function(wrap_pyfunction!(py_const_from_id, m)?)?;
+    m.add_function(wrap_pyfunction!(py_set_float_dps, m)?)?;
+    m.add_function(wrap_pyfunction!(poly::poly_all_coeffs, m)?)?;
+    m.add_function(wrap_pyfunction!(poly::poly_extract, m)?)?;
+    m.add_function(wrap_pyfunction!(poly::poly_nroots, m)?)?;
+    m.add_function(wrap_pyfunction!(poly::factor_list, m)?)?;
     m.add_function(wrap_pyfunction!(py_integral, m)?)?;
     m.add_function(wrap_pyfunction!(py_sum, m)?)?;
     m.add_function(wrap_pyfunction!(py_product, m)?)?;
@@ -623,6 +647,7 @@ fn _zym(m: &Bound<'_, PyModule>) -> PyResult<()> {
             ("oo", arena.infinity()),
             ("neg_oo", arena.neg_infinity()),
             ("nan", arena.nan()),
+            ("zoo", arena.zoo()),
         ];
         for (name, id) in consts {
             let obj = Bound::new(py, PyExpr::new(Arc::clone(&ctx), id))?;

@@ -185,6 +185,103 @@ fn poly_eval(c: &[(i128, i128)], x: (i128, i128)) -> Option<(i128, i128)> {
     Some(acc)
 }
 
+/// Coefficients `[c0, c1, c2]` of a degree-1/2 polynomial in `var` whose
+/// coefficients may be *symbolic* (degree is established by differentiation).
+///
+/// The Taylor reconstruction is cancelled back against `f`; that check keeps
+/// non-polynomial forms (`sqrt(x)`, `Abs(x)`, `sin(x)`) out even when their
+/// higher derivatives happen to be structurally zero.
+/// Cancels the Taylor reconstruction `c0 + c1*x + c2*x^2` back against `f`.
+fn taylor_matches(arena: &Arena, f: ExprId, var: SymbolId, coeffs: &[ExprId]) -> bool {
+    let x = arena.intern_sym(base_region(), var);
+    let mut terms = Vec::with_capacity(coeffs.len());
+    terms.push(coeffs[0]);
+    for (power, &coeff) in coeffs.iter().enumerate().skip(1) {
+        let factor = if power == 1 {
+            x
+        } else {
+            mk_pow(arena, x, arena.int(base_region(), power as i64))
+        };
+        terms.push(mk_mul(arena, &[coeff, factor]));
+    }
+    let reconstructed = mk_add(arena, &terms);
+    let residual = cancel(arena, mk_sub_expr(arena, f, reconstructed));
+    is_zero_value(arena, residual)
+}
+
+fn symbolic_low_degree_coeffs(arena: &Arena, f: ExprId, var: SymbolId) -> Option<Vec<ExprId>> {
+    let d1 = diff(arena, f, var);
+    if d1 == ExprId::ZERO {
+        return None;
+    }
+    let d2 = diff(arena, d1, var);
+    if d2 == ExprId::ZERO {
+        if is_zero_value(arena, d1) {
+            return None;
+        }
+        let c0 = subs(arena, f, &[(var, ExprId::ZERO)]);
+        let coeffs = vec![c0, d1];
+        if !taylor_matches(arena, f, var, &coeffs) {
+            return None;
+        }
+        return Some(coeffs);
+    }
+    if depends_on(arena, d2, var) {
+        return None;
+    }
+    let d3 = diff(arena, d2, var);
+    if d3 != ExprId::ZERO {
+        return None;
+    }
+    let two = arena.int(base_region(), 2);
+    let a = mk_div(arena, d2, two);
+    if is_zero_value(arena, a) {
+        return None;
+    }
+    let b = subs(arena, d1, &[(var, ExprId::ZERO)]);
+    let c = subs(arena, f, &[(var, ExprId::ZERO)]);
+    let coeffs = vec![c, b, a];
+    if !taylor_matches(arena, f, var, &coeffs) {
+        return None;
+    }
+    Some(coeffs)
+}
+
+/// Closed-form roots of `c0 + c1*x (+ c2*x^2) = 0` with symbolic coefficients.
+fn solve_symbolic_poly(arena: &Arena, coeffs: &[ExprId], out: &mut Vec<ExprId>) {
+    match coeffs {
+        [b, a] => {
+            if !is_zero_value(arena, *a) {
+                push_unique(arena, out, mk_div(arena, mk_neg(arena, *b), *a));
+            }
+        }
+        [c, b, a] => {
+            if is_zero_value(arena, *a) {
+                return;
+            }
+            let two = arena.int(base_region(), 2);
+            let four = arena.int(base_region(), 4);
+            let disc = mk_sub_expr(
+                arena,
+                mk_mul(arena, &[*b, *b]),
+                mk_mul(arena, &[four, *a, *c]),
+            );
+            let two_a = mk_mul(arena, &[two, *a]);
+            let neg_b = mk_neg(arena, *b);
+            if is_zero_value(arena, disc) {
+                push_unique(arena, out, mk_div(arena, neg_b, two_a));
+                return;
+            }
+            let sqrt_disc = mk_fun(arena, FunKind::Sqrt, disc);
+            let r1 = mk_div(arena, mk_add(arena, &[neg_b, sqrt_disc]), two_a);
+            let r2 = mk_div(arena, mk_sub_expr(arena, neg_b, sqrt_disc), two_a);
+            push_unique(arena, out, r1);
+            push_unique(arena, out, r2);
+        }
+        _ => {}
+    }
+}
+
 fn solve_poly(
     arena: &Arena,
     coeffs: &[(i128, i128)],
@@ -230,13 +327,14 @@ fn solve_poly(
             };
             let sqrt_disc = if disc.0 == 0 {
                 expr_rat(arena, (0, 1))
-            } else if disc.0 > 0 {
-                match crate::engine::exact_sqrt_rational(disc.0, disc.1) {
-                    Some(sq) => expr_rat(arena, sq),
-                    None => mk_pow(arena, expr_rat(arena, disc), arena.rat(base_region(), 1, 2)),
-                }
+            } else if let Some(sq) = crate::engine::exact_sqrt_rational(disc.0, disc.1) {
+                expr_rat(arena, sq)
             } else {
-                mk_pow(arena, expr_rat(arena, disc), arena.rat(base_region(), 1, 2))
+                // Use the first-class `sqrt` node: canonical folding then turns
+                // `sqrt(-1)` into `I` and `sqrt(-4)` into `2*I`, so a negative
+                // discriminant yields exact imaginary roots instead of an
+                // unevaluated `(-4)^(1/2)`.
+                mk_fun(arena, FunKind::Sqrt, expr_rat(arena, disc))
             };
             let neg_b = expr_rat(arena, (-b.0, b.1));
             let two_a = expr_rat(arena, r_mul((2, 1), a).unwrap_or((0, 1)));
@@ -526,6 +624,15 @@ fn solve_expr_inner(arena: &Arena, eq: ExprId, var: SymbolId, depth: u8) -> Vec<
     // 3. Univariate polynomial extraction.
     if let Some(coeffs) = univariate_coeffs(arena, f, var) {
         solve_poly(arena, &coeffs, var, depth, &mut out);
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    // 3b. Symbolic-coefficient linear/quadratic closed forms. The rational
+    // extractor above only sees numeric coefficients, so `a*x^2+b*x+c` used to
+    // fall through to `[]`.
+    if let Some(coeffs) = symbolic_low_degree_coeffs(arena, f, var) {
+        solve_symbolic_poly(arena, &coeffs, &mut out);
         if !out.is_empty() {
             return out;
         }
@@ -1006,6 +1113,50 @@ mod tests {
                 arena.int(RegionKind::Base, 3)
             ]
         );
+    }
+
+    #[test]
+    fn symbolic_quadratic_roots() {
+        let arena = Arena::new(4);
+        let b = RegionKind::Base;
+        let xs = x(&arena);
+        let var = arena.symbol("x");
+        let a = arena.intern_sym(b, arena.symbol("a"));
+        let bb = arena.intern_sym(b, arena.symbol("bb"));
+        let c = arena.intern_sym(b, arena.symbol("cc"));
+
+        // x^2 + bb*x + cc = 0 (symbolic coefficients, monic).
+        let eq = mk_add(
+            &arena,
+            &[
+                mk_pow(&arena, xs, arena.int(b, 2)),
+                mk_mul(&arena, &[bb, xs]),
+                c,
+            ],
+        );
+        let roots = solve_expr(&arena, eq, var);
+        assert_eq!(roots.len(), 2, "symbolic quadratic must yield two roots");
+        for root in &roots {
+            assert!(depends_on(&arena, *root, var) == false);
+        }
+
+        // a*x^2 + bb*x + cc = 0 (general symbolic leading coefficient).
+        let eq2 = mk_add(
+            &arena,
+            &[
+                mk_mul(&arena, &[a, mk_pow(&arena, xs, arena.int(b, 2))]),
+                mk_mul(&arena, &[bb, xs]),
+                c,
+            ],
+        );
+        assert_eq!(solve_expr(&arena, eq2, var).len(), 2);
+
+        // a*x + bb = 0 -> -bb/a.
+        let lin = mk_add(&arena, &[mk_mul(&arena, &[a, xs]), bb]);
+        let linear_roots = solve_expr(&arena, lin, var);
+        assert_eq!(linear_roots.len(), 1);
+        let expected = mk_div(&arena, mk_neg(&arena, bb), a);
+        assert_eq!(linear_roots[0], expected);
     }
 
     #[test]

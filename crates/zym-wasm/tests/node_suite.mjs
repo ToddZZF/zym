@@ -134,7 +134,8 @@ check(ctx.parallel([R1, R2, C]).toString().length > 0, "ctx.parallel()");
 
 // Substitution borrows both arrays' elements.
 const sub = zym.parse("x^2 + y").subs([zym.symbols("x y")[0]], [two]);
-check(sub.toString().includes("2"), "subs() substitutes");
+// Constant folding now evaluates 2^2 at substitution time.
+check(sub.toString() === "y + 4", `subs() substitutes and folds (${sub})`);
 
 // Explicit parse flags and cross-context import.
 check(zym.parse("2 x", false, true).toString().includes("2"), "implicit multiplication on");

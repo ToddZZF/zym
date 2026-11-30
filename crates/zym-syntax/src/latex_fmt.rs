@@ -489,6 +489,7 @@ fn write_const(ctx: &Ctx<'_>, id: ConstId, out: &mut String) {
     match id {
         ConstId::Pi => out.push_str("\\pi"),
         ConstId::Infinity => out.push_str("\\infty"),
+        ConstId::Zoo => out.push_str("\\tilde{\\infty}"),
         ConstId::E => {
             if ctx.cfg.e_as_constant {
                 out.push('e');

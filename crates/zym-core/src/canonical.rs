@@ -16,7 +16,7 @@ use smallvec::SmallVec;
 use crate::arena::{Arena, RegionKind};
 use crate::coeff::Coeff8;
 use crate::node::{
-    is_custom_fun_flags, ConstId, ExprId, ExtKind, ExtNode, NodeFlags, Op, RelOp, SetOp,
+    is_custom_fun_flags, ConstId, ExprId, ExtKind, ExtNode, FunKind, NodeFlags, Op, RelOp, SetOp,
     MAX_FLAT_ARITY,
 };
 use crate::symbol::{FunctionId, SymbolId};
@@ -28,6 +28,61 @@ type IdBuf = SmallVec<[ExprId; 64]>;
 enum NumericValue {
     Exact(Coeff8),
     Float(f64),
+}
+
+/// Normalizes an exact rational with a positive denominator.
+fn rat_normalize(num: i128, den: i128) -> Option<(i128, i128)> {
+    if den == 0 {
+        return None;
+    }
+    let (mut num, mut den) = if den < 0 { (-num, -den) } else { (num, den) };
+    if num == 0 {
+        return Some((0, 1));
+    }
+    let (mut a, mut b) = (num.unsigned_abs(), den.unsigned_abs());
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    let g = a.max(1);
+    num /= g as i128;
+    den /= g as i128;
+    Some((num, den))
+}
+
+fn rat_add(a: (i128, i128), b: (i128, i128)) -> Option<(i128, i128)> {
+    let num = a.0.checked_mul(b.1)?.checked_add(b.0.checked_mul(a.1)?)?;
+    let den = a.1.checked_mul(b.1)?;
+    rat_normalize(num, den)
+}
+
+fn rat_mul(a: (i128, i128), b: (i128, i128)) -> Option<(i128, i128)> {
+    rat_normalize(a.0.checked_mul(b.0)?, a.1.checked_mul(b.1)?)
+}
+
+fn rat_neg(a: (i128, i128)) -> (i128, i128) {
+    (-a.0, a.1)
+}
+
+/// Integer square root for a non-negative `u128` (Newton's method).
+fn isqrt_u128(v: u128) -> Option<u128> {
+    if v == 0 {
+        return Some(0);
+    }
+    let mut x = 1u128 << ((128 - v.leading_zeros()).div_ceil(2));
+    loop {
+        let y = (x + v / x) / 2;
+        if y >= x {
+            break;
+        }
+        x = y;
+    }
+    if x.checked_mul(x) == Some(v) {
+        Some(x)
+    } else {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -199,7 +254,7 @@ impl ParaBody<'_> {
 
 impl Arena {
     #[inline]
-    fn const_coeff(&self, id: ExprId) -> Option<Coeff8> {
+    pub fn const_coeff(&self, id: ExprId) -> Option<Coeff8> {
         self.coeff_of(id)
     }
 
@@ -270,6 +325,191 @@ impl Arena {
             };
         }
         Some(self.float(kind, acc))
+    }
+
+    /// Exact `(numerator, denominator)` of a coefficient that fits in `i128`.
+    #[inline]
+    fn coeff_ratio_i128(&self, kind: RegionKind, c: Coeff8) -> Option<(i128, i128)> {
+        if let Some(v) = c.as_small_int() {
+            return Some((v as i128, 1));
+        }
+        if let Some((n, d)) = c.as_small_rat() {
+            return Some((n as i128, d as i128));
+        }
+        let v = c.to_bigval(self.big_for(kind));
+        Some((i128::try_from(&v.num).ok()?, i128::try_from(&v.den).ok()?))
+    }
+
+    /// Exact real/imaginary parts of a concrete complex expression, as
+    /// `((re_num, re_den), (im_num, im_den))` in lowest terms.
+    ///
+    /// Recognizes rational leaves, `I`, products of those, and sums thereof.
+    /// Anything else (symbols, transcendental constants, functions) returns
+    /// `None`, so callers never "prove" a value they do not know.
+    fn exact_complex_parts(&self, id: ExprId) -> Option<((i128, i128), (i128, i128))> {
+        let kind = self.kind_of(id);
+        if let Some(c) = self.const_coeff(id) {
+            return Some((self.coeff_ratio_i128(kind, c)?, (0, 1)));
+        }
+        if self.const_id(id) == Some(ConstId::I) {
+            return Some(((0, 1), (1, 1)));
+        }
+        match self.op(id) {
+            Op::Add => {
+                let mut acc = ((0i128, 1i128), (0i128, 1i128));
+                for &c in self.children_of(id) {
+                    let part = self.exact_complex_parts(c)?;
+                    acc = (rat_add(acc.0, part.0)?, rat_add(acc.1, part.1)?);
+                }
+                Some(acc)
+            }
+            Op::Mul => {
+                let mut acc = ((1i128, 1i128), (0i128, 1i128));
+                for &c in self.children_of(id) {
+                    let part = self.exact_complex_parts(c)?;
+                    let (ar, ai) = acc;
+                    let (br, bi) = part;
+                    acc = (
+                        rat_add(rat_mul(ar, br)?, rat_neg(rat_mul(ai, bi)?))?,
+                        rat_add(rat_mul(ar, bi)?, rat_mul(ai, br)?)?,
+                    );
+                }
+                Some(acc)
+            }
+            _ => None,
+        }
+    }
+
+    /// Exact `sqrt` folding: `sqrt(4) -> 2`, `sqrt(1/4) -> 1/2`,
+    /// `sqrt(-1) -> I`, `sqrt(-9/4) -> 3*I/2`.
+    fn fold_sqrt(&self, kind: RegionKind, arg: ExprId) -> Option<ExprId> {
+        let c = self.const_coeff(arg)?;
+        let (n, d) = self.coeff_ratio_i128(kind, c)?;
+        if n == 0 {
+            return Some(ExprId::ZERO);
+        }
+        let negative = n < 0;
+        let sn = i128::try_from(isqrt_u128(n.unsigned_abs())?).ok()?;
+        let sd = i128::try_from(isqrt_u128(d.unsigned_abs())?).ok()?;
+        if sd == 0 {
+            return None;
+        }
+        let coeff = Coeff8::from_rat_i128(sn, sd, self.big_for(kind))?;
+        if !negative {
+            return Some(self.intern_int(kind, coeff));
+        }
+        let i = self.const_in(kind, ConstId::I);
+        if sn == 1 && sd == 1 {
+            return Some(i);
+        }
+        let c = self.intern_int(kind, coeff);
+        Some(self.mul(kind, &[c, i]))
+    }
+
+    /// Exact `Abs` folding for concrete real/complex values:
+    /// `Abs(-3) -> 3`, `Abs(-2/5) -> 2/5`, `Abs(3 + 4*I) -> 5`.
+    fn fold_abs(&self, kind: RegionKind, arg: ExprId) -> Option<ExprId> {
+        if let Some(v) = self.float_value(arg) {
+            return Some(self.float(kind, v.abs()));
+        }
+        let ((rn, rd), (im_n, im_d)) = self.exact_complex_parts(arg)?;
+        if im_n == 0 {
+            let coeff = Coeff8::from_rat_i128(rn.abs(), rd, self.big_for(kind))?;
+            return Some(self.intern_int(kind, coeff));
+        }
+        let re2 = rat_mul((rn, rd), (rn, rd))?;
+        let im2 = rat_mul((im_n, im_d), (im_n, im_d))?;
+        let sum = rat_add(re2, im2)?;
+        if sum.0 <= 0 {
+            return Some(ExprId::ZERO);
+        }
+        let sn = i128::try_from(isqrt_u128(sum.0 as u128)?).ok()?;
+        let sd = i128::try_from(isqrt_u128(sum.1 as u128)?).ok()?;
+        let coeff = Coeff8::from_rat_i128(sn, sd, self.big_for(kind))?;
+        Some(self.intern_int(kind, coeff))
+    }
+
+    /// Folds a builtin function whose argument is an exact numeric value.
+    fn fold_builtin_fun(&self, kind: RegionKind, f: FunKind, args: &[ExprId]) -> Option<ExprId> {
+        if args.len() != 1 {
+            return None;
+        }
+        match f {
+            FunKind::Sqrt => self.fold_sqrt(kind, args[0]),
+            FunKind::Abs => self.fold_abs(kind, args[0]),
+            _ => None,
+        }
+    }
+
+    /// Folds `base^exp` when both are exact numeric leaves and the result fits
+    /// in `i128`. `checked_pow` bounds the work, so `2^1000000` is refused
+    /// instead of materialising a million-bit integer.
+    fn fold_exact_pow(&self, kind: RegionKind, base: ExprId, exp: ExprId) -> Option<ExprId> {
+        let bc = self.const_coeff(base)?;
+        let ec = self.const_coeff(exp)?;
+        let e = self.coeff_to_i64(kind, ec)?;
+        if e == 0 || e == 1 {
+            return None;
+        }
+        let (bn, bd) = self.coeff_ratio_i128(kind, bc)?;
+        let magnitude = e.unsigned_abs();
+        if magnitude > 1_000_000 {
+            return None;
+        }
+        let e32 = u32::try_from(magnitude).ok()?;
+        let (num, den) = if e > 0 {
+            (bn.checked_pow(e32)?, bd.checked_pow(e32)?)
+        } else {
+            if bn == 0 {
+                return None;
+            }
+            (bd.checked_pow(e32)?, bn.checked_pow(e32)?)
+        };
+        if den == 0 {
+            return None;
+        }
+        let coeff = Coeff8::from_rat_i128(num, den, self.big_for(kind))?;
+        Some(self.intern_int(kind, coeff))
+    }
+
+    /// Sign of a term that is a determinate non-finite infinity, i.e. a bare
+    /// `oo`/`-oo` or a product of those with a non-zero *exact* coefficient.
+    /// Symbolic products (`x*oo`) are deliberately left untouched.
+    fn mul_infinity_sign(&self, id: ExprId) -> Option<i8> {
+        if self.op(id) != Op::Mul {
+            return None;
+        }
+        let ch = self.children_of(id);
+        let kind = self.kind_of(id);
+        let has_coeff = self.node(id).flags & NodeFlags::HAS_COEFF != 0;
+        let mut sign: i8 = 1;
+        let mut start = 0;
+        if has_coeff {
+            let c = self.coeff_of(ch[0])?;
+            if self.coeff_is_zero(kind, c) {
+                return None;
+            }
+            if self.coeff_is_negative(kind, c) {
+                sign = -1;
+            }
+            start = 1;
+        }
+        let mut found = false;
+        for &c in &ch[start..] {
+            match self.const_id(c) {
+                Some(ConstId::Infinity) => found = true,
+                Some(ConstId::NegInfinity) => {
+                    found = true;
+                    sign = -sign;
+                }
+                _ => return None,
+            }
+        }
+        if found {
+            Some(sign)
+        } else {
+            None
+        }
     }
 
     fn intern_expr_int(&self, kind: RegionKind, v: i128) -> ExprId {
@@ -836,6 +1076,51 @@ impl Arena {
         }
         with_ids(|flat| {
             self.flatten_into(Op::Add, args, flat);
+            // Non-finite constants are absorbing, not ordinary terms: `oo - oo`
+            // is NaN (IEEE/SymPy semantics), `oo + x` stays `oo` for any finite
+            // `x`, and NaN absorbs everything. Handling this before term
+            // merging is essential because `-oo` is otherwise exactly the
+            // like-term `(-1)*oo` and would incorrectly cancel to zero.
+            if self
+                .has_non_finite
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                let mut has_nan = false;
+                let mut pos_inf = false;
+                let mut neg_inf = false;
+                let mut zoos = 0usize;
+                for &id in flat.iter() {
+                    match self.const_id(id) {
+                        Some(ConstId::NaN) => has_nan = true,
+                        Some(ConstId::Zoo) => zoos += 1,
+                        Some(ConstId::Infinity) => pos_inf = true,
+                        Some(ConstId::NegInfinity) => neg_inf = true,
+                        _ => {
+                            if let Some(sign) = self.mul_infinity_sign(id) {
+                                if sign > 0 {
+                                    pos_inf = true;
+                                } else {
+                                    neg_inf = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                // `zoo + zoo`, `zoo + oo` and `oo - oo` are all undefined.
+                if has_nan || (pos_inf && neg_inf) || (zoos > 0 && (pos_inf || neg_inf || zoos > 1))
+                {
+                    return self.const_in(kind, ConstId::NaN);
+                }
+                if zoos == 1 {
+                    return self.const_in(kind, ConstId::Zoo);
+                }
+                if pos_inf {
+                    return self.const_in(kind, ConstId::Infinity);
+                }
+                if neg_inf {
+                    return self.const_in(kind, ConstId::NegInfinity);
+                }
+            }
             with_keys(|keys| {
                 for &id in flat.iter() {
                     keys.push(self.term_key(kind, id));
@@ -908,6 +1193,18 @@ impl Arena {
         if self.op(term) == Op::Add {
             return None;
         }
+        // A non-finite term is absorbing (`zoo + 1 == zoo`, `oo + 1 == oo`),
+        // so it must go through the general scanner instead of this fast path.
+        if self
+            .has_non_finite
+            .load(std::sync::atomic::Ordering::Relaxed)
+            && (matches!(
+                self.const_id(term),
+                Some(ConstId::Infinity | ConstId::NegInfinity | ConstId::NaN | ConstId::Zoo)
+            ) || self.mul_infinity_sign(term).is_some())
+        {
+            return None;
+        }
         let out = [c, term];
         Some(self.intern_node(
             kind,
@@ -936,6 +1233,40 @@ impl Arena {
         }
         with_ids(|flat| {
             self.flatten_into(Op::Mul, args, flat);
+            // Classify non-numeric factors before folding the coefficient:
+            // `0 * oo` is NaN (not 0), while `2 * oo` is a determinate
+            // infinity. Symbolic factors keep the product unevaluated.
+            let mut inf_sign: Option<i8> = None;
+            let mut extra_nonconst = false;
+            let mut has_zoo = false;
+            if self
+                .has_non_finite
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                for &id in flat.iter() {
+                    if self.const_coeff(id).is_some() {
+                        continue;
+                    }
+                    match self.const_id(id) {
+                        Some(ConstId::NaN) => return self.const_in(kind, ConstId::NaN),
+                        Some(ConstId::Zoo) => has_zoo = true,
+                        Some(ConstId::Infinity) => {
+                            inf_sign = Some(inf_sign.unwrap_or(1));
+                        }
+                        Some(ConstId::NegInfinity) => {
+                            inf_sign = Some(-inf_sign.unwrap_or(1));
+                        }
+                        _ => extra_nonconst = true,
+                    }
+                }
+            }
+            let zero_is_nan = |arena: &Arena| -> ExprId {
+                if inf_sign.is_some() || has_zoo {
+                    arena.const_in(kind, ConstId::NaN)
+                } else {
+                    ExprId::ZERO
+                }
+            };
             let mut coeff = Coeff8::ONE;
             let mut has_non_const = false;
             for &id in flat.iter() {
@@ -943,7 +1274,7 @@ impl Arena {
                     Some(c) => {
                         coeff = self.coeff_mul(kind, coeff, c);
                         if self.coeff_is_zero(kind, coeff) {
-                            return ExprId::ZERO;
+                            return zero_is_nan(self);
                         }
                     }
                     None => has_non_const = true,
@@ -953,13 +1284,70 @@ impl Arena {
                 return self.intern_int(kind, coeff);
             }
             if self.coeff_is_zero(kind, coeff) {
-                return ExprId::ZERO;
+                return zero_is_nan(self);
             }
+            if has_zoo && !extra_nonconst {
+                // `zoo * finite_nonzero`, `zoo * oo`, `zoo * zoo` are all zoo.
+                return self.const_in(kind, ConstId::Zoo);
+            }
+            if let Some(sign) = inf_sign {
+                if !extra_nonconst {
+                    let sign = if self.coeff_is_negative(kind, coeff) {
+                        -sign
+                    } else {
+                        sign
+                    };
+                    return self.const_in(
+                        kind,
+                        if sign > 0 {
+                            ConstId::Infinity
+                        } else {
+                            ConstId::NegInfinity
+                        },
+                    );
+                }
+            }
+
+            // With symbolic factors present, still absorb the numeric
+            // coefficient into a single infinity constant. Otherwise
+            // `9*oo*pi` (one n-ary call) and `(9*oo)*pi` (left-to-right) would
+            // produce different canonical forms and break round-tripping.
+            let folded_infinity: Option<ExprId> = if extra_nonconst {
+                if has_zoo {
+                    Some(self.const_in(kind, ConstId::Zoo))
+                } else {
+                    inf_sign.map(|sign| {
+                        let sign = if self.coeff_is_negative(kind, coeff) {
+                            -sign
+                        } else {
+                            sign
+                        };
+                        self.const_in(
+                            kind,
+                            if sign > 0 {
+                                ConstId::Infinity
+                            } else {
+                                ConstId::NegInfinity
+                            },
+                        )
+                    })
+                }
+            } else {
+                None
+            };
 
             with_factors(|factors| {
                 factors.clear();
                 for &id in flat.iter() {
                     if self.const_coeff(id).is_some() {
+                        continue;
+                    }
+                    if folded_infinity.is_some()
+                        && matches!(
+                            self.const_id(id),
+                            Some(ConstId::Infinity | ConstId::NegInfinity | ConstId::Zoo)
+                        )
+                    {
                         continue;
                     }
                     factors.push(self.factor_key(kind, id));
@@ -1004,6 +1392,21 @@ impl Arena {
                             }
                         }
                         i = j;
+                    }
+                    if let Some(infinity) = folded_infinity {
+                        if merged.is_empty() {
+                            return infinity;
+                        }
+                        let mut children: IdBuf = IdBuf::new();
+                        children.push(infinity);
+                        children.extend_from_slice(merged);
+                        self.sort_ids_canonical(&mut children);
+                        return self.intern_node(
+                            kind,
+                            Op::Mul,
+                            NodeFlags::COMMUTATIVE | NodeFlags::EXACT,
+                            &children,
+                        );
                     }
                     if merged.is_empty() {
                         return self.intern_int(kind, coeff);
@@ -1319,6 +1722,43 @@ impl Arena {
             if self.coeff_is_one(kind, ec) {
                 return base;
             }
+            // Extended-real powers: `oo^k = oo` (k > 0), `oo^k = 0` (k < 0),
+            // `(-oo)^(2m) = oo`, `(-oo)^(2m+1) = -oo`. A non-integer exponent
+            // of `-oo` is genuinely complex, so it stays symbolic.
+            match self.const_id(base) {
+                Some(ConstId::Zoo) => {
+                    if self.coeff_is_positive(kind, ec) {
+                        return base;
+                    }
+                    if self.coeff_is_negative(kind, ec) {
+                        return ExprId::ZERO;
+                    }
+                }
+                Some(ConstId::Infinity) => {
+                    if self.coeff_is_positive(kind, ec) {
+                        return base;
+                    }
+                    if self.coeff_is_negative(kind, ec) {
+                        return ExprId::ZERO;
+                    }
+                }
+                Some(ConstId::NegInfinity) => {
+                    if self.coeff_is_negative(kind, ec) {
+                        return ExprId::ZERO;
+                    }
+                    if self.coeff_is_positive(kind, ec) {
+                        if let Some(k) = self.coeff_to_i64(kind, ec) {
+                            return if k.rem_euclid(2) == 0 {
+                                self.const_in(kind, ConstId::Infinity)
+                            } else {
+                                self.const_in(kind, ConstId::NegInfinity)
+                            };
+                        }
+                        break;
+                    }
+                }
+                _ => {}
+            }
             // Exact powers of the imaginary unit: I^(4k+r) -> I^r, with
             // Euclidean reduction so negative exponents fold correctly
             // (I^-1 = -I).
@@ -1359,6 +1799,13 @@ impl Arena {
             break;
         }
 
+        // Exact numeric powers (`3^2`, `2^-1`, `(2/3)^-2`) are values, not
+        // expression trees: fold them so substitution and construction agree
+        // with ordinary arithmetic.
+        if let Some(out) = self.fold_exact_pow(kind, base, exp) {
+            return out;
+        }
+
         let small_int_exp = {
             match self.const_coeff(exp) {
                 Some(c) => self.coeff_to_i64(kind, c).is_some(),
@@ -1376,7 +1823,12 @@ impl Arena {
     /// or a custom function symbol via [`FunctionId`].
     pub fn fun<F: Into<FunctionId>>(&self, kind: RegionKind, f: F, args: &[ExprId]) -> ExprId {
         match f.into() {
-            FunctionId::Builtin(builtin) => self.intern_fun(kind, builtin, args),
+            FunctionId::Builtin(builtin) => {
+                if let Some(out) = self.fold_builtin_fun(kind, builtin, args) {
+                    return out;
+                }
+                self.intern_fun(kind, builtin, args)
+            }
             FunctionId::Custom(sym) => self.intern_custom_fun(kind, sym, args),
         }
     }
@@ -1434,6 +1886,20 @@ impl Arena {
                 if let Some(v) = self.float_value(x) {
                     return self.float(kind, -v);
                 }
+                // `-oo` is the distinct extended-real value, not `(-1)*oo`;
+                // keeping it as a constant makes `oo - oo -> nan` decidable
+                // without pretending infinities are invertible terms.
+                match self.const_id(x) {
+                    Some(ConstId::Infinity) => {
+                        return self.const_in(kind, ConstId::NegInfinity);
+                    }
+                    Some(ConstId::NegInfinity) => {
+                        return self.const_in(kind, ConstId::Infinity);
+                    }
+                    Some(ConstId::NaN) => return self.const_in(kind, ConstId::NaN),
+                    Some(ConstId::Zoo) => return self.const_in(kind, ConstId::Zoo),
+                    _ => {}
+                }
                 let minus_one = self.intern_expr_int(kind, -1);
                 self.intern_node(
                     kind,
@@ -1477,10 +1943,17 @@ impl Arena {
 
     /// Mathematical constant leaf in `region`.
     pub fn const_in(&self, region: RegionKind, id: ConstId) -> ExprId {
-        if matches!(id, ConstId::Infinity | ConstId::NegInfinity | ConstId::NaN) {
+        if matches!(
+            id,
+            ConstId::Infinity | ConstId::NegInfinity | ConstId::NaN | ConstId::Zoo
+        ) {
             // Non-finite constants participate in numeric folding like Float
-            // leaves (`oo + 1`, `0 * oo = nan`).
+            // leaves (`oo + 1`, `0 * oo = nan`). The second flag gates the
+            // infinity scan in `Add`/`Mul`, so arenas without infinities pay
+            // only one relaxed load.
             self.has_float
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.has_non_finite
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         }
         self.intern_ext(region, ExtNode::new(ExtKind::Const, id as u16, 0, 0), &[])
@@ -1520,6 +1993,11 @@ impl Arena {
 
     pub fn golden_ratio(&self) -> ExprId {
         self.const_in(RegionKind::Base, ConstId::GoldenRatio)
+    }
+
+    /// `zoo`: complex infinity (`1/0` in the projective sense).
+    pub fn zoo(&self) -> ExprId {
+        self.const_in(RegionKind::Base, ConstId::Zoo)
     }
 
     /// Canonical `f64` leaf. `-0.0` normalizes to `0.0`, every NaN payload to
@@ -1727,6 +2205,99 @@ mod fast_path_tests {
             assert_eq!(fast, general, "neg diverged for {:?}", arena.op(e));
             assert!(arena.is_canonical(fast));
         }
+    }
+
+    #[test]
+    fn infinity_arithmetic_matches_extended_reals() {
+        let (arena, x, _y) = setup();
+        let b = RegionKind::Base;
+        let oo = arena.infinity();
+        let n_oo = arena.neg_infinity();
+        let nan = arena.nan();
+
+        assert_eq!(arena.add(b, &[oo, n_oo]), nan);
+        assert_eq!(arena.sub(b, oo, oo), nan);
+        assert_eq!(arena.add(b, &[oo, oo]), oo);
+        assert_eq!(arena.sub(b, n_oo, oo), n_oo);
+        assert_eq!(arena.sub(b, oo, x), oo);
+        assert_eq!(arena.add(b, &[x, oo]), oo);
+        assert_eq!(arena.mul(b, &[arena.int(b, 0), oo]), nan);
+        assert_eq!(arena.mul(b, &[arena.int(b, 2), oo]), oo);
+        assert_eq!(arena.mul(b, &[arena.int(b, -2), oo]), n_oo);
+        assert_eq!(arena.neg(b, oo), n_oo);
+        assert_eq!(arena.neg(b, n_oo), oo);
+
+        // `oo / oo` is NaN, not 1: `oo^-1` folds to 0 and `oo * 0` is NaN.
+        let inv = arena.pow(b, oo, arena.int(b, -1));
+        assert_eq!(inv, ExprId::ZERO);
+        assert_eq!(arena.mul(b, &[oo, inv]), nan);
+        assert_eq!(arena.pow(b, oo, arena.int(b, 2)), oo);
+        assert_eq!(arena.pow(b, n_oo, arena.int(b, 3)), n_oo);
+        assert_eq!(arena.pow(b, n_oo, arena.int(b, 2)), oo);
+    }
+
+    #[test]
+    fn exact_construction_folds_values() {
+        let (arena, _, _) = setup();
+        let b = RegionKind::Base;
+        let i = arena.const_in(b, ConstId::I);
+
+        // Exact small integer/rational powers.
+        assert_eq!(
+            arena.pow(b, arena.int(b, 3), arena.int(b, 2)),
+            arena.int(b, 9)
+        );
+        assert_eq!(
+            arena.pow(b, arena.int(b, 2), arena.int(b, -1)),
+            arena.rat(b, 1, 2)
+        );
+        assert_eq!(
+            arena.pow(b, arena.rat(b, 2, 3), arena.int(b, -2)),
+            arena.rat(b, 9, 4)
+        );
+        assert_eq!(
+            arena.pow(b, arena.int(b, -2), arena.int(b, 3)),
+            arena.int(b, -8)
+        );
+        // A huge exponent is refused rather than materialised.
+        let huge = arena.pow(b, arena.int(b, 2), arena.int(b, 1_000_000));
+        assert_eq!(arena.op(huge), Op::Pow);
+        assert!(arena.is_canonical(huge));
+
+        // Exact Abs values.
+        assert_eq!(
+            arena.fun(b, FunKind::Abs, &[arena.int(b, -3)]),
+            arena.int(b, 3)
+        );
+        assert_eq!(
+            arena.fun(b, FunKind::Abs, &[arena.rat(b, -2, 5)]),
+            arena.rat(b, 2, 5)
+        );
+        assert_eq!(arena.fun(b, FunKind::Abs, &[ExprId::ZERO]), ExprId::ZERO);
+        let three_plus_four_i =
+            arena.add(b, &[arena.int(b, 3), arena.mul(b, &[arena.int(b, 4), i])]);
+        assert_eq!(
+            arena.fun(b, FunKind::Abs, &[three_plus_four_i]),
+            arena.int(b, 5)
+        );
+        assert_eq!(arena.fun(b, FunKind::Abs, &[i]), arena.int(b, 1));
+
+        // Exact square roots.
+        assert_eq!(
+            arena.fun(b, FunKind::Sqrt, &[arena.int(b, 4)]),
+            arena.int(b, 2)
+        );
+        assert_eq!(
+            arena.fun(b, FunKind::Sqrt, &[arena.rat(b, 1, 4)]),
+            arena.rat(b, 1, 2)
+        );
+        assert_eq!(arena.fun(b, FunKind::Sqrt, &[arena.int(b, -1)]), i);
+        assert_eq!(
+            arena.fun(b, FunKind::Sqrt, &[arena.int(b, -4)]),
+            arena.mul(b, &[arena.int(b, 2), i])
+        );
+        let sqrt_two = arena.fun(b, FunKind::Sqrt, &[arena.int(b, 2)]);
+        assert_eq!(arena.op(sqrt_two), Op::Fun);
     }
 
     #[test]

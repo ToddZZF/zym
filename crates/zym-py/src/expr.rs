@@ -201,6 +201,223 @@ fn div_expr(arena: &Arena, a: ExprId, b: ExprId) -> ExprId {
     arena.mul(RegionKind::Base, &[a, inv])
 }
 
+/// Exact structural replacement over a DAG, applied bottom-up once per node.
+pub(crate) fn xreplace_dag(arena: &Arena, root: ExprId, pairs: &[(ExprId, ExprId)]) -> ExprId {
+    let mut map: std::collections::HashMap<ExprId, ExprId> = std::collections::HashMap::new();
+    for &(from, to) in pairs {
+        map.insert(from, to);
+    }
+    let mut memo: std::collections::HashMap<ExprId, ExprId> = std::collections::HashMap::new();
+    let mut stack: Vec<(ExprId, usize)> = vec![(root, 0)];
+    while let Some(&(id, next)) = stack.last() {
+        if let Some(&replacement) = map.get(&id) {
+            memo.insert(id, replacement);
+            stack.pop();
+            continue;
+        }
+        let children = arena.children_of(id);
+        if next < children.len() {
+            let child = children[next];
+            stack.last_mut().expect("non-empty").1 += 1;
+            if child != id && !memo.contains_key(&child) {
+                stack.push((child, 0));
+            }
+            continue;
+        }
+        stack.pop();
+        if arena.node(id).is_leaf() {
+            memo.insert(id, id);
+            continue;
+        }
+        let mut changed = false;
+        let mut updated = Vec::with_capacity(children.len());
+        for &child in children {
+            let replacement = memo.get(&child).copied().unwrap_or(child);
+            changed |= replacement != child;
+            updated.push(replacement);
+        }
+        let out = if changed {
+            zym_rules::rebuild_node(arena, RegionKind::Base, id, &updated)
+        } else {
+            id
+        };
+        memo.insert(id, out);
+    }
+    memo.get(&root).copied().unwrap_or(root)
+}
+
+/// Node-kind test used by `Expr.has(TypeName)`.
+fn node_matches_kind(arena: &Arena, id: ExprId, kind: &str) -> bool {
+    match kind {
+        "Add" => arena.op(id) == Op::Add,
+        "Mul" => arena.op(id) == Op::Mul,
+        "Pow" => arena.op(id) == Op::Pow,
+        "Symbol" => arena.op(id) == Op::Sym,
+        "Integer" => arena.op(id) == Op::Int,
+        "Rational" => matches!(arena.op(id), Op::Int | Op::Rat),
+        "Float" => arena
+            .ext_of(id)
+            .map(|ext| ext.kind == ExtKind::Float)
+            .unwrap_or(false),
+        "Number" => {
+            matches!(arena.op(id), Op::Zero | Op::Int | Op::Rat)
+                || arena
+                    .ext_of(id)
+                    .map(|ext| ext.kind == ExtKind::Float)
+                    .unwrap_or(false)
+        }
+        "Function" => arena.op(id) == Op::Fun,
+        name => arena
+            .fun_kind(id)
+            .map(|k| fun_kind_name(k) == name)
+            .unwrap_or(false),
+    }
+}
+
+/// Conservative tri-state `is_real`.
+fn infer_real(arena: &Arena, id: ExprId) -> Option<bool> {
+    match arena.ask(id, zym_core::Predicate::Real) {
+        zym_core::Tri::True => return Some(true),
+        zym_core::Tri::False => return Some(false),
+        zym_core::Tri::Unknown => {}
+    }
+    if arena.const_coeff(id).is_some() {
+        return Some(true);
+    }
+    match arena.const_id(id) {
+        Some(
+            zym_core::ConstId::Pi
+            | zym_core::ConstId::E
+            | zym_core::ConstId::EulerGamma
+            | zym_core::ConstId::Catalan
+            | zym_core::ConstId::GoldenRatio,
+        ) => Some(true),
+        Some(
+            zym_core::ConstId::I
+            | zym_core::ConstId::Infinity
+            | zym_core::ConstId::NegInfinity
+            | zym_core::ConstId::NaN
+            | zym_core::ConstId::Zoo,
+        ) => Some(false),
+        None => match arena.op(id) {
+            Op::Sym => None,
+            Op::Add => {
+                let mut unknown = false;
+                for &c in arena.children_of(id) {
+                    match infer_real(arena, c) {
+                        Some(false) => return Some(false),
+                        Some(true) => {}
+                        None => unknown = true,
+                    }
+                }
+                if unknown {
+                    None
+                } else {
+                    Some(true)
+                }
+            }
+            Op::Mul => {
+                let mut unknown = false;
+                let mut any_false = false;
+                for &c in arena.children_of(id) {
+                    match infer_real(arena, c) {
+                        Some(false) => any_false = true,
+                        Some(true) => {}
+                        None => unknown = true,
+                    }
+                }
+                if any_false {
+                    // `I * x` is only real when x is zero, so leave it open.
+                    if unknown {
+                        None
+                    } else {
+                        Some(false)
+                    }
+                } else if unknown {
+                    None
+                } else {
+                    Some(true)
+                }
+            }
+            Op::Pow => {
+                let ch = arena.children_of(id);
+                if ch.len() == 2 && infer_real(arena, ch[0]) == Some(true) {
+                    if let Some(c) = arena.coeff_of(ch[1]) {
+                        let kind = if ch[1].is_scratch() {
+                            RegionKind::Scratch
+                        } else {
+                            RegionKind::Base
+                        };
+                        if arena.coeff_is_integer(kind, c) {
+                            return Some(true);
+                        }
+                    }
+                }
+                None
+            }
+            // Abs of a real *or* complex value is real; keep None only when
+            // the argument itself is unknown.
+            Op::Fun => match arena.fun_kind(id) {
+                Some(FunKind::Abs) => {
+                    let ch = arena.children_of(id);
+                    ch.first().map(|_| true)
+                }
+                _ => None,
+            },
+            _ => None,
+        },
+    }
+}
+
+/// Conservative tri-state `is_positive`.
+fn infer_positive(arena: &Arena, id: ExprId) -> Option<bool> {
+    match arena.ask(id, zym_core::Predicate::Positive) {
+        zym_core::Tri::True => return Some(true),
+        zym_core::Tri::False => {
+            // A definitely non-positive, definitely real value answers False;
+            // a merely non-positive unknown (or non-real value) is handled by
+            // the structural cases below.
+            if arena.ask(id, zym_core::Predicate::NonPositive) == zym_core::Tri::True
+                && arena.ask(id, zym_core::Predicate::Real) == zym_core::Tri::True
+            {
+                return Some(false);
+            }
+        }
+        zym_core::Tri::Unknown => {}
+    }
+    if let Some(c) = arena.coeff_of(id) {
+        let kind = if id.is_scratch() {
+            RegionKind::Scratch
+        } else {
+            RegionKind::Base
+        };
+        if arena.coeff_is_zero(kind, c) {
+            return Some(false);
+        }
+        return Some(arena.coeff_is_positive(kind, c));
+    }
+    if let Some(v) = arena.float_value(id) {
+        return Some(v > 0.0);
+    }
+    match arena.const_id(id) {
+        Some(
+            zym_core::ConstId::Pi
+            | zym_core::ConstId::E
+            | zym_core::ConstId::EulerGamma
+            | zym_core::ConstId::Catalan
+            | zym_core::ConstId::GoldenRatio,
+        ) => Some(true),
+        Some(
+            zym_core::ConstId::I
+            | zym_core::ConstId::NaN
+            | zym_core::ConstId::Zoo
+            | zym_core::ConstId::Infinity
+            | zym_core::ConstId::NegInfinity,
+        ) => Some(false),
+        None => None,
+    }
+}
+
 // ----------------------------------------------------------------------
 // Operators
 // ----------------------------------------------------------------------
@@ -372,10 +589,37 @@ impl PyExpr {
         Ok(!self.__eq__(other)?)
     }
 
-    /// Content hash of the root node (`NodeMeta::hash64`).
-    fn __hash__(&self) -> PyResult<isize> {
-        let arena = self.ctx.read()?;
-        Ok(arena.meta(self.id).hash64 as isize)
+    /// Hash that agrees with Python's numeric hashes for numeric leaves.
+    ///
+    /// SymPy guarantees `hash(Integer(2)) == hash(2)` and
+    /// `hash(Float(0.5)) == hash(0.5)`, which makes `roots(...) == {1: 2, 2: 1}`
+    /// work; non-numeric nodes keep the deterministic content hash.
+    fn __hash__(&self, py: Python<'_>) -> PyResult<isize> {
+        enum NumericHash {
+            Int(String),
+            Float(f64),
+        }
+        let numeric = {
+            let arena = self.ctx.read()?;
+            match arena.op(self.id) {
+                Op::Zero => Some(NumericHash::Int("0".to_string())),
+                Op::Int => arena
+                    .coeff_of(self.id)
+                    .map(|coeff| NumericHash::Int(arena.coeff_to_string(coeff))),
+                _ => arena.float_value(self.id).map(NumericHash::Float),
+            }
+        };
+        match numeric {
+            Some(NumericHash::Int(text)) => {
+                let value = py_int_from_text(py, &text)?;
+                Ok(value.bind(py).hash()? as isize)
+            }
+            Some(NumericHash::Float(value)) => Ok(PyFloat::new(py, value).hash()? as isize),
+            None => {
+                let arena = self.ctx.read()?;
+                Ok(arena.meta(self.id).hash64 as isize)
+            }
+        }
     }
 
     fn __str__(&self) -> PyResult<String> {
@@ -434,8 +678,13 @@ impl PyExpr {
         Ok(PyExpr::new(Arc::clone(&self.ctx), id))
     }
 
-    /// Symbols occurring in this expression, sorted by name.
-    fn free_symbols(&self) -> PyResult<Py<PyAny>> {
+    /// Symbols occurring in this expression, as a Python `set`.
+    ///
+    /// A `set` (rather than a tuple) matches SymPy's `Basic.free_symbols`, so
+    /// `a.free_symbols | b.free_symbols`, `-`, `&` and `.issubset(...)` work
+    /// without adaptation.
+    #[getter]
+    fn free_symbols(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let arena = self.ctx.read()?;
         let syms = zym_rules::free_symbols(&arena, self.id);
         let ids: Vec<ExprId> = syms
@@ -443,16 +692,231 @@ impl PyExpr {
             .map(|&s| arena.intern_sym(RegionKind::Base, s))
             .collect();
         drop(arena);
-        Python::attach(|py| {
-            let items: Vec<Py<PyAny>> = ids
-                .into_iter()
-                .map(|id| {
-                    Bound::new(py, PyExpr::new(Arc::clone(&self.ctx), id))
-                        .map(|b| b.into_any().unbind())
-                })
-                .collect::<PyResult<_>>()?;
-            Ok(pyo3::types::PyTuple::new(py, items)?.into_any().unbind())
-        })
+        let set = pyo3::types::PySet::empty(py)?;
+        for id in ids {
+            set.add(Bound::new(py, PyExpr::new(Arc::clone(&self.ctx), id))?.into_any())?;
+        }
+        Ok(set.into_any().unbind())
+    }
+
+    /// Structural membership test, matching SymPy's `expr.has(...)`.
+    ///
+    /// Accepts expressions (`x.has(sp.I)`), builtin function constructors
+    /// (`x.has(sp.sin)`), and type/kind predicates (`x.has(sp.Float)`,
+    /// `x.has(sp.Add)`, `x.has(sp.Symbol)`).
+    #[pyo3(signature = (*patterns))]
+    fn has(&self, patterns: &Bound<'_, PyTuple>) -> PyResult<bool> {
+        if patterns.len() == 0 {
+            return Ok(false);
+        }
+        enum Pattern {
+            Exact(ExprId),
+            Kind(&'static str),
+            Any,
+        }
+        let mut wanted: Vec<Pattern> = Vec::with_capacity(patterns.len());
+        for item in patterns.iter() {
+            if let Ok(bound) = item.cast::<PyExpr>() {
+                let expr = bound.get();
+                if !Arc::ptr_eq(&expr.ctx, &self.ctx) {
+                    return Err(value("has() patterns must belong to the same zym.Context"));
+                }
+                wanted.push(Pattern::Exact(expr.id));
+                continue;
+            }
+            let name = item
+                .getattr("__name__")
+                .ok()
+                .and_then(|v| v.extract::<String>().ok())
+                .or_else(|| item.extract::<String>().ok());
+            let Some(name) = name else {
+                return Err(type_err(
+                    "has() patterns must be expressions, functions or type names",
+                ));
+            };
+            let kind: &'static str = match name.as_str() {
+                "Expr" | "Basic" | "object" => "Any",
+                "Add" => "Add",
+                "Mul" => "Mul",
+                "Pow" => "Pow",
+                "Symbol" => "Symbol",
+                "Integer" => "Integer",
+                "Rational" => "Rational",
+                "Float" => "Float",
+                "Number" => "Number",
+                "Function" | "Application" => "Function",
+                "sin" => "sin",
+                "cos" => "cos",
+                "tan" => "tan",
+                "cot" => "cot",
+                "sec" => "sec",
+                "csc" => "csc",
+                "exp" => "exp",
+                "log" => "log",
+                "sqrt" => "sqrt",
+                "Abs" | "abs" => "Abs",
+                "sinh" => "sinh",
+                "cosh" => "cosh",
+                "tanh" => "tanh",
+                "asin" => "asin",
+                "atan" => "atan",
+                other => {
+                    return Err(type_err(format!("has() does not understand {other:?}")));
+                }
+            };
+            wanted.push(if kind == "Any" {
+                Pattern::Any
+            } else {
+                Pattern::Kind(kind)
+            });
+        }
+
+        let arena = self.ctx.read()?;
+        let mut stack = vec![self.id];
+        let mut seen: std::collections::HashSet<ExprId> = std::collections::HashSet::new();
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            for pattern in &wanted {
+                let hit = match pattern {
+                    Pattern::Any => true,
+                    Pattern::Exact(target) => id == *target,
+                    Pattern::Kind(kind) => node_matches_kind(&arena, id, kind),
+                };
+                if hit {
+                    return Ok(true);
+                }
+            }
+            stack.extend_from_slice(arena.children_of(id));
+        }
+        Ok(false)
+    }
+
+    /// Exact structural replacement (`Basic.xreplace`).
+    ///
+    /// Unlike `subs`, the mapping keys are arbitrary subexpressions and the
+    /// replacement is applied bottom-up exactly once.
+    fn xreplace(&self, mapping: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
+        let dict = mapping
+            .cast::<PyDict>()
+            .map_err(|_| type_err("xreplace() needs a mapping of expressions"))?;
+        let mut pending: Vec<(Coerced, Coerced)> = Vec::new();
+        for (key, val) in dict.iter() {
+            pending.push((prepare(&self.ctx, &key)?, prepare(&self.ctx, &val)?));
+        }
+        let state = Arc::clone(&self.ctx);
+        let worker = Arc::clone(&state);
+        let id = self.id;
+        let out = {
+            let arena = worker.read()?;
+            let mut map: Vec<(ExprId, ExprId)> = Vec::with_capacity(pending.len());
+            for (k, v) in &pending {
+                map.push((k.mount(&arena)?, v.mount(&arena)?));
+            }
+            xreplace_dag(&arena, id, &map)
+        };
+        Ok(PyExpr::new(state, out))
+    }
+
+    /// SymPy's cost model (`count_ops`), saturated at `u16::MAX`.
+    fn count_ops(&self) -> PyResult<u32> {
+        let arena = self.ctx.read()?;
+        Ok(u32::from(arena.meta(self.id).n_ops))
+    }
+
+    /// Requested decimal digits of an explicit `Float` leaf (SymPy `_dps`).
+    #[getter]
+    fn _dps(&self) -> PyResult<u32> {
+        Ok(self.ctx.float_dps(self.id))
+    }
+
+    /// Requested binary precision bits (SymPy `_prec`).
+    #[getter]
+    fn _prec(&self) -> PyResult<u32> {
+        Ok((self.ctx.float_dps(self.id) as f64 * std::f64::consts::LOG2_10).ceil() as u32)
+    }
+
+    /// `True`, `False` or `None`, mirroring SymPy's tri-state assumptions.
+    #[getter]
+    fn is_zero(&self) -> PyResult<Option<bool>> {
+        let arena = self.ctx.read()?;
+        if arena.op(self.id) == Op::Zero {
+            return Ok(Some(true));
+        }
+        if arena.ask(self.id, zym_core::Predicate::NonZero) == zym_core::Tri::True {
+            return Ok(Some(false));
+        }
+        if arena.const_coeff(self.id).is_some() {
+            return Ok(Some(false));
+        }
+        match arena.const_id(self.id) {
+            Some(
+                zym_core::ConstId::Infinity
+                | zym_core::ConstId::NegInfinity
+                | zym_core::ConstId::Zoo
+                | zym_core::ConstId::I
+                | zym_core::ConstId::Pi
+                | zym_core::ConstId::E
+                | zym_core::ConstId::EulerGamma
+                | zym_core::ConstId::Catalan
+                | zym_core::ConstId::GoldenRatio,
+            ) => Ok(Some(false)),
+            _ => Ok(None),
+        }
+    }
+
+    /// `False` for every non-finite constant; `True` for finite expressions
+    /// whose every atom is finite; `None` when the answer depends on unknown
+    /// symbol assumptions.
+    #[getter]
+    fn is_finite(&self) -> PyResult<Option<bool>> {
+        let arena = self.ctx.read()?;
+        match arena.const_id(self.id) {
+            Some(
+                zym_core::ConstId::Infinity
+                | zym_core::ConstId::NegInfinity
+                | zym_core::ConstId::Zoo
+                | zym_core::ConstId::NaN,
+            ) => return Ok(Some(false)),
+            _ => {}
+        }
+        let mut stack = vec![self.id];
+        let mut seen: std::collections::HashSet<ExprId> = std::collections::HashSet::new();
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if matches!(
+                arena.const_id(id),
+                Some(
+                    zym_core::ConstId::Infinity
+                        | zym_core::ConstId::NegInfinity
+                        | zym_core::ConstId::Zoo
+                        | zym_core::ConstId::NaN
+                )
+            ) {
+                return Ok(Some(false));
+            }
+            stack.extend_from_slice(arena.children_of(id));
+        }
+        Ok(Some(true))
+    }
+
+    /// `True` for real values, `False` for explicit non-real constants,
+    /// `None` when a symbol's realness is unknown.
+    #[getter]
+    fn is_real(&self) -> PyResult<Option<bool>> {
+        let arena = self.ctx.read()?;
+        Ok(infer_real(&arena, self.id))
+    }
+
+    /// `True` for positive real values, `False` for known non-positive or
+    /// non-real values, `None` when unknown.
+    #[getter]
+    fn is_positive(&self) -> PyResult<Option<bool>> {
+        let arena = self.ctx.read()?;
+        Ok(infer_positive(&arena, self.id))
     }
 
     // ------------------------------------------------------------------
@@ -1158,7 +1622,7 @@ impl PyExpr {
 
     /// `True` for the canonical zero node.
     #[getter(is_Zero)]
-    fn is_zero(&self) -> PyResult<bool> {
+    fn is_zero_node(&self) -> PyResult<bool> {
         let arena = self.ctx.read()?;
         Ok(arena.op(self.id) == Op::Zero)
     }
@@ -1368,6 +1832,7 @@ pub(crate) fn const_id_name(id: ConstId) -> &'static str {
         ConstId::Infinity => "oo",
         ConstId::NegInfinity => "-oo",
         ConstId::NaN => "nan",
+        ConstId::Zoo => "zoo",
         ConstId::EulerGamma => "EulerGamma",
         ConstId::Catalan => "Catalan",
         ConstId::GoldenRatio => "GoldenRatio",

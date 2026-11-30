@@ -1313,13 +1313,19 @@ fn escaped_extension_round_trips() {
     assert!(tex.contains("\\operatorname{ext}"), "{tex}");
     assert_eq!(parse_latex(&arena, &tex).unwrap(), ext);
 
-    // Numeric Pow nodes are preserved through the `pow(...)` escape.
-    let power = arena.pow(B, arena.int(B, 2), arena.int(B, 3));
+    // Numeric Pow nodes that are *not* folded (a huge exponent is refused by
+    // the constant-folding bit-size guard) are preserved through `pow(...)`.
+    let power = arena.pow(B, arena.int(B, 2), arena.int(B, 1_000_000));
     let text = format_infix(&arena, power);
-    assert_eq!(text, "pow(2, 3)");
+    assert_eq!(text, "pow(2, 1000000)");
     assert_eq!(parse_infix(&arena, &text).unwrap(), power);
     let tex = format_latex(&arena, power);
     assert_eq!(parse_latex(&arena, &tex).unwrap(), power);
+    // Small numeric powers fold exactly at construction.
+    assert_eq!(
+        arena.pow(B, arena.int(B, 2), arena.int(B, 3)),
+        arena.int(B, 8)
+    );
     // A written `2^3` still folds exactly.
     assert_eq!(parse_infix(&arena, "2^3").unwrap(), arena.int(B, 8));
 }

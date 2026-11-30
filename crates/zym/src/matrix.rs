@@ -338,6 +338,47 @@ impl Matrix {
             .collect())
     }
 
+    /// General solution of `self * x = rhs`, parametrised by fresh symbols.
+    ///
+    /// Returns `(solution, params)`: `solution` is an `n x 1` column whose
+    /// free entries are the parameters, and `params` is a `k x 1` column of
+    /// those fresh parameters. Inconsistent systems are rejected.
+    pub fn gauss_jordan_solve(&self, rhs: &[Expr]) -> Result<(Matrix, Matrix), ZymError> {
+        if rhs.len() != self.rows {
+            return Err(ZymError::Shape(format!(
+                "gauss_jordan_solve() needs {} right-hand side entries, got {}",
+                self.rows,
+                rhs.len()
+            )));
+        }
+        for expr in rhs {
+            self.ctx.ensure_same(expr)?;
+        }
+        let m = self.sym();
+        let rhs_ids: Vec<ExprId> = rhs.iter().map(|e| e.raw_id()).collect();
+        let solved = {
+            let arena = self.ctx.read();
+            zym_linalg::sym_gauss_jordan_solve(&arena, &m, &rhs_ids)
+        };
+        let solved = solved.map_err(|_| ZymError::value("System has no solution"))?;
+        let wrap = |shape: (usize, usize), ids: Vec<ExprId>| Matrix {
+            ctx: self.ctx.clone(),
+            rows: shape.0,
+            cols: shape.1,
+            entries: ids.into_iter().map(|id| self.ctx.make_expr(id)).collect(),
+        };
+        Ok((
+            wrap(
+                (solved.solution.rows, solved.solution.cols),
+                solved.solution.entries,
+            ),
+            wrap(
+                (solved.params.rows, solved.params.cols),
+                solved.params.entries,
+            ),
+        ))
+    }
+
     /// Matrix inverse.
     pub fn inv(&self) -> Result<Matrix, ZymError> {
         if !self.is_square() {

@@ -208,10 +208,12 @@ pub enum ConstId {
     EulerGamma = 6,
     Catalan = 7,
     GoldenRatio = 8,
+    /// Complex infinity (`zoo`): the projectively compactified point.
+    Zoo = 9,
 }
 
 impl ConstId {
-    pub const ALL: [ConstId; 9] = [
+    pub const ALL: [ConstId; 10] = [
         Self::Pi,
         Self::E,
         Self::I,
@@ -221,6 +223,7 @@ impl ConstId {
         Self::EulerGamma,
         Self::Catalan,
         Self::GoldenRatio,
+        Self::Zoo,
     ];
 
     #[inline(always)]
@@ -235,6 +238,7 @@ impl ConstId {
             6 => Some(Self::EulerGamma),
             7 => Some(Self::Catalan),
             8 => Some(Self::GoldenRatio),
+            9 => Some(Self::Zoo),
             _ => None,
         }
     }
@@ -251,7 +255,7 @@ impl ConstId {
             Self::EulerGamma => 0.577_215_664_901_532_9,
             Self::Catalan => 0.915_965_594_177_219_0,
             Self::GoldenRatio => 1.618_033_988_749_895,
-            Self::I => f64::NAN,
+            Self::I | Self::Zoo => f64::NAN,
         }
     }
 }

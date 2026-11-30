@@ -573,6 +573,10 @@ pub struct Arena {
     /// it with a relaxed load and skip the float-folding scan entirely until a
     /// float exists, keeping the exact hot path unchanged.
     pub(crate) has_float: AtomicBool,
+    /// Set once any non-finite constant (`oo`, `-oo`, `nan`, `zoo`) exists.
+    /// The infinity scanning in `Add`/`Mul` is gated on this relaxed load so
+    /// arenas that never mention infinities keep the original fast path.
+    pub(crate) has_non_finite: AtomicBool,
     hasher_state: FixedState,
 }
 
@@ -661,6 +665,7 @@ impl Arena {
             promote_memo: Mutex::new(std::collections::HashMap::new()),
             scratch_users: Mutex::new(0),
             has_float: AtomicBool::new(false),
+            has_non_finite: AtomicBool::new(false),
             hasher_state: FixedState::with_seed(Self::DETERMINISTIC_SEED),
         };
         let zero = arena.intern_int(RegionKind::Base, Coeff8::ZERO);

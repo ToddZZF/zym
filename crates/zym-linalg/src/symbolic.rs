@@ -612,7 +612,12 @@ fn solve_rat(a: &RatMat, b: &[RatFun], arena: &Arena) -> Option<Vec<RatFun>> {
         aug.set(i, a.cols, b[i].clone());
     }
     let (r, pivots) = rref_rat(&aug, arena);
-    if pivots.iter().any(|&c| c == a.cols) {
+    // Strict contract: the coefficient matrix must have a pivot in every
+    // column (full column rank). An underdetermined system has infinitely
+    // many solutions; returning one arbitrary particular solution silently
+    // discards the affine family, so it is rejected here. Use
+    // `gauss_jordan_solve` to obtain the parametrised family.
+    if pivots.len() != a.cols || pivots.iter().any(|&c| c == a.cols) {
         return None;
     }
     let mut x = vec![RatFun::zero(ctx); a.cols];
@@ -944,9 +949,13 @@ pub fn rref(arena: &Arena, m: &SymMatrix) -> (SymMatrix, Vec<usize>) {
     (SymMatrix::new(m.rows, m.cols, copied), pivots)
 }
 
-/// Solves `A x = b` exactly; `None` when the system is inconsistent.
+/// Solves the square system `A x = b` exactly; `None` when the coefficient
+/// matrix is not square or not full rank, or when the system is inconsistent.
 pub fn solve(arena: &Arena, m: &SymMatrix, b: &[ExprId]) -> Option<Vec<ExprId>> {
     assert_eq!(m.rows, b.len(), "rhs length mismatch");
+    if m.rows != m.cols {
+        return None;
+    }
     if m.rows == 0 {
         return Some(vec![ExprId::ZERO; m.cols]);
     }
@@ -997,7 +1006,7 @@ pub fn solve(arena: &Arena, m: &SymMatrix, b: &[ExprId]) -> Option<Vec<ExprId>> 
                 aug[i * (m.cols + 1) + m.cols] = local_b[i];
             }
             let (r, pivots) = rref_expr(priv_arena, RegionKind::Base, m.rows, m.cols + 1, &aug);
-            if pivots.iter().any(|&c| c == m.cols) {
+            if pivots.len() != m.cols || pivots.iter().any(|&c| c == m.cols) {
                 return None;
             }
             let mut x = vec![ExprId::ZERO; m.cols];
@@ -1007,6 +1016,87 @@ pub fn solve(arena: &Arena, m: &SymMatrix, b: &[ExprId]) -> Option<Vec<ExprId>> 
             x
         };
     Some(copy_out(arena, priv_arena, &entries))
+}
+
+/// Failure modes of [`gauss_jordan_solve`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GaussJordanError {
+    /// The reduced augmented system has a pivot in the right-hand-side column.
+    Inconsistent,
+}
+
+/// General solution of `A x = b`, matching SymPy's `gauss_jordan_solve`.
+#[derive(Clone, Debug)]
+pub struct GaussJordanSolution {
+    /// `x` as a column matrix; free variables are expressed through `params`.
+    pub solution: SymMatrix,
+    /// Column matrix of fresh parameters `tau0, tau1, ...`.
+    pub params: SymMatrix,
+    /// Column indices of `A` that are free (non-pivot).
+    pub free_columns: Vec<usize>,
+}
+
+fn fresh_parameter(arena: &Arena, counter: &mut usize) -> ExprId {
+    loop {
+        let name = format!("tau{counter}");
+        *counter += 1;
+        if arena.symbols.lookup(&name).is_none() {
+            let sym = arena.symbol(&name);
+            return arena.intern_sym(RegionKind::Base, sym);
+        }
+    }
+}
+
+/// Reduced-row-echelon parametrisation of every solution of `A x = b`.
+///
+/// Inconsistent systems return [`GaussJordanError::Inconsistent`]. A
+/// consistent rank-deficient system returns a particular solution plus a
+/// fresh parameter per free column, so callers never silently lose the affine
+/// solution family (unlike [`solve`], which requires full rank).
+pub fn gauss_jordan_solve(
+    arena: &Arena,
+    m: &SymMatrix,
+    b: &[ExprId],
+) -> Result<GaussJordanSolution, GaussJordanError> {
+    assert_eq!(m.rows, b.len(), "rhs length mismatch");
+    let aug_cols = m.cols + 1;
+    let mut entries = Vec::with_capacity(m.rows * aug_cols);
+    for r in 0..m.rows {
+        for c in 0..m.cols {
+            entries.push(m.get(r, c));
+        }
+        entries.push(b[r]);
+    }
+    let (r, pivots) = rref(arena, &SymMatrix::new(m.rows, aug_cols, entries));
+    if pivots.iter().any(|&c| c == m.cols) {
+        return Err(GaussJordanError::Inconsistent);
+    }
+    let free_columns: Vec<usize> = (0..m.cols).filter(|c| !pivots.contains(c)).collect();
+    let mut counter = 0usize;
+    let params: Vec<ExprId> = (0..free_columns.len())
+        .map(|_| fresh_parameter(arena, &mut counter))
+        .collect();
+    let mut solution = vec![ExprId::ZERO; m.cols];
+    for (row, &col) in pivots.iter().enumerate() {
+        let mut value = r.get(row, m.cols);
+        for (index, &free_col) in free_columns.iter().enumerate() {
+            let coeff = r.get(row, free_col);
+            if coeff == ExprId::ZERO {
+                continue;
+            }
+            let term = arena.mul(RegionKind::Base, &[coeff, params[index]]);
+            value = arena.sub(RegionKind::Base, value, term);
+        }
+        solution[col] = value;
+    }
+    for (index, &col) in free_columns.iter().enumerate() {
+        solution[col] = params[index];
+    }
+    Ok(GaussJordanSolution {
+        solution: SymMatrix::new(m.cols, 1, solution),
+        params: SymMatrix::new(free_columns.len(), 1, params),
+        free_columns,
+    })
 }
 
 /// Inverse of a symbolic square matrix.

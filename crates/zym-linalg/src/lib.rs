@@ -31,7 +31,8 @@ pub use sparse::{
     SparseElimOp, SparseLuPlan, SparseSolveMod, SparseSolveScratch, TransferFunction,
 };
 pub use symbolic::{
-    charpoly, charpoly_coeffs, det as sym_det, inv as sym_inv, is_zero_rational_expr, nullspace,
-    rational_function_signature, rref as sym_rref, simplify_rational_expr, solve as sym_solve,
-    SymMatrix,
+    charpoly, charpoly_coeffs, det as sym_det, gauss_jordan_solve as sym_gauss_jordan_solve,
+    inv as sym_inv, is_zero_rational_expr, nullspace, rational_function_signature,
+    rref as sym_rref, simplify_rational_expr, solve as sym_solve, GaussJordanError,
+    GaussJordanSolution, SymMatrix,
 };

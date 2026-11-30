@@ -884,6 +884,7 @@ fn const_id_name(id: ConstId) -> &'static str {
         ConstId::Infinity => "oo",
         ConstId::NegInfinity => "-oo",
         ConstId::NaN => "nan",
+        ConstId::Zoo => "zoo",
         ConstId::EulerGamma => "EulerGamma",
         ConstId::Catalan => "Catalan",
         ConstId::GoldenRatio => "GoldenRatio",

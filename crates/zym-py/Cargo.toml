@@ -32,3 +32,5 @@ zym-syntax = { path = "../zym-syntax" }
 zym-calculus = { path = "../zym-calculus" }
 zym-groebner = { path = "../zym-groebner" }
 zym-linalg = { path = "../zym-linalg" }
+zym-poly = { path = "../zym-poly" }
+zym-factor = { path = "../zym-factor" }

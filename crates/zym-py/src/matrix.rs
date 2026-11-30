@@ -4,14 +4,15 @@ use std::sync::Arc;
 
 use malachite_nz::integer::Integer;
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyDict, PyInt, PyList, PyTuple};
+use pyo3::types::{PyAny, PyDict, PyInt, PyList, PySlice, PySliceMethods, PyTuple};
 use zym_core::{Arena, ExprId, FunKind, Op, RegionKind, SymbolId};
 use zym_linalg::{IntMatrix, SymMatrix};
 
 use crate::context::CtxState;
 use crate::error::{from_int_forms, type_err, value};
 use crate::expr::{
-    expr_symbol, mount_subs_pairs, prepare, prepare_all, prepare_subs_pairs, Coerced, PyExpr,
+    expr_symbol, mount_subs_pairs, prepare, prepare_all, prepare_subs_pairs, xreplace_dag, Coerced,
+    PyExpr,
 };
 
 /// Maximum number of entries a Python symbolic matrix may request.
@@ -85,19 +86,109 @@ fn integer_to_py(py: Python<'_>, v: &Integer) -> PyResult<Py<PyAny>> {
 }
 
 /// A dense symbolic matrix.
-#[pyclass(name = "Matrix", module = "zym", frozen)]
+#[pyclass(name = "Matrix", module = "zym")]
 pub struct PyMatrix {
     ctx: Arc<CtxState>,
-    m: Arc<SymMatrix>,
+    m: SymMatrix,
 }
 
 impl PyMatrix {
     fn from_matrix(ctx: Arc<CtxState>, m: SymMatrix) -> Self {
-        Self {
-            ctx,
-            m: Arc::new(m),
+        Self { ctx, m }
+    }
+
+    /// Right-hand side entries (matrix or flat sequence) for a square system.
+    fn rhs_entries(&self, obj: &Bound<'_, PyAny>) -> PyResult<Vec<ExprId>> {
+        if let Ok(matrix) = obj.cast::<PyMatrix>() {
+            let src = matrix.borrow();
+            if !Arc::ptr_eq(&src.ctx, &self.ctx) {
+                return Err(value(
+                    "cannot combine matrices from different zym.Context instances",
+                ));
+            }
+            if src.m.rows != self.m.rows || src.m.cols != 1 {
+                return Err(value(format!(
+                    "right-hand side must be a {}x1 matrix, got {}x{}",
+                    self.m.rows, src.m.rows, src.m.cols
+                )));
+            }
+            return Ok(src.m.entries.clone());
+        }
+        let items: Vec<Bound<'_, PyAny>> = obj.try_iter()?.collect::<PyResult<_>>()?;
+        if items.len() != self.m.rows {
+            return Err(value(format!(
+                "right-hand side needs {} entries, got {}",
+                self.m.rows,
+                items.len()
+            )));
+        }
+        let pending = prepare_all(&self.ctx, items)?;
+        let arena = self.ctx.read()?;
+        crate::expr::mount_all(&arena, &pending)
+    }
+
+    fn solution_matrix(&self, ctx: Arc<CtxState>, values: Vec<ExprId>) -> PyMatrix {
+        let rows = values.len();
+        PyMatrix::from_matrix(ctx, SymMatrix::new(rows, 1, values))
+    }
+}
+
+/// A single matrix axis selector: one index or a slice range.
+enum Axis {
+    Index(usize),
+    Range(Vec<usize>),
+}
+
+impl Axis {
+    fn indices(&self, _len: usize) -> Vec<usize> {
+        match self {
+            Axis::Index(index) => vec![*index],
+            Axis::Range(range) => range.clone(),
         }
     }
+}
+
+fn normalize_axis(index: isize, len: usize) -> PyResult<usize> {
+    let len = len as isize;
+    let index = if index < 0 { index + len } else { index };
+    if index < 0 || index >= len {
+        return Err(pyo3::exceptions::PyIndexError::new_err(
+            "matrix index out of range",
+        ));
+    }
+    Ok(index as usize)
+}
+
+fn parse_axis(obj: &Bound<'_, PyAny>, len: usize) -> PyResult<Axis> {
+    if let Ok(slice) = obj.cast::<PySlice>() {
+        let indices = slice.indices(len as isize)?;
+        let mut out = Vec::with_capacity(indices.slicelength);
+        let mut current = indices.start;
+        for _ in 0..indices.slicelength {
+            out.push(current as usize);
+            current += indices.step;
+        }
+        return Ok(Axis::Range(out));
+    }
+    let index: isize = obj
+        .extract()
+        .map_err(|_| type_err("matrix indices must be integers or slices"))?;
+    Ok(Axis::Index(normalize_axis(index, len)?))
+}
+
+fn parse_axes(idx: &Bound<'_, PyAny>, rows: usize, cols: usize) -> PyResult<(Axis, Axis)> {
+    let tuple = idx
+        .cast::<PyTuple>()
+        .map_err(|_| type_err("matrix index must be an integer or a (row, col) tuple"))?;
+    if tuple.len() != 2 {
+        return Err(pyo3::exceptions::PyIndexError::new_err(
+            "matrix index must be (row, col)",
+        ));
+    }
+    Ok((
+        parse_axis(&tuple.get_item(0)?, rows)?,
+        parse_axis(&tuple.get_item(1)?, cols)?,
+    ))
 }
 
 /// Context of the first `Expr` of a *flat* value sequence, if any.
@@ -429,25 +520,111 @@ impl PyMatrix {
         self.m.rows
     }
 
-    fn __getitem__(&self, idx: (isize, isize)) -> PyResult<PyExpr> {
-        let (mut row, mut col) = idx;
-        let rows = self.m.rows as isize;
-        let cols = self.m.cols as isize;
-        if row < 0 {
-            row += rows;
+    /// `M[r, c]`, `M[flat]`, `M[r, :]`, `M[:, c]`, `M[a:b, c:d]`.
+    fn __getitem__(&self, py: Python<'_>, idx: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        if let Ok(flat) = idx.extract::<isize>() {
+            if self.m.cols == 0 {
+                return Err(pyo3::exceptions::PyIndexError::new_err(
+                    "matrix index out of range",
+                ));
+            }
+            // A flat index addresses the row-major buffer.
+            let total = self
+                .m
+                .rows
+                .checked_mul(self.m.cols)
+                .ok_or_else(|| value("matrix dimensions overflow usize"))?;
+            let flat = normalize_axis(flat, total)?;
+            let (r, c) = (flat / self.m.cols, flat % self.m.cols);
+            return Ok(
+                Bound::new(py, PyExpr::new(Arc::clone(&self.ctx), self.m.get(r, c)))?
+                    .into_any()
+                    .unbind(),
+            );
         }
-        if col < 0 {
-            col += cols;
+        let (row_axis, col_axis) = parse_axes(idx, self.m.rows, self.m.cols)?;
+        match (row_axis, col_axis) {
+            (Axis::Index(r), Axis::Index(c)) => Ok(Bound::new(
+                py,
+                PyExpr::new(Arc::clone(&self.ctx), self.m.get(r, c)),
+            )?
+            .into_any()
+            .unbind()),
+            (row_axis, col_axis) => {
+                let selected_rows = row_axis.indices(self.m.rows);
+                let selected_cols = col_axis.indices(self.m.cols);
+                let mut entries = Vec::with_capacity(selected_rows.len() * selected_cols.len());
+                for &r in &selected_rows {
+                    for &c in &selected_cols {
+                        entries.push(self.m.get(r, c));
+                    }
+                }
+                let sub = SymMatrix::new(selected_rows.len(), selected_cols.len(), entries);
+                Ok(
+                    Bound::new(py, PyMatrix::from_matrix(Arc::clone(&self.ctx), sub))?
+                        .into_any()
+                        .unbind(),
+                )
+            }
         }
-        if row < 0 || col < 0 || row >= rows || col >= cols {
-            return Err(pyo3::exceptions::PyIndexError::new_err(
-                "matrix index out of range",
-            ));
+    }
+
+    /// `M[r, c] = value`, `M[flat] = value`, and block slice assignment.
+    ///
+    /// The slice shape must match the assigned matrix exactly, and both must
+    /// belong to the same `zym.Context`.
+    fn __setitem__(&mut self, idx: &Bound<'_, PyAny>, assigned: &Bound<'_, PyAny>) -> PyResult<()> {
+        if let Ok(flat) = idx.extract::<isize>() {
+            if self.m.cols == 0 {
+                return Err(pyo3::exceptions::PyIndexError::new_err(
+                    "matrix index out of range",
+                ));
+            }
+            let total = self
+                .m
+                .rows
+                .checked_mul(self.m.cols)
+                .ok_or_else(|| value("matrix dimensions overflow usize"))?;
+            let flat = normalize_axis(flat, total)?;
+            let (r, c) = (flat / self.m.cols, flat % self.m.cols);
+            let pending = prepare(&self.ctx, assigned)?;
+            let arena = self.ctx.read()?;
+            let id = pending.mount(&arena)?;
+            self.m.set(r, c, id);
+            return Ok(());
         }
-        Ok(PyExpr::new(
-            Arc::clone(&self.ctx),
-            self.m.get(row as usize, col as usize),
-        ))
+        let (row_axis, col_axis) = parse_axes(idx, self.m.rows, self.m.cols)?;
+        if let (Axis::Index(r), Axis::Index(c)) = (&row_axis, &col_axis) {
+            let pending = prepare(&self.ctx, assigned)?;
+            let arena = self.ctx.read()?;
+            let id = pending.mount(&arena)?;
+            self.m.set(*r, *c, id);
+            return Ok(());
+        }
+        let selected_rows = row_axis.indices(self.m.rows);
+        let selected_cols = col_axis.indices(self.m.cols);
+        let src = assigned
+            .cast::<PyMatrix>()
+            .map_err(|_| type_err("matrix slice assignment needs a zym.Matrix value"))?
+            .borrow();
+        if !Arc::ptr_eq(&src.ctx, &self.ctx) {
+            return Err(value("cannot assign a matrix from a different zym.Context"));
+        }
+        if src.m.rows != selected_rows.len() || src.m.cols != selected_cols.len() {
+            return Err(value(format!(
+                "cannot assign a {}x{} matrix to a {}x{} slice",
+                src.m.rows,
+                src.m.cols,
+                selected_rows.len(),
+                selected_cols.len()
+            )));
+        }
+        for (i, &r) in selected_rows.iter().enumerate() {
+            for (j, &c) in selected_cols.iter().enumerate() {
+                self.m.set(r, c, src.m.get(i, j));
+            }
+        }
+        Ok(())
     }
 
     fn tolist(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
@@ -497,7 +674,7 @@ impl PyMatrix {
         }
         let ctx = Arc::clone(&self.ctx);
         let worker = Arc::clone(&ctx);
-        let m = Arc::clone(&self.m);
+        let m = self.m.clone();
         let id = py.detach(move || -> PyResult<ExprId> {
             let arena = worker.read()?;
             Ok(zym_linalg::sym_det(&arena, &m))
@@ -509,7 +686,7 @@ impl PyMatrix {
     fn rref(&self, py: Python<'_>) -> PyResult<(PyMatrix, Vec<usize>)> {
         let ctx = Arc::clone(&self.ctx);
         let worker = Arc::clone(&ctx);
-        let m = Arc::clone(&self.m);
+        let m = self.m.clone();
         let (reduced, pivots) = py.detach(move || -> PyResult<(SymMatrix, Vec<usize>)> {
             let arena = worker.read()?;
             Ok(zym_linalg::sym_rref(&arena, &m))
@@ -517,22 +694,27 @@ impl PyMatrix {
         Ok((PyMatrix::from_matrix(ctx, reduced), pivots))
     }
 
-    /// Solves `self @ x = b`; raises when the system is not uniquely solvable.
+    /// Strict `A x = b` solve.
+    ///
+    /// The coefficient matrix must be square and full rank; otherwise
+    /// `NonInvertibleMatrixError` (a `ValueError`) is raised. For a consistent
+    /// rank-deficient system use :meth:`gauss_jordan_solve` to retain the
+    /// affine solution family.
     fn solve(&self, py: Python<'_>, b: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         let ctx = Arc::clone(&self.ctx);
         let worker = Arc::clone(&ctx);
-        let m = Arc::clone(&self.m);
-        let rhs_items: Vec<Bound<'_, PyAny>> = b.try_iter()?.collect::<PyResult<_>>()?;
-        let rhs_pending = prepare_all(&self.ctx, rhs_items)?;
-        let rhs = {
-            let arena = self.ctx.read()?;
-            crate::expr::mount_all(&arena, &rhs_pending)?
-        };
+        let m = self.m.clone();
+        let rhs = self.rhs_entries(b)?;
         let sol = py.detach(move || -> PyResult<Option<Vec<ExprId>>> {
             let arena = worker.read()?;
             Ok(zym_linalg::sym_solve(&arena, &m, &rhs))
         })?;
-        let sol = sol.ok_or_else(|| value("system has no unique solution"))?;
+        let sol = sol.ok_or_else(|| {
+            crate::NonInvertibleMatrixError::new_err(
+                "matrix is singular or not full rank; use gauss_jordan_solve() \
+                 for consistent underdetermined systems",
+            )
+        })?;
         Python::attach(|py| {
             let items: Vec<Py<PyAny>> = sol
                 .into_iter()
@@ -545,11 +727,173 @@ impl PyMatrix {
         })
     }
 
+    /// `LUsolve(rhs)`: strict solve returning a column matrix.
+    #[pyo3(name = "LUsolve")]
+    fn lu_solve(&self, py: Python<'_>, b: &Bound<'_, PyAny>) -> PyResult<PyMatrix> {
+        let ctx = Arc::clone(&self.ctx);
+        let worker = Arc::clone(&ctx);
+        let m = self.m.clone();
+        let rhs = self.rhs_entries(b)?;
+        let sol = py.detach(move || -> PyResult<Option<Vec<ExprId>>> {
+            let arena = worker.read()?;
+            Ok(zym_linalg::sym_solve(&arena, &m, &rhs))
+        })?;
+        let sol = sol.ok_or_else(|| {
+            crate::NonInvertibleMatrixError::new_err("matrix is singular or not full rank")
+        })?;
+        Ok(self.solution_matrix(ctx, sol))
+    }
+
+    /// General solution of `A x = b` with free parameters.
+    ///
+    /// Returns `(solution, params)`; with ``freevar=True`` it also returns the
+    /// free column indices, matching SymPy's `gauss_jordan_solve`.
+    #[pyo3(signature = (b, freevar=false))]
+    fn gauss_jordan_solve(
+        &self,
+        py: Python<'_>,
+        b: &Bound<'_, PyAny>,
+        freevar: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let ctx = Arc::clone(&self.ctx);
+        let m = self.m.clone();
+        let rhs = self.rhs_entries(b)?;
+        let solved = py.detach(move || -> PyResult<zym_linalg::GaussJordanSolution> {
+            let arena = ctx.read()?;
+            zym_linalg::sym_gauss_jordan_solve(&arena, &m, &rhs)
+                .map_err(|_| value("System has no solution"))
+        })?;
+        Python::attach(|py| {
+            let solution = PyMatrix::from_matrix(
+                Arc::clone(&self.ctx),
+                SymMatrix::new(
+                    solved.solution.rows,
+                    solved.solution.cols,
+                    solved.solution.entries,
+                ),
+            );
+            let params = PyMatrix::from_matrix(
+                Arc::clone(&self.ctx),
+                SymMatrix::new(
+                    solved.params.rows,
+                    solved.params.cols,
+                    solved.params.entries,
+                ),
+            );
+            let solution: Py<PyAny> = Bound::new(py, solution)?.into_any().unbind();
+            let params: Py<PyAny> = Bound::new(py, params)?.into_any().unbind();
+            let mut items: Vec<Py<PyAny>> = vec![solution, params];
+            if freevar {
+                let free = pyo3::types::PyList::new(py, solved.free_columns.clone())?;
+                items.push(free.into_any().unbind());
+            }
+            Ok(pyo3::types::PyTuple::new(py, items)?.into_any().unbind())
+        })
+    }
+
+    /// `rank()` of the matrix (exact pivot count).
+    fn rank(&self, py: Python<'_>) -> PyResult<usize> {
+        let ctx = Arc::clone(&self.ctx);
+        let m = self.m.clone();
+        let (_, pivots) = py.detach(move || -> PyResult<(SymMatrix, Vec<usize>)> {
+            let arena = ctx.read()?;
+            Ok(zym_linalg::sym_rref(&arena, &m))
+        })?;
+        Ok(pivots.len())
+    }
+
+    /// Row `i` as a `1 x cols` matrix.
+    fn row(&self, i: isize) -> PyResult<PyMatrix> {
+        let row = normalize_axis(i, self.m.rows)?;
+        let entries = (0..self.m.cols).map(|c| self.m.get(row, c)).collect();
+        Ok(PyMatrix::from_matrix(
+            Arc::clone(&self.ctx),
+            SymMatrix::new(1, self.m.cols, entries),
+        ))
+    }
+
+    /// Column `j` as a `rows x 1` matrix.
+    fn col(&self, j: isize) -> PyResult<PyMatrix> {
+        let col = normalize_axis(j, self.m.cols)?;
+        let entries = (0..self.m.rows).map(|r| self.m.get(r, col)).collect();
+        Ok(PyMatrix::from_matrix(
+            Arc::clone(&self.ctx),
+            SymMatrix::new(self.m.rows, 1, entries),
+        ))
+    }
+
+    /// Horizontal concatenation `[self | other]`.
+    fn row_join(&self, other: &PyMatrix) -> PyResult<PyMatrix> {
+        if !Arc::ptr_eq(&self.ctx, &other.ctx) {
+            return Err(value(
+                "cannot combine matrices from different zym.Context instances",
+            ));
+        }
+        if self.m.rows != other.m.rows {
+            return Err(value(format!(
+                "row_join() needs equal row counts, got {} and {}",
+                self.m.rows, other.m.rows
+            )));
+        }
+        let cols = self.m.cols + other.m.cols;
+        let mut entries = Vec::with_capacity(self.m.rows * cols);
+        for r in 0..self.m.rows {
+            for c in 0..self.m.cols {
+                entries.push(self.m.get(r, c));
+            }
+            for c in 0..other.m.cols {
+                entries.push(other.m.get(r, c));
+            }
+        }
+        Ok(PyMatrix::from_matrix(
+            Arc::clone(&self.ctx),
+            SymMatrix::new(self.m.rows, cols, entries),
+        ))
+    }
+
+    /// Vertical concatenation `[self; other]`.
+    fn col_join(&self, other: &PyMatrix) -> PyResult<PyMatrix> {
+        if !Arc::ptr_eq(&self.ctx, &other.ctx) {
+            return Err(value(
+                "cannot combine matrices from different zym.Context instances",
+            ));
+        }
+        if self.m.cols != other.m.cols {
+            return Err(value(format!(
+                "col_join() needs equal column counts, got {} and {}",
+                self.m.cols, other.m.cols
+            )));
+        }
+        let rows = self.m.rows + other.m.rows;
+        let mut entries = self.m.entries.clone();
+        entries.extend_from_slice(&other.m.entries);
+        Ok(PyMatrix::from_matrix(
+            Arc::clone(&self.ctx),
+            SymMatrix::new(rows, self.m.cols, entries),
+        ))
+    }
+
+    /// Explicit copy (mutation never aliases the source).
+    fn copy(&self) -> PyMatrix {
+        PyMatrix::from_matrix(Arc::clone(&self.ctx), self.m.clone())
+    }
+
+    /// `True` when every entry is the canonical zero.
+    #[getter]
+    fn is_zero_matrix(&self) -> bool {
+        self.m.entries.iter().all(|&e| e == ExprId::ZERO)
+    }
+
+    /// Method alias for the `.T` property (SymPy spelling).
+    fn transpose(&self) -> PyResult<PyMatrix> {
+        self.transpose_prop()
+    }
+
     /// Matrix inverse.
     fn inv(&self, py: Python<'_>) -> PyResult<PyMatrix> {
         let ctx = Arc::clone(&self.ctx);
         let worker = Arc::clone(&ctx);
-        let m = Arc::clone(&self.m);
+        let m = self.m.clone();
         let inv = py.detach(move || -> PyResult<Option<SymMatrix>> {
             let arena = worker.read()?;
             Ok(zym_linalg::sym_inv(&arena, &m))
@@ -567,7 +911,7 @@ impl PyMatrix {
         };
         let ctx = Arc::clone(&self.ctx);
         let worker = Arc::clone(&ctx);
-        let m = Arc::clone(&self.m);
+        let m = self.m.clone();
         let id = py.detach(move || -> PyResult<ExprId> {
             let arena = worker.read()?;
             let var_expr = arena.intern_sym(RegionKind::Base, var);
@@ -601,7 +945,7 @@ impl PyMatrix {
 
     /// Transpose (`M.T`).
     #[getter(T)]
-    fn transpose(&self) -> PyResult<PyMatrix> {
+    fn transpose_prop(&self) -> PyResult<PyMatrix> {
         let mut entries = Vec::with_capacity(self.m.entries.len());
         for c in 0..self.m.cols {
             for r in 0..self.m.rows {
@@ -633,7 +977,7 @@ impl PyMatrix {
             return Ok(dict.into_any().unbind());
         }
         let ctx = Arc::clone(&self.ctx);
-        let m = Arc::clone(&self.m);
+        let m = self.m.clone();
         let roots = py.detach(move || -> PyResult<Vec<(ExprId, usize)>> {
             let arena = ctx.read()?;
             // A fresh internal variable not present in the matrix.
@@ -718,7 +1062,7 @@ impl PyMatrix {
     /// Applies the full simplifier to every entry.
     fn simplify(&self, py: Python<'_>) -> PyResult<PyMatrix> {
         let ctx = Arc::clone(&self.ctx);
-        let m = Arc::clone(&self.m);
+        let m = self.m.clone();
         let entries = py.detach(move || -> PyResult<Vec<ExprId>> {
             let arena = ctx.read()?;
             Ok(m.entries
@@ -741,7 +1085,7 @@ impl PyMatrix {
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<PyMatrix> {
         let ctx = Arc::clone(&self.ctx);
-        let m = Arc::clone(&self.m);
+        let m = self.m.clone();
         let pending = prepare_subs_pairs(&ctx, args, kwargs)?;
         let pairs = {
             let arena = ctx.read()?;
@@ -775,6 +1119,33 @@ impl PyMatrix {
         let entries = {
             let arena = self.ctx.read()?;
             crate::expr::mount_all(&arena, &pending)?
+        };
+        Ok(PyMatrix::from_matrix(
+            Arc::clone(&self.ctx),
+            SymMatrix::new(self.m.rows, self.m.cols, entries),
+        ))
+    }
+
+    /// Exact structural replacement over every entry (`Matrix.xreplace`).
+    fn xreplace(&self, mapping: &Bound<'_, PyAny>) -> PyResult<PyMatrix> {
+        let dict = mapping
+            .cast::<PyDict>()
+            .map_err(|_| type_err("xreplace() needs a mapping of expressions"))?;
+        let mut pending: Vec<(Coerced, Coerced)> = Vec::new();
+        for (key, val) in dict.iter() {
+            pending.push((prepare(&self.ctx, &key)?, prepare(&self.ctx, &val)?));
+        }
+        let entries = {
+            let arena = self.ctx.read()?;
+            let mut map = Vec::with_capacity(pending.len());
+            for (key, val) in &pending {
+                map.push((key.mount(&arena)?, val.mount(&arena)?));
+            }
+            self.m
+                .entries
+                .iter()
+                .map(|&entry| xreplace_dag(&arena, entry, &map))
+                .collect()
         };
         Ok(PyMatrix::from_matrix(
             Arc::clone(&self.ctx),
@@ -825,7 +1196,8 @@ impl PyMatrix {
     /// `A * B` (matrix product) or `A * scalar` (element-wise scaling).
     fn __mul__(&self, other: &Bound<'_, PyAny>) -> PyResult<PyMatrix> {
         if let Ok(rhs) = other.cast::<PyMatrix>() {
-            return self.mul_matrix(&rhs.get());
+            let rhs = rhs.borrow();
+            return self.mul_matrix(&rhs);
         }
         // Scalar scaling.
         let factor_pending = prepare(&self.ctx, other)?;
