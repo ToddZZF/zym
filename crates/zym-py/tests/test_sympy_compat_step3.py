@@ -59,6 +59,40 @@ def test_cancel_keeps_canonical_fraction_and_handles_big_rationals():
     assert sp.cancel(((x + 1) / sp.Integer(10**27)).cancel() - (x + 1) / sp.Integer(10**27)) == 0
 
 
+def test_cancel_large_fraction_guards_never_panic_and_stay_value_preserving():
+    real = _real_sympy()
+    x, y, z = sp.symbols("x y z")
+
+    def build(count):
+        return ((x + 1) * sum(y**i for i in range(count))) / (
+            (x**2 - 1) * sum(z**i for i in range(count))
+        )
+
+    # Below the 400-term guard the exact GCD must still cancel `x + 1`.
+    mid = build(90)
+    mid_numerator, mid_denominator = sp.fraction(mid)
+    mid_terms = len(sp.expand(mid_numerator).args) + len(sp.expand(mid_denominator).args)
+    assert mid_terms < 400
+    mid_out = mid.cancel()
+    assert mid_out != mid
+    assert real.simplify(real.sympify(mid_out) - real.sympify(mid)) == 0
+
+    # Above 400 expanded terms (and unrelated to the panic that used to occur
+    # while widening exponent fields) cancel returns the input untouched.
+    large = build(210)
+    large_numerator, large_denominator = sp.fraction(large)
+    large_terms = len(sp.expand(large_numerator).args) + len(sp.expand(large_denominator).args)
+    assert large_terms > 400
+    large_out = large.cancel()
+    assert large_out == large
+    assert real.simplify(real.sympify(large_out) - real.sympify(large)) == 0
+
+    # The 4096-operation early exit is also value-preserving.
+    many = sp.Add(*[sp.Symbol(f"a{index}") for index in range(5000)])
+    assert many.count_ops() > 4096
+    assert many.cancel() == many
+
+
 def test_numeric_ordering_is_exact_and_rejects_symbolic_relations():
     assert (sp.Integer(2) <= 0) is False
     assert (sp.Rational(1, 2) > 0) is True
