@@ -128,19 +128,40 @@ pub fn primitive_root(p: u64) -> u64 {
 
 /// Generates `count` distinct primes descending from `start`, using
 /// `start - 1` as the initial upper bound.
+///
+/// The result is cached per thread by `start`: the modular GCD and
+/// multi-modular linear-algebra pipelines request the same batch once per
+/// operation, and regenerating it with Miller–Rabin would dominate small
+/// symbolic solves.
 pub fn descending_primes(start: u64, count: usize) -> Vec<u64> {
-    let mut out = Vec::with_capacity(count);
-    let mut cur = start.saturating_sub(1);
-    while out.len() < count {
-        match prev_prime(cur) {
-            Some(p) => {
-                out.push(p);
-                cur = p - 1;
-            }
-            None => break,
-        }
+    std::thread_local! {
+        static CACHE: std::cell::RefCell<Vec<(u64, Vec<u64>)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
     }
-    out
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some((_, list)) = cache.iter().find(|(cached, _)| *cached == start) {
+            if list.len() >= count {
+                return list[..count].to_vec();
+            }
+        }
+        let mut out = Vec::with_capacity(count.max(8));
+        let mut cur = start.saturating_sub(1);
+        while out.len() < count {
+            match prev_prime(cur) {
+                Some(p) => {
+                    out.push(p);
+                    cur = p - 1;
+                }
+                None => break,
+            }
+        }
+        match cache.iter_mut().find(|(cached, _)| *cached == start) {
+            Some((_, list)) => *list = out.clone(),
+            None => cache.push((start, out.clone())),
+        }
+        out
+    })
 }
 
 /// Generates `count` distinct primes ascending from `start`, skipping any

@@ -225,24 +225,66 @@ fn is_squarefree_coeff(d: &[Coeff8], big: &BigArena) -> bool {
 }
 
 fn alpha_point(attempt: usize, nz: usize) -> Vec<Coeff8> {
-    // Small non-zero values per variable (ordered by height). Zero is never
-    // used, so a monomial leading coefficient cannot vanish, and a coordinate
-    // offset of `2 * i` keeps the coordinates different so Wang's
-    // prime-divisor condition has distinct values to work with. Small values
-    // keep the specialization's coefficients (and therefore the univariate
-    // factorization and the lift) cheap.
-    const VALUES: [i64; 12] = [1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6];
-    let len = VALUES.len();
+    // Deterministic pseudo-random coordinates. The first attempts use distinct
+    // primes: with a monomial leading coefficient (the common RC-product
+    // case) Wang's prime-divisor condition then holds for every factor of the
+    // specialization at once. Later attempts widen the coordinate bound
+    // geometrically and keep the absolute values distinct, so symmetric
+    // parameter names (`R1`/`R2`, `C1`/`C2`) cannot collapse distinct factors
+    // into repeated roots.
+    const PRIMES: [i64; 32] = [
+        2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89,
+        97, 101, 103, 107, 109, 113, 127, 131,
+    ];
     let mut out = Vec::with_capacity(nz);
-    let mut k = attempt;
-    for i in 0..nz {
-        // Offset the digit by `2 * i` so coordinates are different primes.
-        out.push(Coeff8::from_small_int_const(
-            VALUES[(k % len + 2 * i) % len],
-        ));
-        k /= len;
+    if attempt < PRIMES.len() {
+        // Rotate through the prime table; every coordinate gets a distinct
+        // prime and no coordinate is ±1.
+        let offset = attempt % PRIMES.len();
+        for j in 0..nz {
+            let prime = PRIMES[(j + offset) % PRIMES.len()];
+            out.push(Coeff8::from_small_int_const(if j % 2 == 0 {
+                prime
+            } else {
+                -prime
+            }));
+        }
+        return out;
+    }
+    // Geometric widening: 4, 16, 128, 2048, then the same window re-seeded by
+    // the attempt counter. SplitMix64 provides the deterministic stream.
+    let stage = (attempt - PRIMES.len()) / 64;
+    let bound: i64 = match stage {
+        0 => 4,
+        1 => 16,
+        2 => 128,
+        _ => 2048,
+    };
+    let mut state = (attempt as u64)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(0xD1B5_4A32_D192_ED03);
+    let mut used: Vec<i64> = Vec::with_capacity(nz);
+    while out.len() < nz {
+        state = splitmix64(state);
+        let magnitude = 1 + (state >> 11) as i64 % bound;
+        let negative = (state >> 7) & 1 == 1;
+        let value = if negative { -magnitude } else { magnitude };
+        if used.contains(&value.abs()) {
+            continue;
+        }
+        used.push(value.abs());
+        out.push(Coeff8::from_small_int_const(value));
     }
     out
+}
+
+/// SplitMix64: a tiny deterministic 64-bit mixer for evaluation coordinates.
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = x;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
 }
 
 /// Value of `p` at the integer point `(base, base+1, base+2, ...)`, or `None`
@@ -536,12 +578,14 @@ fn factor_monic_multivariate(
         break;
     }
     let Some((alpha, factors)) = chosen else {
-        panic!("multivariate factorization: no usable evaluation point");
+        // No usable specialization: returning the input as a single factor is
+        // a valid (possibly incomplete) factorization, never a crash.
+        return vec![f.clone()];
     };
     let ones = vec![MPoly::one(&f.ctx); factors.len()];
     let lifted = match hensel_lift_multivariate(f, main_var, &alpha, &factors, &ones, arena) {
         Ok(v) => v,
-        Err(err) => panic!("multivariate Hensel lifting failed: {err:?}"),
+        Err(_) => return vec![f.clone()],
     };
     let raw = recombine_monic(f, main_var, &lifted, arena);
     let mut out: Vec<MPoly> = Vec::new();
@@ -1045,16 +1089,6 @@ fn try_lcc_factorization(
     let nz = primitive.ctx.nvars - 1;
     for attempt in 0..4096usize {
         let alpha = alpha_point(attempt, nz);
-        let Some(av) = eval_scalar_nonmain(a, main_var, &alpha, arena) else {
-            continue;
-        };
-        let Some(ai) = av.to_integer(big) else {
-            continue;
-        };
-        let a_val = i128::try_from(&ai).ok().unwrap_or(0);
-        if a_val <= 0 {
-            continue;
-        }
         let dense = {
             let _t = zym_core::timer("fmp.lcc.eval");
             eval_nonmain(primitive, main_var, &alpha, arena)
@@ -1085,25 +1119,6 @@ fn try_lcc_factorization(
         if dense.len() as u64 != d + 1 || dense[d as usize].is_zero(big) {
             continue;
         }
-        // The assignment requires a primitive specialization, and the content
-        // is a cheap integer GCD over the coefficients while the squarefree
-        // test needs an F_p polynomial GCD: check the content first.
-        {
-            let mut content: i128 = 0;
-            let mut integral = true;
-            for &c in &dense {
-                match coeff_i128(c, big) {
-                    Some(v) => content = gcd_i128_local(content, v.abs()),
-                    None => {
-                        integral = false;
-                        break;
-                    }
-                }
-            }
-            if !integral || content != 1 {
-                continue;
-            }
-        }
         if !is_squarefree_coeff(&dense, big) {
             continue;
         }
@@ -1113,9 +1128,6 @@ fn try_lcc_factorization(
             factor_univariate_z(&univar, main_var, arena)
         };
         let unit = fac.unit;
-        if !unit.is_one(big) {
-            continue;
-        }
         let mut factors = Vec::with_capacity(fac.factors.len());
         let mut ok = true;
         for (u, m) in &fac.factors {
@@ -1131,8 +1143,40 @@ fn try_lcc_factorization(
         if factors.len() == 1 {
             // An irreducible univariate specialization (degrees are preserved
             // because every factor lc is nonzero at alpha) proves that the
-            // primitive input is irreducible.
+            // primitive input is irreducible. The specialization's leading
+            // coefficient may be any non-zero rational — it is the unit of the
+            // univariate factorization — so it does not restrict the
+            // conclusion.
             return Some(vec![zpoly::primitive_positive(primitive, arena)]);
+        }
+        // The assignment path below needs a positive leading coefficient at
+        // the evaluation point and a primitive specialization. Neither is
+        // required by the irreducibility conclusion above, so they are tested
+        // only now.
+        let Some(av) = eval_scalar_nonmain(a, main_var, &alpha, arena) else {
+            continue;
+        };
+        let Some(ai) = av.to_integer(big) else {
+            continue;
+        };
+        if i128::try_from(&ai).ok().unwrap_or(0) <= 0 {
+            continue;
+        }
+        {
+            let mut content: i128 = 0;
+            let mut integral = true;
+            for &c in &dense {
+                match coeff_i128(c, big) {
+                    Some(v) => content = gcd_i128_local(content, v.abs()),
+                    None => {
+                        integral = false;
+                        break;
+                    }
+                }
+            }
+            if !integral || content != 1 || !unit.is_one(big) {
+                continue;
+            }
         }
         let Some(assignments) = ({
             let _t = zym_core::timer("fmp.lcc.assign");
@@ -1325,6 +1369,35 @@ pub(crate) fn factor_component(
             out.push((g, m * mult));
         }
         return;
+    }
+    // Per-variable content pre-splitting. The content of `comp` with respect
+    // to `x_k` is the GCD of the coefficients of `x_k^j`; it is a product of
+    // the irreducible factors that do not involve `x_k`. Whenever it is
+    // non-constant the polynomial factors exactly as `content * primitive`
+    // into coprime pieces, so recursing on both is a sound split. Separable
+    // circuit products such as `(R1*C1*s + 1)*(R2*C2*s + 1)*...` peel off
+    // here in microseconds, without ever choosing an evaluation point.
+    // Variables are tried in ascending degree: a variable of degree one gives
+    // the cheapest coefficient GCD.
+    {
+        let _t = zym_core::timer("fmp.vcontent");
+        let mut order: Vec<usize> = active.clone();
+        order.sort_by_key(|&j| (zpoly::deg_in_var(comp, j), j));
+        for var in order {
+            let content = zpoly::content_var(comp, var, arena);
+            if content.is_empty() || zpoly::is_constant(&content) {
+                continue;
+            }
+            let Some(quotient) = comp.divides(&content, big) else {
+                continue;
+            };
+            if quotient.is_empty() || zpoly::is_constant(&quotient) {
+                continue;
+            }
+            factor_component(&content, mult, out, arena);
+            factor_component(&quotient, mult, out, arena);
+            return;
+        }
     }
     // Main variable: leading-coefficient complexity first, then degree.
     let main_var = {

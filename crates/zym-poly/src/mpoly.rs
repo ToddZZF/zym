@@ -192,6 +192,25 @@ impl MPoly {
         }
     }
 
+    /// Reconciles two operand packings when one side widened its exponent
+    /// fields (e.g. a power whose exponent no longer fits 8-bit fields).
+    ///
+    /// The monomial universe (region, variables, order) must agree; only the
+    /// field width may differ. Returns `None` when no repack is needed or when
+    /// the contexts describe different universes (callers keep their assertion
+    /// in that case).
+    pub fn align_contexts(a: &Self, b: &Self) -> Option<(Self, Self)> {
+        if a.ctx == b.ctx
+            || a.ctx.nvars != b.ctx.nvars
+            || a.ctx.ord != b.ctx.ord
+            || a.ctx.region != b.ctx.region
+        {
+            return None;
+        }
+        let bits = a.ctx.bits.max(b.ctx.bits);
+        Some((a.repack_to(bits), b.repack_to(bits)))
+    }
+
     /// Whether every exponent (and, for degree orderings, the total degree)
     /// fits the guard-bit budget of `ctx`.
     pub fn fits_in_ctx(&self, ctx: &MPolyCtx) -> bool {
@@ -900,6 +919,9 @@ fn memo_poly<'a>(
 }
 
 pub fn add_polys(a: &MPoly, b: &MPoly, arena: &Arena) -> MPoly {
+    if let Some((a, b)) = MPoly::align_contexts(a, b) {
+        return add_polys(&a, &b, arena);
+    }
     assert_eq!(a.ctx, b.ctx, "polynomial contexts must match");
     let mut out = MPoly::with_capacity(a.ctx.clone(), a.len() + b.len());
     merge_polys(&mut out, &a.exps, &a.coeffs, b, arena);
@@ -909,6 +931,9 @@ pub fn add_polys(a: &MPoly, b: &MPoly, arena: &Arena) -> MPoly {
 /// `a + b` consuming `a`, so the accumulator's context allocation is moved
 /// into the sum instead of cloned. `a` must be in descending monomial order.
 fn add_polys_move(a: MPoly, b: &MPoly, arena: &Arena) -> MPoly {
+    if let Some((a, b)) = MPoly::align_contexts(&a, b) {
+        return add_polys_move(a, &b, arena);
+    }
     assert_eq!(a.ctx, b.ctx, "polynomial contexts must match");
     let MPoly {
         coeffs, exps, ctx, ..

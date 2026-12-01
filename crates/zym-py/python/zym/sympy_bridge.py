@@ -292,7 +292,11 @@ def _leaf_from_sympy(sympy, core, node, ctx):
         bits = int(getattr(node, "_prec", 53) or 53)
         if bits > 53:
             sign, man, exponent, bc = node._mpf_
-            numerator = -man if sign else man
+            # `sympy` may hand back a `gmpy2.mpz` mantissa. Convert to a Python
+            # int first: `Fraction` would otherwise carry the mpz through as
+            # its numerator, and the zym `Float` constructor only takes the
+            # exact rational path for Python ints (it falls back to binary64).
+            numerator = -int(man) if sign else int(man)
             value = Fraction(numerator) * (Fraction(2) ** int(exponent))
             dps = max(15, int(round(int(bc) * 0.3010299956639812)))
             return ctx.import_expr(core.Float(value, dps))

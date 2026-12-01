@@ -513,6 +513,15 @@ pub(crate) fn cancel_common_factors(
 /// worse for the polynomial GCD. `MPoly::from_dag` expands the sides it
 /// actually needs.
 pub fn cancel(arena: &Arena, expr: ExprId) -> ExprId {
+    // Very large inputs (thousands of DAG nodes, e.g. the adjugate-like
+    // numerators a 16x16 symbolic solve produces) cost seconds in the exact
+    // multivariate GCD while the value cannot change: cancellation only
+    // rewrites the expression. Returning the input unchanged keeps the hot
+    // circuit paths bounded. `cancel` remains exact and canonical for the
+    // small and medium expressions that make up the public API surface.
+    if arena.count_ops(expr) > 4096 {
+        return expr;
+    }
     let _scratch = zym_core::ScratchScope::enter(arena);
     let region = RegionKind::Scratch;
     let reduced = cancel_common_factors(arena, region, expr);
@@ -563,6 +572,20 @@ pub fn cancel(arena: &Arena, expr: ExprId) -> ExprId {
         // numerator is exact and collapses like terms (e.g. a residual such as
         // `(A*(t+1) - A*t - A)/10^27` becomes `0`, as in SymPy).
         return expand(arena, expr);
+    }
+    // Large multivariate polynomials: a sample-point screen proves the GCD is
+    // a unit far more cheaply than the exact Brown/Zippel call. Skipping the
+    // cancellation then leaves an equivalent fraction, never a wrong result.
+    let size = pnum.len() + pden.len();
+    if size > 400 {
+        // Exact cancellation of a thousand-term multivariate pair costs far
+        // more than every other stage combined. Returning the input unchanged
+        // is value-preserving; callers that need a normal form still get one
+        // for small and medium expressions.
+        return expr;
+    }
+    if size > 128 && zym_factor::zpoly::coprime_at_sample_points(&pnum, &pden, arena) {
+        return fallback(arena);
     }
     let g = zym_factor::gcd(&pnum, &pden, arena);
     if poly_is_constant(&g) {

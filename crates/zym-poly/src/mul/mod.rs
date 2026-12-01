@@ -73,6 +73,10 @@ pub fn kronecker_prime(a: &NmodMPoly, b: &NmodMPoly) -> Option<&'static NttPrime
 /// 4. large (`min >= 512`) -> 4t-division threaded Johnson;
 /// 5. otherwise -> single-threaded Johnson.
 pub fn mul(a: &MPoly, b: &MPoly, arena: &Arena) -> MPoly {
+    if let Some((a, b)) = MPoly::align_contexts(a, b) {
+        return mul(&a, &b, arena);
+    }
+    assert_eq!(a.ctx, b.ctx, "polynomial contexts must match");
     if a.is_empty() || b.is_empty() {
         return MPoly::zero(&a.ctx);
     }

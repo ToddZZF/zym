@@ -70,6 +70,29 @@ fn lex(src: &str) -> Result<Vec<Token>, ParseError> {
     while i < bytes.len() {
         let start = i;
         let byte = bytes[i];
+        // Unicode identifiers (the bound variable `ξ` of root objects is the
+        // canonical case): a leading alphabetic character or underscore,
+        // followed by alphanumerics or underscores.
+        if !byte.is_ascii() {
+            let ch = src[i..].chars().next().expect("char boundary");
+            if ch.is_alphabetic() || ch == '_' {
+                let mut j = i + ch.len_utf8();
+                while j < bytes.len() {
+                    let next = src[j..].chars().next().expect("char boundary");
+                    if next.is_alphanumeric() || next == '_' {
+                        j += next.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                tokens.push(Token {
+                    kind: TokKind::Ident(src[start..j].to_string()),
+                    span: start..j,
+                });
+                i = j;
+                continue;
+            }
+        }
         match byte {
             b' ' | b'\t' | b'\r' | b'\n' => i += 1,
             b'0'..=b'9' => {

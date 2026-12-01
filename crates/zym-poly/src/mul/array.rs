@@ -1384,6 +1384,11 @@ pub(crate) fn mul_array_with_max(
     bmax: &[u64],
     arena: &Arena,
 ) -> MPoly {
+    if let Some((a, b)) = MPoly::align_contexts(a, b) {
+        let amax = a.max_per_var();
+        let bmax = b.max_per_var();
+        return mul_array_with_max(&a, &b, &amax, &bmax, arena);
+    }
     if a.is_empty() || b.is_empty() {
         return MPoly::zero(&a.ctx);
     }
