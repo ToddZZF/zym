@@ -7,6 +7,7 @@
 //! guessed: when `arena.ask` cannot decide it, the limit stays inert.
 
 use zym_core::{Arena, Coeff8, ConstId, ExprId, ExtKind, FunKind, Op, RegionKind, SymbolId};
+use zym_poly::mpoly::MPoly;
 
 use crate::series;
 use crate::util;
@@ -425,6 +426,13 @@ fn limit_at_infinity(
     pval: Val,
     depth: usize,
 ) -> Option<ExprId> {
+    // Rational functions at infinity: compare the degrees in the variable and
+    // return the leading-coefficient ratio directly. This covers the common
+    // transfer-function limits (for example an op-amp gain `A -> oo`) without
+    // entering the series or Gruntz machinery.
+    if let Some(value) = rational_limit_at_infinity(arena, expr, var, pval) {
+        return Some(value);
+    }
     // Direct extended-real evaluation.
     let direct = fold_val(arena, expr, var, pval, 1);
     if let Some(v) = direct.into_expr(arena) {
@@ -484,6 +492,166 @@ fn limit_at_infinity(
         return apply_leading_term(arena, var, c, e, log_sym, true, depth);
     }
     mrv_limit(arena, rewritten, var, depth)
+}
+
+/// Splits `expr` into `(numerator, denominator)` without expanding, or
+/// returns `None` when the expression contains a non-rational construct that
+/// depends on `var`.
+fn rational_parts(
+    arena: &Arena,
+    expr: ExprId,
+    var: SymbolId,
+    depth: usize,
+) -> Option<(ExprId, ExprId)> {
+    if depth > 64 {
+        return None;
+    }
+    if util::free_of(arena, expr, var) {
+        return Some((expr, ExprId::ONE));
+    }
+    match arena.op(expr) {
+        Op::Zero | Op::Int | Op::Rat => Some((expr, ExprId::ONE)),
+        Op::Sym => Some((expr, ExprId::ONE)),
+        Op::Add => {
+            let children = arena.children_of(expr);
+            let mut num = ExprId::ZERO;
+            let mut den = ExprId::ONE;
+            for &child in children {
+                let (n, d) = rational_parts(arena, child, var, depth + 1)?;
+                let left = arena.mul(RegionKind::Base, &[num, d]);
+                let right = arena.mul(RegionKind::Base, &[n, den]);
+                num = arena.add(RegionKind::Base, &[left, right]);
+                den = arena.mul(RegionKind::Base, &[den, d]);
+            }
+            Some((num, den))
+        }
+        Op::Mul => {
+            let mut num = ExprId::ONE;
+            let mut den = ExprId::ONE;
+            for &child in arena.children_of(expr) {
+                let (n, d) = rational_parts(arena, child, var, depth + 1)?;
+                num = arena.mul(RegionKind::Base, &[num, n]);
+                den = arena.mul(RegionKind::Base, &[den, d]);
+            }
+            Some((num, den))
+        }
+        Op::Pow => {
+            let children = arena.children_of(expr);
+            if children.len() != 2 {
+                return None;
+            }
+            let (n, d) = rational_parts(arena, children[0], var, depth + 1)?;
+            let (exp, exp_den) = util::rational(arena, children[1])?;
+            if exp_den != 1 {
+                return None;
+            }
+            let (base, exponent) = if exp >= 0 { (n, exp) } else { (d, -exp) };
+            let exponent = i64::try_from(exponent).ok()?;
+            let power = arena.pow(
+                RegionKind::Base,
+                base,
+                arena.int(RegionKind::Base, exponent),
+            );
+            let (other, other_exp) = if exp >= 0 { (d, exp) } else { (n, -exp) };
+            let other_exp = i64::try_from(other_exp).ok()?;
+            let other = arena.pow(
+                RegionKind::Base,
+                other,
+                arena.int(RegionKind::Base, other_exp),
+            );
+            // `power` is always the numerator (`d^{-e}` for a negative
+            // exponent) and `other` the denominator.
+            Some((power, other))
+        }
+        Op::Fun | Op::Ext => None,
+    }
+}
+
+/// Leading coefficient and degree of `p` in the variable at `var_index`.
+fn leading_in_var(p: &MPoly, var_index: usize, arena: &Arena) -> (u64, MPoly) {
+    let ctx = p.ctx.clone();
+    let mut vars = vec![0u64; ctx.nvars];
+    let mut degree = 0u64;
+    for i in 0..p.len() {
+        ctx.unpack(p.exps_of(i), &mut vars);
+        degree = degree.max(vars[var_index]);
+    }
+    let mut out = MPoly::new(ctx.clone());
+    for i in 0..p.len() {
+        ctx.unpack(p.exps_of(i), &mut vars);
+        if vars[var_index] != degree {
+            continue;
+        }
+        vars[var_index] = 0;
+        out.push_term(&ctx.pack(&vars), p.coeffs[i]);
+    }
+    out.normalize(arena);
+    (degree, out)
+}
+
+/// Collects the distinct symbols of `roots`, deterministically ordered.
+fn collect_unique_symbols(arena: &Arena, roots: &[ExprId]) -> Vec<ExprId> {
+    let mut seen = std::collections::BTreeSet::new();
+    for &root in roots {
+        for item in arena.post_order(root) {
+            let Ok((id, _)) = item else { continue };
+            if arena.op(id) == Op::Sym {
+                seen.insert(arena.node(id).payload);
+            }
+        }
+    }
+    seen.into_iter()
+        .map(|sym| arena.intern_sym(RegionKind::Base, SymbolId(sym)))
+        .collect()
+}
+
+fn rational_limit_at_infinity(
+    arena: &Arena,
+    expr: ExprId,
+    var: SymbolId,
+    pval: Val,
+) -> Option<ExprId> {
+    if arena.count_ops(expr) > 4096 {
+        return None;
+    }
+    let (num, den) = rational_parts(arena, expr, var, 0)?;
+    if num == ExprId::ZERO || den == ExprId::ZERO {
+        return None;
+    }
+    let mut gens = collect_unique_symbols(arena, &[num, den]);
+    let var_expr = arena.intern_sym(RegionKind::Base, var);
+    let var_index = gens.iter().position(|&g| g == var_expr)?;
+    if gens.is_empty() {
+        gens.push(var_expr);
+    }
+    let order = zym_poly::Ordering::Lex;
+    let pnum = MPoly::from_dag(arena, num, &gens, order).ok()?;
+    let pden = MPoly::from_dag(arena, den, &gens, order).ok()?;
+    if pden.is_empty() {
+        return None;
+    }
+    let (deg_num, lc_num) = leading_in_var(&pnum, var_index, arena);
+    let (deg_den, lc_den) = leading_in_var(&pden, var_index, arena);
+    let lc_num_expr = lc_num.to_dag(arena, RegionKind::Base, &gens);
+    let lc_den_expr = lc_den.to_dag(arena, RegionKind::Base, &gens);
+    if deg_num < deg_den {
+        return Some(ExprId::ZERO);
+    }
+    let inv = arena.pow(
+        RegionKind::Base,
+        lc_den_expr,
+        arena.int(RegionKind::Base, -1),
+    );
+    let ratio = zym_rules::cancel(arena, arena.mul(RegionKind::Base, &[lc_num_expr, inv]));
+    if deg_num == deg_den {
+        return Some(ratio);
+    }
+    let degree_gap = deg_num - deg_den;
+    let mut sign = sign_of(arena, ratio)?;
+    if pval == Val::NegInf && degree_gap % 2 == 1 {
+        sign = -sign;
+    }
+    Some(inf(arena, sign))
 }
 
 /// Gruntz mrv limit for `x -> +oo`.
