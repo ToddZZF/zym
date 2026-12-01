@@ -356,3 +356,86 @@ pub fn content_var(p: &MPoly, var: usize, arena: &Arena) -> MPoly {
     }
     acc
 }
+
+/// Sample points used by [`coprime_at_sample_points`].
+const COPRIME_POINTS: [[i64; 16]; 3] = [
+    [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53],
+    [
+        59, 61, 67, 71, 73, 79, 83, 89, 97, 101, 103, 107, 109, 113, 127, 131,
+    ],
+    [
+        137, 139, 149, 151, 157, 163, 167, 173, 179, 181, 191, 193, 197, 199, 211, 223,
+    ],
+];
+
+/// Cheap screen for a unit GCD over `Q[x_1, ..., x_n]`.
+///
+/// Evaluates the primitive parts of both operands at a few deterministic
+/// integer points and takes the exact integer GCD of each pair of values. A
+/// non-constant common factor of degree `d` vanishes or evaluates to `±1` at
+/// only a bounded number of points, so coprime values at several
+/// well-separated points are strong evidence that the exact GCD is a unit.
+///
+/// This is a simplification gate only: `false` means "run the exact GCD",
+/// while `true` lets callers keep an equivalent uncancelled fraction and skip
+/// a Brown/Zippel GCD that can take seconds on 15-variable circuit solutions.
+pub fn coprime_at_sample_points(a: &MPoly, b: &MPoly, arena: &Arena) -> bool {
+    let big = arena.big_for(a.ctx.region);
+    // Integer primitives: clearing the coefficient denominators makes the
+    // evaluated values integers, so an integer GCD of the values is a
+    // meaningful test for a shared polynomial factor. Rational values are all
+    // units over `Q` and would always look coprime.
+    let (Some(clear_a), Some(clear_b)) = (clear_denominators(a, big), clear_denominators(b, big))
+    else {
+        return false;
+    };
+    let pa = primitive_positive(&clear_a, arena);
+    let pb = primitive_positive(&clear_b, arena);
+    for points in &COPRIME_POINTS {
+        let (Some((an, ad)), Some((bn, bd))) = (
+            eval_rational_at_point(&pa, points, arena),
+            eval_rational_at_point(&pb, points, arena),
+        ) else {
+            continue;
+        };
+        if an == Integer::from(0u32) || bn == Integer::from(0u32) {
+            continue;
+        }
+        // gcd(x1/x2, y1/y2) = gcd(x1*y2, y1*x2) up to positive units.
+        let left = an * bd;
+        let right = bn * ad;
+        let g = left.unsigned_abs().gcd(right.unsigned_abs());
+        if g == malachite_nz::natural::Natural::from(1u32) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Exact rational value of `p` at an integer point.
+fn eval_rational_at_point(p: &MPoly, point: &[i64], arena: &Arena) -> Option<(Integer, Integer)> {
+    let big = arena.big_for(p.ctx.region);
+    let mut acc = Coeff8::ZERO;
+    let mut vars = vec![0u64; p.ctx.nvars];
+    for i in 0..p.len() {
+        p.ctx.unpack(p.exps_of(i), &mut vars);
+        let mut c = p.coeffs[i];
+        for (j, &e) in vars.iter().enumerate() {
+            if e == 0 {
+                continue;
+            }
+            let base = Coeff8::from_i128(i128::from(point[j]), big);
+            let mut power = Coeff8::ONE;
+            for _ in 0..e {
+                power = power.mul(base, big);
+            }
+            c = c.mul(power, big);
+        }
+        acc = acc.add(c, big);
+    }
+    if acc.is_zero(big) {
+        return None;
+    }
+    let value = acc.to_bigval(big);
+    Some((value.num, value.den))
+}
