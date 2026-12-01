@@ -124,6 +124,10 @@ pub fn mul(a: &MPoly, b: &MPoly, arena: &Arena) -> MPoly {
 /// avoids transform setup). Kronecker remains for the sparse-but-large-volume
 /// regime the array path rejects on fill ratio.
 pub fn mul_nmod(a: &NmodMPoly, b: &NmodMPoly) -> NmodMPoly {
+    debug_assert!(
+        johnson::is_strictly_descending_nmod(a) && johnson::is_strictly_descending_nmod(b),
+        "mul_nmod requires terms in descending monomial order; call normalize() first"
+    );
     if a.is_empty() || b.is_empty() {
         return NmodMPoly::zero(&a.ctx, a.mod_ctx);
     }

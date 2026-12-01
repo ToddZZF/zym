@@ -85,6 +85,11 @@ impl MPoly {
         self.coeffs[i]
     }
 
+    /// Appends a term verbatim.
+    ///
+    /// This does not maintain the descending monomial order that the
+    /// multiplication kernels rely on. Call [`Self::normalize`] after building
+    /// a polynomial from terms pushed in arbitrary order.
     pub fn push_term(&mut self, exp: &[u64], coeff: Coeff8) {
         self.exps.extend_from_slice(exp);
         self.coeffs.push(coeff);
@@ -562,6 +567,12 @@ impl NmodMPoly {
         &self.exps[i * w..(i + 1) * w]
     }
 
+    /// Appends a term verbatim, dropping it when its coefficient reduces to
+    /// zero.
+    ///
+    /// This does not maintain the descending monomial order that the
+    /// multiplication kernels rely on. Call [`Self::normalize`] after building
+    /// a polynomial from terms pushed in arbitrary order.
     pub fn push_term(&mut self, exp: &[u64], coeff: u64) {
         let c = coeff % self.mod_ctx.n;
         if c == 0 {

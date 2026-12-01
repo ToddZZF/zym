@@ -80,8 +80,13 @@ fn pack_exp(ctx: &crate::ctx::MPolyCtx, e: u64) -> u64 {
 /// Each prime contributes an independent 30-bit convolution; Garner
 /// reconstruction modulo `m` (never the full integer) recovers the product.
 /// The prime set is sized so the CRT modulus exceeds every integer
-/// convolution coefficient, which is what makes the modular reconstruction
-/// valid.
+/// convolution coefficient, which is what makes the reconstruction valid.
+///
+/// Digits are extracted from the *exact* mixed-radix partial value reduced
+/// modulo the next prime, rebuilt from the digits already emitted:
+/// `X_{i-1} mod p_i = sum_{j<i} (M_j mod p_i) * t_j`. Reducing the partial
+/// value through `m` first would not preserve that residue when the target
+/// modulus differs from the CRT primes.
 fn convolve_multi_prime(
     a: &NmodMPoly,
     b: &NmodMPoly,
@@ -108,11 +113,17 @@ fn convolve_multi_prime(
         }
         chosen.push(prime);
         product_bits += 32 - prime.p.leading_zeros();
-        if product_bits >= bound_bits {
+        // The bit lengths of the primes over-estimate their product by up to
+        // k - 1 bits (each `p_i > 2^(b_i - 1)`). Require the conservative
+        // lower bound so the CRT modulus provably exceeds the largest integer
+        // coefficient `min_len * (m - 1)^2`.
+        let guaranteed_bits = product_bits - chosen.len() as u32 + 1;
+        if guaranteed_bits >= bound_bits {
             break;
         }
     }
-    if product_bits < bound_bits || chosen.is_empty() {
+    let guaranteed_bits = product_bits - chosen.len() as u32 + 1;
+    if chosen.is_empty() || guaranteed_bits < bound_bits {
         return None;
     }
 
@@ -125,34 +136,48 @@ fn convolve_multi_prime(
 
     // Garner digits: x = sum_i M_i * t_i with M_i = prod_{j<i} p_j, computed
     // modulo the target modulus. A 30-bit digit times a 64-bit M_i fits u128.
+    // `mj_mod[i][j]` is `M_j mod p_i`, used to recover the exact partial value
+    // modulo `p_i` without ever materialising the full integer.
     let m128 = m as u128;
-    let mut prefix: Vec<u128> = Vec::with_capacity(chosen.len());
-    let mut inverses: Vec<u128> = Vec::with_capacity(chosen.len());
+    let k = chosen.len();
+    let mut prefix: Vec<u128> = Vec::with_capacity(k);
+    let mut inverses: Vec<u128> = Vec::with_capacity(k);
+    let mut mj_mod: Vec<Vec<u64>> = Vec::with_capacity(k);
     let mut prod_mod_m: u128 = 1;
     for (i, prime) in chosen.iter().enumerate() {
         let p = prime.p as u128;
         prefix.push(prod_mod_m);
         // M_i = prod_{j<i} p_j as an exact integer; recompute it modulo p_i
-        // incrementally (the full product exceeds u128 for large prime sets).
+        // incrementally (the full product exceeds u128 for large prime sets)
+        // and retain the intermediate prefixes for digit extraction.
         let mut m_mod_p: u64 = 1;
+        let mut row: Vec<u64> = Vec::with_capacity(i);
         for prev in &chosen[..i] {
+            row.push(m_mod_p);
             m_mod_p = ((m_mod_p as u128 * prev.p as u128) % p) as u64;
         }
         let inv = crate::fft::ntt30::inv_mod(m_mod_p as u32, prime.p) as u128;
         inverses.push(inv);
+        mj_mod.push(row);
         prod_mod_m = (prod_mod_m * p) % m128;
     }
 
     let mut out = vec![0u64; need];
-    for (k, slot) in out.iter_mut().enumerate() {
+    let mut digits = vec![0u64; k];
+    for (slot_idx, slot) in out.iter_mut().enumerate() {
         let mut x: u128 = 0;
         for (i, prime) in chosen.iter().enumerate() {
-            let p = prime.p as u128;
-            let r = residues[i][k] as u128;
-            let cur = x % p;
-            let diff = (r + p - cur) % p;
-            let t = (diff * inverses[i]) % p;
-            x = (x + prefix[i] * t) % m128;
+            let p = prime.p as u64;
+            // X_{i-1} mod p_i, rebuilt from the digits computed so far.
+            let mut cur: u64 = 0;
+            for (j, &mj) in mj_mod[i].iter().enumerate() {
+                cur = ((cur as u128 + mj as u128 * digits[j] as u128) % p as u128) as u64;
+            }
+            let r = residues[i][slot_idx] as u64;
+            let diff = if r >= cur { r - cur } else { r + p - cur };
+            let t = ((diff as u128 * inverses[i]) % p as u128) as u64;
+            digits[i] = t;
+            x = (x + prefix[i] * t as u128) % m128;
         }
         *slot = x as u64;
     }

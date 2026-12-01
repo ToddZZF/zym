@@ -433,6 +433,10 @@ fn johnson_band(
 // ----------------------------------------------------------------------
 
 pub fn mul_johnson_nmod(a: &NmodMPoly, b: &NmodMPoly) -> NmodMPoly {
+    debug_assert!(
+        is_strictly_descending_nmod(a) && is_strictly_descending_nmod(b),
+        "mul_johnson_nmod requires terms in descending monomial order; call normalize() first"
+    );
     if a.is_empty() || b.is_empty() {
         return NmodMPoly::zero(&a.ctx, a.mod_ctx);
     }
@@ -592,7 +596,7 @@ fn rank_thresholds_nmod(
     out
 }
 
-fn is_strictly_descending_nmod(p: &NmodMPoly) -> bool {
+pub(crate) fn is_strictly_descending_nmod(p: &NmodMPoly) -> bool {
     for i in 1..p.len() {
         if !crate::monomial::monomial_cmp(&p.ctx, p.exps_of(i - 1), p.exps_of(i)).is_gt() {
             return false;
