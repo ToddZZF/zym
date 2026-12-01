@@ -5,11 +5,12 @@ use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
 use foldhash::fast::FixedState;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use std::hash::{BuildHasher, Hasher};
 
 use crate::coeff::{BigArena, Coeff8};
 use crate::intern::{ShardedIndex, Slot8};
+use crate::mp::BigFloat;
 use crate::node::{
     custom_fun_flags, fun_flags, fun_kind_from_flags, is_custom_fun_flags, ExprId, ExtKind,
     ExtNode, FeatFlags, FunKind, Node8, NodeFlags, NodeMeta, Op, WIDE_ARITY,
@@ -349,6 +350,34 @@ impl<T, const SHIFT: usize> ChunkedVec<T, SHIFT> {
     }
 }
 
+impl<T, const SHIFT: usize> ChunkedVec<T, SHIFT> {
+    /// Drops every initialised element and resets the length.
+    ///
+    /// Unlike [`ChunkedVec::clear`] this takes `&self`, so the caller must
+    /// guarantee exclusive access (no other thread and no live reference may
+    /// touch an index below the old length). Every index below `len()` must
+    /// have been written exactly once, which holds for the arena side tables
+    /// (they reserve one slot and immediately initialise it under a lock).
+    pub fn clear_owned_shared(&self) {
+        let len = self.len.load(Ordering::Acquire);
+        if std::mem::needs_drop::<T>() {
+            for idx in 0..len {
+                let ci = Self::chunk_index(idx);
+                let off = Self::chunk_offset(idx);
+                if let Some(ptr) = self.installed_chunk(ci) {
+                    // Safety: the caller guarantees exclusive access and that
+                    // this index was initialised; it is dropped exactly once
+                    // because the length is reset to zero afterwards.
+                    unsafe {
+                        std::ptr::drop_in_place((*ptr.add(off)).get().cast::<T>());
+                    }
+                }
+            }
+        }
+        self.len.store(0, Ordering::Release);
+    }
+}
+
 impl<T: Copy, const SHIFT: usize> ChunkedVec<T, SHIFT> {
     #[inline]
     pub fn get(&self, idx: usize) -> T {
@@ -405,6 +434,19 @@ pub struct RegionStorage {
     /// entries are reclaimed by `reset_scratch`.
     pub ext: ChunkedVec<ExtNode, NODE_CHUNK_SHIFT>,
     pub index: ShardedIndex,
+    /// Arbitrary-precision float side table. Values are owned (heap backed
+    /// mantissas), so scratch entries are dropped by `reset_shared`.
+    ///
+    /// Appended after the hot fields so their offsets (and the cache layout
+    /// of the interning fast path) are unchanged.
+    pub bigfloats: ChunkedVec<BigFloat, NODE_CHUNK_SHIFT>,
+    /// Content-hash index for deduplicating `bigfloats`.
+    bigfloat_index: RwLock<BigFloatIndex>,
+}
+
+#[derive(Default)]
+struct BigFloatIndex {
+    map: std::collections::HashMap<u64, Vec<u32>>,
 }
 
 fn chunked_vec<T, const SHIFT: usize>(compact: bool) -> ChunkedVec<T, SHIFT> {
@@ -424,6 +466,10 @@ impl RegionStorage {
             meta: chunked_vec(compact),
             coeffs: chunked_vec(compact),
             ext: chunked_vec(compact),
+            // BigFloat leaves are rare; start with a single-slot directory
+            // and let it grow on demand.
+            bigfloats: ChunkedVec::with_dir(1),
+            bigfloat_index: RwLock::new(BigFloatIndex::default()),
             index: ShardedIndex::new(shards),
         }
     }
@@ -493,6 +539,8 @@ impl RegionStorage {
         self.meta.clear();
         self.coeffs.clear();
         self.ext.clear();
+        self.bigfloats.clear();
+        self.bigfloat_index.write().map.clear();
         self.index.reset();
     }
 
@@ -506,6 +554,8 @@ impl RegionStorage {
         self.meta.reset_len();
         self.coeffs.reset_len();
         self.ext.reset_len();
+        self.bigfloats.clear_owned_shared();
+        self.bigfloat_index.write().map.clear();
         self.index.reset_shared();
     }
 
@@ -795,8 +845,13 @@ impl Arena {
             }
             Op::Ext => {
                 let ext = src.ext_of(id)?;
-                let kids = copy_children(memo)?;
-                self.intern_ext(kind, ext, &kids)
+                if ext.kind == ExtKind::BigFloat {
+                    let bf = src.bigfloat_of(id)?.clone();
+                    self.bigfloat(kind, bf)
+                } else {
+                    let kids = copy_children(memo)?;
+                    self.intern_ext(kind, ext, &kids)
+                }
             }
         };
         memo.insert(id, out);
@@ -993,6 +1048,70 @@ impl Arena {
     #[inline]
     pub fn const_id(&self, id: ExprId) -> Option<crate::node::ConstId> {
         self.ext_of(id)?.const_id()
+    }
+
+    /// Whether `id` is an arbitrary-precision float leaf.
+    #[inline]
+    pub fn is_bigfloat(&self, id: ExprId) -> bool {
+        matches!(self.ext_of(id), Some(e) if e.kind == ExtKind::BigFloat)
+    }
+
+    /// Value of an `ExtKind::BigFloat` leaf.
+    #[inline]
+    pub fn bigfloat_of(&self, id: ExprId) -> Option<&BigFloat> {
+        let ext = self.ext_of(id)?;
+        if ext.kind != ExtKind::BigFloat {
+            return None;
+        }
+        let region = self.region_of(id);
+        let idx = ext.aux_lo as usize;
+        if idx < region.bigfloats.len() {
+            Some(region.bigfloats.get_ref(idx))
+        } else {
+            None
+        }
+    }
+
+    /// Interns an arbitrary-precision float leaf.
+    ///
+    /// Non-finite values canonicalize to the corresponding mathematical
+    /// constant and exact zero to the ordinary `f64` zero leaf (matching
+    /// [`Arena::float`]). Finite non-zero values are deduplicated by exact
+    /// `(val, prec)` content, so repeated conversions never grow the side
+    /// table.
+    pub fn bigfloat(&self, kind: RegionKind, bf: BigFloat) -> ExprId {
+        match &bf.val {
+            crate::mp::BigFloatVal::NaN => return self.const_in(kind, crate::node::ConstId::NaN),
+            crate::mp::BigFloatVal::Inf => {
+                return self.const_in(kind, crate::node::ConstId::Infinity)
+            }
+            crate::mp::BigFloatVal::NegInf => {
+                return self.const_in(kind, crate::node::ConstId::NegInfinity)
+            }
+            crate::mp::BigFloatVal::Zero => return self.float(kind, 0.0),
+            crate::mp::BigFloatVal::Finite { .. } => {}
+        }
+        let hash = bf.content_hash();
+        let prec = bf.prec;
+        let region = self.region(kind);
+        let idx = {
+            let mut index = region.bigfloat_index.write();
+            let found = index.map.get(&hash).and_then(|ids| {
+                ids.iter()
+                    .copied()
+                    .find(|&i| region.bigfloats.get_ref(i as usize) == &bf)
+            });
+            match found {
+                Some(i) => i,
+                None => {
+                    let i = region.bigfloats.reserve(1);
+                    region.bigfloats.set(i, bf);
+                    index.map.entry(hash).or_default().push(i as u32);
+                    i as u32
+                }
+            }
+        };
+        self.intern_ext(kind, ExtNode::new(ExtKind::BigFloat, 0, idx, prec), &[])
     }
 
     /// Registers a symbol and returns its name-based content hash.
@@ -1243,17 +1362,34 @@ impl Arena {
         let mut ext = ext;
         ext._pad = 0;
         ext.first_child = 0;
-        if ext.kind == ExtKind::Float {
+        if matches!(ext.kind, ExtKind::Float | ExtKind::BigFloat) {
             self.has_float.store(true, Ordering::Relaxed);
         }
         let flags = ext_flags(ext.kind);
         let region = self.region(kind);
-        let hash64 = self.hash_ext(
-            flags,
-            &ext,
-            arity,
-            children.iter().map(|&c| self.meta(c).hash64),
-        );
+        // BigFloat leaves hash by value, not by side-table index, so the same
+        // number has the same canonical hash in Base and Scratch (and in two
+        // independent arenas), exactly like big coefficient leaves.
+        let hash64 = if ext.kind == ExtKind::BigFloat {
+            let key = if (ext.aux_lo as usize) < region.bigfloats.len() {
+                region.bigfloats.get_ref(ext.aux_lo as usize).content_hash()
+            } else {
+                ext.content_key()
+            };
+            self.hash_ext_keyed(
+                flags,
+                key,
+                arity,
+                children.iter().map(|&c| self.meta(c).hash64),
+            )
+        } else {
+            self.hash_ext(
+                flags,
+                &ext,
+                arity,
+                children.iter().map(|&c| self.meta(c).hash64),
+            )
+        };
         let h32 = hash64 as u32;
         let th = ShardedIndex::slot_hash(h32);
         let shard = region.index.shard_for(hash64);
@@ -1765,7 +1901,15 @@ impl Arena {
                                     .scratch
                                     .ext_entry(n)
                                     .expect("extension record for scratch node");
-                                self.intern_ext(RegionKind::Base, ext, &[])
+                                if ext.kind == ExtKind::BigFloat {
+                                    let bf = self
+                                        .bigfloat_of(id)
+                                        .expect("scratch bigfloat value")
+                                        .clone();
+                                    self.bigfloat(RegionKind::Base, bf)
+                                } else {
+                                    self.intern_ext(RegionKind::Base, ext, &[])
+                                }
                             }
                             Op::Fun => {
                                 if let Some(func) = self.fun_custom_symbol(id) {
@@ -1813,7 +1957,15 @@ impl Arena {
                             .scratch
                             .ext_entry(n)
                             .expect("extension record for scratch node");
-                        self.intern_ext(RegionKind::Base, ext, &scratch.children)
+                        if ext.kind == ExtKind::BigFloat {
+                            let bf = self
+                                .bigfloat_of(id)
+                                .expect("scratch bigfloat value")
+                                .clone();
+                            self.bigfloat(RegionKind::Base, bf)
+                        } else {
+                            self.intern_ext(RegionKind::Base, ext, &scratch.children)
+                        }
                     } else if n.op() == Op::Fun && is_custom_fun_flags(n.flags) {
                         let func = self.fun_custom_symbol(id).expect("custom function symbol");
                         self.intern_custom_fun(RegionKind::Base, func, &scratch.children)
@@ -1883,6 +2035,18 @@ impl Arena {
         self.base.ext.len()
     }
 
+    /// Number of live arbitrary-precision float values in the scratch region.
+    #[inline]
+    pub fn scratch_bigfloat_count(&self) -> usize {
+        self.scratch.bigfloats.len()
+    }
+
+    /// Number of live arbitrary-precision float values in the base region.
+    #[inline]
+    pub fn base_bigfloat_count(&self) -> usize {
+        self.base.bigfloats.len()
+    }
+
     #[inline]
     pub fn base_children_count(&self) -> usize {
         self.base.children.len()
@@ -1895,7 +2059,7 @@ impl Arena {
 #[inline]
 pub(crate) const fn ext_flags(kind: ExtKind) -> u8 {
     match kind {
-        ExtKind::Float => 0,
+        ExtKind::Float | ExtKind::BigFloat => 0,
         _ => NodeFlags::EXACT,
     }
 }
@@ -1905,7 +2069,7 @@ pub(crate) const fn ext_flags(kind: ExtKind) -> u8 {
 const fn ext_kind_feat(kind: ExtKind) -> u32 {
     match kind {
         ExtKind::Complex => FeatFlags::HAS_COMPLEX,
-        ExtKind::Float => FeatFlags::HAS_FLOAT,
+        ExtKind::Float | ExtKind::BigFloat => FeatFlags::HAS_FLOAT,
         ExtKind::Const => FeatFlags::HAS_CONST,
         ExtKind::Relation => FeatFlags::HAS_RELATION,
         ExtKind::Set => FeatFlags::HAS_SET,
@@ -1919,7 +2083,7 @@ const fn ext_kind_feat(kind: ExtKind) -> u32 {
 #[inline]
 const fn ext_ops(kind: ExtKind) -> u32 {
     match kind {
-        ExtKind::Const | ExtKind::Float | ExtKind::Complex => 0,
+        ExtKind::Const | ExtKind::Float | ExtKind::BigFloat | ExtKind::Complex => 0,
         _ => 1,
     }
 }

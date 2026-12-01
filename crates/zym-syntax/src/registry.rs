@@ -272,6 +272,8 @@ pub(crate) enum Structural {
     Pow,
     /// Exact `ExtKind::Float` leaf from an `f64` literal.
     Float,
+    /// Arbitrary-precision leaf: `bigfloat(<prec>, <decimal>)`.
+    BigFloat,
     /// Generic extension record `(kind, sub, aux_lo, aux_hi, children...)`.
     Ext,
     Piecewise,
@@ -300,6 +302,7 @@ pub(crate) fn infix_structural(name: &str) -> Option<Structural> {
     Some(match name {
         "pow" => Structural::Pow,
         "float" => Structural::Float,
+        "bigfloat" => Structural::BigFloat,
         "ext" => Structural::Ext,
         "piecewise" => Structural::Piecewise,
         "union" => Structural::Union,
@@ -326,6 +329,7 @@ pub(crate) fn latex_structural(name: &str) -> Option<Structural> {
     Some(match name {
         "pow" => Structural::Pow,
         "float" => Structural::Float,
+        "bigfloat" => Structural::BigFloat,
         "ext" => Structural::Ext,
         "piecewise" => Structural::Piecewise,
         "union" => Structural::Union,

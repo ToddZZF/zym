@@ -559,6 +559,60 @@ fn facts_float(v: f64) -> Facts {
     f
 }
 
+fn facts_bigfloat(bf: &crate::mp::BigFloat) -> Facts {
+    use crate::mp::BigFloatVal;
+    let mut f = Facts::number_atom();
+    match &bf.val {
+        BigFloatVal::Zero => {
+            f.set_true(Predicate::NonNegative);
+            f.set_true(Predicate::NonPositive);
+            f.set_false(Predicate::NonZero);
+            f.set_false(Predicate::Positive);
+            f.set_false(Predicate::Negative);
+        }
+        BigFloatVal::Finite { neg: false, .. } => {
+            if bf.is_integer() {
+                f.set_true(Predicate::Integer);
+                f.set_true(Predicate::Rational);
+            } else {
+                f.set_false(Predicate::Integer);
+            }
+            f.set_true(Predicate::NonZero);
+            f.set_true(Predicate::Positive);
+            f.set_true(Predicate::NonNegative);
+            f.set_false(Predicate::Negative);
+            f.set_false(Predicate::NonPositive);
+        }
+        BigFloatVal::Finite { neg: true, .. } => {
+            if bf.is_integer() {
+                f.set_true(Predicate::Integer);
+                f.set_true(Predicate::Rational);
+            } else {
+                f.set_false(Predicate::Integer);
+            }
+            f.set_true(Predicate::NonZero);
+            f.set_true(Predicate::Negative);
+            f.set_true(Predicate::NonPositive);
+            f.set_false(Predicate::Positive);
+            f.set_false(Predicate::NonNegative);
+        }
+        BigFloatVal::Inf => {
+            f.set_false(Predicate::Finite);
+            f.set_true(Predicate::NonZero);
+            f.set_true(Predicate::Positive);
+            f.set_true(Predicate::NonNegative);
+        }
+        BigFloatVal::NegInf => {
+            f.set_false(Predicate::Finite);
+            f.set_true(Predicate::NonZero);
+            f.set_true(Predicate::Negative);
+            f.set_true(Predicate::NonPositive);
+        }
+        BigFloatVal::NaN => return Facts::default(),
+    }
+    f
+}
+
 fn facts_add(children: &[Facts]) -> Facts {
     if children.is_empty() {
         return facts_zero();
@@ -648,6 +702,20 @@ fn facts_mul(children: &[Facts]) -> Facts {
     if all(Predicate::Real) {
         f.set_true(Predicate::Real);
         f.set_true(Predicate::Complex);
+    } else if all(Predicate::Complex) {
+        // A single non-real factor times real factors stays non-real.
+        let nonreal: Vec<&Facts> = children
+            .iter()
+            .filter(|c| c.is_false(Predicate::Real))
+            .collect();
+        if nonreal.len() == 1
+            && children
+                .iter()
+                .filter(|c| !std::ptr::eq(*c, nonreal[0]))
+                .all(|c| c.is_true(Predicate::Real))
+        {
+            f.set_false(Predicate::Real);
+        }
     }
     if all(Predicate::Integer) {
         f.set_true(Predicate::Integer);
@@ -728,6 +796,141 @@ fn facts_mul(children: &[Facts]) -> Facts {
     } else if all(Predicate::Integer) && any(Predicate::Even) {
         f.set_true(Predicate::Even);
         f.set_false(Predicate::Odd);
+    }
+    f
+}
+
+/// Whether `id` is definitely `I` times a non-zero real expression.
+fn is_pure_imaginary(arena: &Arena, id: ExprId, memo: &HashMap<ExprId, Facts>) -> bool {
+    if arena.const_id(id) == Some(ConstId::I) {
+        return true;
+    }
+    if arena.op(id) != Op::Mul {
+        return false;
+    }
+    let children = arena.children_of(id);
+    let Some(i_pos) = children
+        .iter()
+        .position(|&c| arena.const_id(c) == Some(ConstId::I))
+    else {
+        return false;
+    };
+    let mut has_real = false;
+    for (index, &c) in children.iter().enumerate() {
+        if index == i_pos {
+            continue;
+        }
+        let Some(facts) = memo.get(&c) else {
+            return false;
+        };
+        if !facts.is_true(Predicate::Real) {
+            return false;
+        }
+        has_real = true;
+    }
+    has_real
+        && memo
+            .get(&id)
+            .map(|f| f.is_true(Predicate::NonZero))
+            .unwrap_or(false)
+}
+
+/// A sum `real + I*imag` with a definitely non-zero imaginary part is
+/// definitely non-real and non-zero.
+fn add_definite_complex(arena: &Arena, id: ExprId, memo: &HashMap<ExprId, Facts>, f: &mut Facts) {
+    let mut saw_imag = false;
+    for &child in arena.children_of(id) {
+        let Some(facts) = memo.get(&child) else {
+            return;
+        };
+        if facts.is_true(Predicate::Real) {
+            continue;
+        }
+        if is_pure_imaginary(arena, child, memo) {
+            saw_imag = true;
+            continue;
+        }
+        return;
+    }
+    if !saw_imag {
+        return;
+    }
+    let all_finite = arena.children_of(id).iter().all(|c| {
+        memo.get(c)
+            .map(|x| x.is_true(Predicate::Finite))
+            .unwrap_or(false)
+    });
+    f.set_true(Predicate::Complex);
+    f.set_false(Predicate::Real);
+    f.set_true(Predicate::NonZero);
+    if all_finite {
+        f.set_true(Predicate::Finite);
+    }
+}
+
+/// Facts for a circuit-parallel node from its branch facts.
+fn facts_parallel(arena: &Arena, id: ExprId, memo: &HashMap<ExprId, Facts>) -> Facts {
+    let mut f = Facts::default();
+    let children = arena.children_of(id);
+    if children.is_empty() {
+        return f;
+    }
+    let facts: Vec<Facts> = children
+        .iter()
+        .filter_map(|c| memo.get(c).copied())
+        .collect();
+    if facts.len() != children.len() {
+        return f;
+    }
+    let all = |p: Predicate| facts.iter().all(|c| c.is_true(p));
+    let finite = all(Predicate::Finite);
+    if finite && all(Predicate::Positive) {
+        f.set_true(Predicate::Positive);
+        f.set_true(Predicate::NonNegative);
+        f.set_true(Predicate::NonZero);
+        f.set_true(Predicate::Real);
+        f.set_true(Predicate::Complex);
+        f.set_true(Predicate::Finite);
+    } else if finite && all(Predicate::Negative) {
+        f.set_true(Predicate::Negative);
+        f.set_true(Predicate::NonPositive);
+        f.set_true(Predicate::NonZero);
+        f.set_true(Predicate::Real);
+        f.set_true(Predicate::Complex);
+        f.set_true(Predicate::Finite);
+    }
+    f
+}
+
+/// Facts for user-defined functions `re`, `im`, `arg`, `conjugate`.
+fn facts_custom(arena: &Arena, id: ExprId, arg: Facts) -> Facts {
+    let Some(sym) = arena.fun_custom_symbol(id) else {
+        return Facts::default();
+    };
+    let name = arena.symbols.name(sym);
+    let mut f = Facts::default();
+    match name {
+        "re" | "im" | "arg" => {
+            // Real/complex parts and the argument are always real (possibly
+            // an extended real); finiteness needs a finite input.
+            f.set_true(Predicate::Real);
+            f.set_true(Predicate::Complex);
+            if arg.is_true(Predicate::Finite) {
+                f.set_true(Predicate::Finite);
+            }
+        }
+        "conjugate" | "conj" => {
+            if arg.is_true(Predicate::Complex) {
+                f.set_true(Predicate::Complex);
+            }
+            if arg.is_true(Predicate::Real) {
+                f.set_true(Predicate::Real);
+            }
+            if arg.is_true(Predicate::Finite) {
+                f.set_true(Predicate::Finite);
+            }
+        }
+        _ => {}
     }
     f
 }
@@ -996,6 +1199,10 @@ fn facts_ext(
             None => Facts::default(),
         },
         ExtKind::Float => facts_float(f64::from_bits(ext.aux_u64())),
+        ExtKind::BigFloat => match arena.bigfloat_of(id) {
+            Some(bf) => facts_bigfloat(bf),
+            None => Facts::default(),
+        },
         ExtKind::Complex => {
             let mut f = Facts::default();
             f.set_true(Predicate::Complex);
@@ -1033,6 +1240,7 @@ fn facts_ext(
             }
             f
         }
+        ExtKind::Parallel => facts_parallel(arena, id, memo),
         ExtKind::Relation | ExtKind::Set | ExtKind::Logic | ExtKind::Order => {
             let mut f = Facts::default();
             for p in Predicate::ALL {
@@ -1119,7 +1327,9 @@ impl Arena {
                     .iter()
                     .map(|c| memo.get(c).copied().unwrap_or_default())
                     .collect();
-                facts_add(&facts)
+                let mut out = facts_add(&facts);
+                add_definite_complex(self, id, memo, &mut out);
+                out
             }
             Op::Mul => {
                 let facts: Vec<Facts> = self
@@ -1144,7 +1354,11 @@ impl Arena {
                     .first()
                     .and_then(|c| memo.get(c).copied())
                     .unwrap_or_default();
-                facts_fun(self, id, arg)
+                if self.fun_kind(id).is_some() {
+                    facts_fun(self, id, arg)
+                } else {
+                    facts_custom(self, id, arg)
+                }
             }
             Op::Ext => match self.ext_of(id) {
                 Some(ext) => facts_ext(self, id, ext, memo),

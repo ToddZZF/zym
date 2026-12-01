@@ -69,6 +69,11 @@ pub(crate) fn float_expr(arena: &Arena, value: f64) -> ExprId {
     }
 }
 
+/// Exact arbitrary-precision leaf.
+pub(crate) fn bigfloat_expr(arena: &Arena, value: zym_core::BigFloat) -> ExprId {
+    arena.bigfloat(B::Base, value)
+}
+
 #[inline]
 pub(crate) fn add_expr(arena: &Arena, lhs: ExprId, rhs: ExprId) -> ExprId {
     arena.add(B::Base, &[lhs, rhs])

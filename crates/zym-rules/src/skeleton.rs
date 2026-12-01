@@ -215,10 +215,14 @@ fn copy_view(arena: &Arena, expr: ExprId, mode: Mode) -> (ExprId, Vec<SymbolId>,
                 // leak its value into the topology hash.
                 let maskable = mode == Mode::Skeleton
                     && arena.children_of(id).is_empty()
-                    && matches!(ext.kind, ExtKind::Float | ExtKind::Const);
+                    && matches!(
+                        ext.kind,
+                        ExtKind::Float | ExtKind::BigFloat | ExtKind::Const
+                    );
                 if maskable {
                     let value = match ext.kind {
                         ExtKind::Float => f64::from_bits(ext.aux_u64()),
+                        ExtKind::BigFloat => arena.float_value(id).unwrap_or(f64::NAN),
                         ExtKind::Const => ext.const_id().map(|c| c.to_f64()).unwrap_or(f64::NAN),
                         _ => unreachable!(),
                     };

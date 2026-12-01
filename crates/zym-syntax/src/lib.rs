@@ -181,6 +181,12 @@ pub struct FormatConfig {
     /// Default `false`; see [`ParseConfig::circuit_parallel_op`]. LaTeX always
     /// prints `\parallel`, independent of this flag.
     pub circuit_parallel_op: bool,
+    /// Print arbitrary-precision leaves as clean decimal/scientific numbers
+    /// instead of the lossless `bigfloat(<prec>, <decimal>)` escape.
+    ///
+    /// Default `false`: the default output stays losslessly parseable. Facades
+    /// that target human/SymPy-compatible display enable this flag.
+    pub pretty_bigfloat: bool,
 }
 
 impl Default for FormatConfig {
@@ -191,6 +197,7 @@ impl Default for FormatConfig {
             e_as_constant: true,
             i_as_constant: true,
             circuit_parallel_op: false,
+            pretty_bigfloat: false,
         }
     }
 }

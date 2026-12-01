@@ -1003,6 +1003,10 @@ impl Parser<'_, '_, '_> {
             let value = self.parse_float_literal(span.clone())?;
             return Ok(build::float_expr(self.arena, value));
         }
+        if structural == Structural::BigFloat {
+            let value = self.parse_bigfloat_literal(span.clone())?;
+            return Ok(build::bigfloat_expr(self.arena, value));
+        }
         let args = self.parse_arg_list(depth)?;
         let arity_error = |found: usize| {
             ParseError::new(
@@ -1033,6 +1037,7 @@ impl Parser<'_, '_, '_> {
                 Ok(self.arena.pow(zym_core::RegionKind::Base, args[0], args[1]))
             }
             Structural::Float => unreachable!("handled above"),
+            Structural::BigFloat => unreachable!("handled above"),
             Structural::Ext => {
                 if args.len() < 4 {
                     return Err(arity_error(args.len()));
@@ -1237,6 +1242,58 @@ impl Parser<'_, '_, '_> {
             )
         })?;
         Ok(value)
+    }
+
+    fn parse_bigfloat_literal(
+        &mut self,
+        span: Range<usize>,
+    ) -> Result<zym_core::BigFloat, ParseError> {
+        // `bigfloat(<prec>, <decimal>)`: raw text preserves every digit.
+        let open = self.expect(TokKind::LParen, "`(`")?;
+        let mut text = String::new();
+        loop {
+            match &self.peek().kind {
+                TokKind::RParen => {
+                    self.advance();
+                    break;
+                }
+                TokKind::Eof => {
+                    return Err(ParseError::new(
+                        ParseErrorKind::UnclosedDelimiter,
+                        open.span,
+                        "unclosed `bigfloat(`",
+                    ))
+                }
+                _ => {
+                    let token = self.advance();
+                    text.push_str(self.source_slice(&token.span));
+                }
+            }
+        }
+        let (prec_text, value_text) = text.split_once(',').ok_or_else(|| {
+            ParseError::new(
+                ParseErrorKind::InvalidNumber,
+                span.clone(),
+                "`bigfloat` expects `bigfloat(<bits>, <decimal>)`",
+            )
+        })?;
+        let prec: u32 = prec_text.trim().parse().map_err(|_| {
+            ParseError::new(
+                ParseErrorKind::InvalidNumber,
+                span.clone(),
+                "`bigfloat` precision must be an integer",
+            )
+        })?;
+        zym_core::BigFloat::parse_decimal(value_text.trim(), prec).map_err(|_| {
+            ParseError::new(
+                ParseErrorKind::InvalidNumber,
+                span.clone(),
+                format!(
+                    "`{}` is not a valid arbitrary-precision literal",
+                    value_text.trim()
+                ),
+            )
+        })
     }
 
     fn source_slice(&self, span: &Range<usize>) -> &str {

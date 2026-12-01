@@ -28,6 +28,7 @@ type IdBuf = SmallVec<[ExprId; 64]>;
 enum NumericValue {
     Exact(Coeff8),
     Float(f64),
+    Big(ExprId),
 }
 
 /// Normalizes an exact rational with a positive denominator.
@@ -269,6 +270,9 @@ impl Arena {
         match self.op(id) {
             Op::Zero | Op::Int | Op::Rat => self.coeff_of(id).map(NumericValue::Exact),
             Op::Ext => {
+                if self.is_bigfloat(id) {
+                    return Some(NumericValue::Big(id));
+                }
                 if let Some(v) = self.float_value(id) {
                     return Some(NumericValue::Float(v));
                 }
@@ -301,11 +305,37 @@ impl Arena {
     /// handles the same inputs, so this returns `None` to preserve exactness.
     fn fold_numeric(&self, kind: RegionKind, op: NumericOp, args: &[ExprId]) -> Option<ExprId> {
         let mut any_float = false;
+        let mut max_big_prec = 0u32;
         for &id in args {
             match self.numeric_leaf(id)? {
                 NumericValue::Exact(_) => {}
                 NumericValue::Float(_) => any_float = true,
+                NumericValue::Big(id) => {
+                    max_big_prec = max_big_prec.max(self.bigfloat_of(id)?.prec);
+                }
             }
+        }
+        if max_big_prec > 0 {
+            // High-precision path: never downgrade a BigFloat to binary64.
+            let prec = max_big_prec;
+            let mut acc = match op {
+                NumericOp::Add => crate::mp::BigFloat::zero(prec),
+                NumericOp::Mul => crate::mp::BigFloat::one(prec),
+            };
+            for &id in args {
+                let v = match self.numeric_leaf(id).expect("checked above") {
+                    NumericValue::Exact(c) => {
+                        crate::mp::BigFloat::from_coeff8(c, self.big_of_coeff(c), prec)
+                    }
+                    NumericValue::Float(v) => crate::mp::BigFloat::from_f64(v, prec),
+                    NumericValue::Big(id) => self.bigfloat_of(id)?.clone().round(prec),
+                };
+                acc = match op {
+                    NumericOp::Add => acc.add(&v, prec),
+                    NumericOp::Mul => acc.mul(&v, prec),
+                };
+            }
+            return Some(self.bigfloat(kind, acc));
         }
         if !any_float {
             return None;
@@ -318,6 +348,7 @@ impl Arena {
             let v = match self.numeric_leaf(id).expect("checked above") {
                 NumericValue::Exact(c) => self.coeff_to_f64(c),
                 NumericValue::Float(v) => v,
+                NumericValue::Big(_) => unreachable!("BigFloat handled above"),
             };
             acc = match op {
                 NumericOp::Add => acc + v,
@@ -409,6 +440,9 @@ impl Arena {
     /// Exact `Abs` folding for concrete real/complex values:
     /// `Abs(-3) -> 3`, `Abs(-2/5) -> 2/5`, `Abs(3 + 4*I) -> 5`.
     fn fold_abs(&self, kind: RegionKind, arg: ExprId) -> Option<ExprId> {
+        if let Some(bf) = self.bigfloat_of(arg) {
+            return Some(self.bigfloat(kind, bf.abs()));
+        }
         if let Some(v) = self.float_value(arg) {
             return Some(self.float(kind, v.abs()));
         }
@@ -435,7 +469,14 @@ impl Arena {
             return None;
         }
         match f {
-            FunKind::Sqrt => self.fold_sqrt(kind, args[0]),
+            FunKind::Sqrt => {
+                if let Some(bf) = self.bigfloat_of(args[0]) {
+                    if !bf.is_negative() {
+                        return Some(self.bigfloat(kind, bf.sqrt(bf.prec)));
+                    }
+                }
+                self.fold_sqrt(kind, args[0])
+            }
             FunKind::Abs => self.fold_abs(kind, args[0]),
             _ => None,
         }
@@ -596,6 +637,21 @@ impl Arena {
                     Op::Ext => {
                         let ex = self.ext_of(x).expect("extension node");
                         let ey = self.ext_of(y).expect("extension node");
+                        // BigFloat leaves compare by value; their side-table
+                        // indices are region-local storage details.
+                        if ex.kind == ExtKind::BigFloat && ey.kind == ExtKind::BigFloat {
+                            let bx = self.bigfloat_of(x);
+                            let by = self.bigfloat_of(y);
+                            return match (bx, by) {
+                                (Some(a), Some(b)) => match a.cmp(b) {
+                                    Ordering::Equal => a.prec.cmp(&b.prec),
+                                    o => o,
+                                },
+                                (None, None) => Ordering::Equal,
+                                (None, Some(_)) => Ordering::Less,
+                                (Some(_), None) => Ordering::Greater,
+                            };
+                        }
                         match (ex.kind as u8).cmp(&(ey.kind as u8)) {
                             Ordering::Equal => {}
                             o => return o,
@@ -1698,6 +1754,22 @@ impl Arena {
         let mut base = base;
         let mut exp = exp;
 
+        // High-precision bases: exact integer powers stay at the base's
+        // precision instead of degrading to binary64.
+        if let Some(bf) = self.bigfloat_of(base) {
+            if let Some(ec) = self.const_coeff(exp) {
+                if let Some(e) = self.coeff_to_i64(kind, ec) {
+                    if e == 0 {
+                        return ExprId::ONE;
+                    }
+                    if e == 1 {
+                        return base;
+                    }
+                    return self.bigfloat(kind, bf.powi(e, bf.prec));
+                }
+            }
+        }
+
         // 1^x = 1 for every exponent, including symbolic ones, except the
         // non-finite constants where IEEE/SymPy semantics give NaN
         // (`1^nan`, `1^oo`, `1^-oo`).
@@ -1883,6 +1955,9 @@ impl Arena {
                 )
             }
             Op::Ext => {
+                if let Some(bf) = self.bigfloat_of(x) {
+                    return self.bigfloat(kind, bf.neg());
+                }
                 if let Some(v) = self.float_value(x) {
                     return self.float(kind, -v);
                 }
@@ -2020,10 +2095,13 @@ impl Arena {
     /// Value of a canonical `Float` leaf.
     pub fn float_value(&self, id: ExprId) -> Option<f64> {
         let ext = self.ext_of(id)?;
-        if ext.kind == ExtKind::Float {
-            Some(f64::from_bits(ext.aux_u64()))
-        } else {
-            None
+        match ext.kind {
+            ExtKind::Float => Some(f64::from_bits(ext.aux_u64())),
+            // High-precision leaves expose their correctly rounded binary64
+            // value so existing `f64` consumers (JIT, numeric rules) keep
+            // working without knowing about the side table.
+            ExtKind::BigFloat => self.bigfloat_of(id).map(|bf| bf.to_f64()),
+            _ => None,
         }
     }
 

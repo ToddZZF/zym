@@ -351,6 +351,24 @@ fn expand_ext(ctx: &Ctx<'_>, id: ExprId, stack: &mut Vec<Task>, out: &mut String
             }
             write_generic(ext, children, stack, out);
         }
+        ExtKind::BigFloat => {
+            if children.is_empty() {
+                if let Some(bf) = arena.bigfloat_of(id) {
+                    let dps = zym_core::prec_to_dps(bf.prec);
+                    if ctx.cfg.pretty_bigfloat {
+                        out.push_str(&bf.to_decimal_string(dps));
+                        return;
+                    }
+                    out.push_str("bigfloat(");
+                    out.push_str(&bf.prec.to_string());
+                    out.push_str(", ");
+                    out.push_str(&bf.to_decimal_string(dps));
+                    out.push(')');
+                    return;
+                }
+            }
+            write_generic(ext, children, stack, out);
+        }
         ExtKind::Float => {
             if children.is_empty() && ext.sub == 0 {
                 let value = f64::from_bits(ext.aux_u64());

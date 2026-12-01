@@ -1239,6 +1239,21 @@ impl<'a> Lowering<'a> {
                 }
                 self.ssa.insert(id, ssa);
             }
+            ExtKind::BigFloat => {
+                let value = self
+                    .arena
+                    .bigfloat_of(id)
+                    .map(|bf| bf.to_f64())
+                    .ok_or(JitError::Internal("missing bigfloat value"))?;
+                if self.opts.fp30_prime.is_some() {
+                    return Err(JitError::InexactConstant { value });
+                }
+                let ssa = self.load_const(value)?;
+                if value.is_finite() {
+                    self.folded.insert(id, value);
+                }
+                self.ssa.insert(id, ssa);
+            }
             ExtKind::Complex => {
                 if self.opts.fp30_prime.is_some() {
                     return Err(JitError::UnsupportedOp {

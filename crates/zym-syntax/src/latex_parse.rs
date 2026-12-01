@@ -1862,6 +1862,10 @@ impl<'a, 'c, 's> Parser<'a, 'c, 's> {
             let value = self.parse_float_call(span.clone())?;
             return Ok(build::float_expr(self.arena, value));
         }
+        if head == Head::Structural(Structural::BigFloat) {
+            let value = self.parse_bigfloat_call(span.clone())?;
+            return Ok(build::bigfloat_expr(self.arena, value));
+        }
         let args = match self.parse_call_args(depth)? {
             Some(args) => args,
             None => vec![self.parse_function_arg(depth)?],
@@ -1932,6 +1936,63 @@ impl<'a, 'c, 's> Parser<'a, 'c, 's> {
         })
     }
 
+    fn parse_bigfloat_call(
+        &mut self,
+        span: Range<usize>,
+    ) -> Result<zym_core::BigFloat, ParseError> {
+        let left_right = self.eat_call_open()?;
+        let Some(left_right) = left_right else {
+            return Err(ParseError::new(
+                ParseErrorKind::UnexpectedToken,
+                self.peek().span.clone(),
+                "`bigfloat` expects a parenthesized number",
+            ));
+        };
+        let start = self.peek().span.start;
+        let end = loop {
+            match &self.peek().kind {
+                TokKind::RParen => break self.peek().span.start,
+                TokKind::Cmd(n) if left_right && n == "right" => break self.peek().span.start,
+                TokKind::Eof => {
+                    return Err(ParseError::new(
+                        ParseErrorKind::UnclosedDelimiter,
+                        span,
+                        "unclosed `bigfloat(`",
+                    ))
+                }
+                _ => {
+                    self.advance();
+                }
+            }
+        };
+        let text = self.src[start..end].trim().to_string();
+        self.eat_call_close(left_right)?;
+        let (prec_text, value_text) = text.split_once(',').ok_or_else(|| {
+            ParseError::new(
+                ParseErrorKind::InvalidNumber,
+                span.clone(),
+                "`bigfloat` expects `bigfloat(<bits>, <decimal>)`",
+            )
+        })?;
+        let prec: u32 = prec_text.trim().parse().map_err(|_| {
+            ParseError::new(
+                ParseErrorKind::InvalidNumber,
+                span.clone(),
+                "`bigfloat` precision must be an integer",
+            )
+        })?;
+        zym_core::BigFloat::parse_decimal(value_text.trim(), prec).map_err(|_| {
+            ParseError::new(
+                ParseErrorKind::InvalidNumber,
+                span.clone(),
+                format!(
+                    "`{}` is not a valid arbitrary-precision literal",
+                    value_text.trim()
+                ),
+            )
+        })
+    }
+
     fn build_structural(
         &mut self,
         structural: Structural,
@@ -1965,7 +2026,9 @@ impl<'a, 'c, 's> Parser<'a, 'c, 's> {
                 }
                 Ok(self.arena.pow(zym_core::RegionKind::Base, args[0], args[1]))
             }
-            Structural::Float => unreachable!("handled before argument parsing"),
+            Structural::Float | Structural::BigFloat => {
+                unreachable!("handled before argument parsing")
+            }
             Structural::Parallel => {
                 if args.is_empty() {
                     return Err(arity_error(0));

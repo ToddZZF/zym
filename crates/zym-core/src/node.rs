@@ -147,6 +147,9 @@ pub enum ExtKind {
     ///
     /// Semantics: `1 / (1/z_1 + 1/z_2 + ... + 1/z_k)`.
     Parallel = 14,
+    /// Arbitrary-precision float leaf; `aux_lo` indexes the owning region's
+    /// `BigFloat` side table and `aux_hi` is its bit precision.
+    BigFloat = 15,
 }
 
 impl ExtKind {
@@ -169,6 +172,7 @@ impl ExtKind {
             12 => Self::Special,
             13 => Self::Order,
             14 => Self::Parallel,
+            15 => Self::BigFloat,
             _ => Self::Order,
         }
     }
@@ -191,6 +195,7 @@ impl ExtKind {
             Self::Special => "special",
             Self::Order => "order",
             Self::Parallel => "parallel",
+            Self::BigFloat => "bigfloat",
         }
     }
 }

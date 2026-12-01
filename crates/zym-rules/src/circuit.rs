@@ -635,7 +635,7 @@ fn is_numeric_branch(arena: &Arena, id: ExprId) -> bool {
         Op::Zero | Op::Int | Op::Rat => true,
         Op::Ext => matches!(
             arena.ext_of(id).map(|e| e.kind),
-            Some(ExtKind::Float) | Some(ExtKind::Const)
+            Some(ExtKind::Float) | Some(ExtKind::BigFloat) | Some(ExtKind::Const)
         ),
         _ => false,
     }

@@ -10,6 +10,7 @@
 pub mod ac_matcher;
 pub mod algebra;
 pub mod circuit;
+pub mod complex;
 pub mod cost;
 pub mod diff;
 pub mod discr_net;
@@ -35,6 +36,7 @@ pub use circuit::{
     expand_parallel, expand_parallel_cancel, fold_parallel, fold_parallel_with_config,
     parallel_equivalent, symbol_occurrences, ParallelConfig,
 };
+pub use complex::{arg_expr, as_real_imag, conjugate_expr, im_expr, re_expr};
 pub use cost::{best_cost, best_measure, CostKey, Measure, MeasureMode};
 pub use diff::{depends_on, diff, diff_in, free_symbols, jacobian, subs};
 pub use discr_net::{DiscriminationNet, Head, NodeKinds, RuleGate};

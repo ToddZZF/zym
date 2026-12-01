@@ -556,6 +556,24 @@ fn expand_ext(ctx: &Ctx<'_>, id: ExprId, stack: &mut Vec<Task>, out: &mut String
             }
             write_generic(ext, children, stack, out);
         }
+        ExtKind::BigFloat => {
+            if children.is_empty() {
+                if let Some(bf) = arena.bigfloat_of(id) {
+                    let dps = zym_core::prec_to_dps(bf.prec);
+                    if ctx.cfg.pretty_bigfloat {
+                        out.push_str(&pretty_bigfloat_latex(bf, dps));
+                        return;
+                    }
+                    out.push_str("\\operatorname{bigfloat}\\left(");
+                    out.push_str(&bf.prec.to_string());
+                    out.push_str(", ");
+                    out.push_str(&bf.to_decimal_string(dps));
+                    out.push_str("\\right)");
+                    return;
+                }
+            }
+            write_generic(ext, children, stack, out);
+        }
         ExtKind::Float => {
             if children.is_empty() && ext.sub == 0 {
                 let value = f64::from_bits(ext.aux_u64());
@@ -848,4 +866,15 @@ fn write_generic(
     }
     tasks.push(Task::Lit("\\right)"));
     push_seq(stack, tasks);
+}
+
+/// Human/SymPy-compatible LaTeX spelling of a BigFloat decimal.
+fn pretty_bigfloat_latex(bf: &zym_core::BigFloat, dps: u32) -> String {
+    let text = bf.to_decimal_string(dps);
+    match text.split_once('e') {
+        Some((mantissa, exponent)) => {
+            format!("{mantissa} \\times 10^{{{exponent}}}")
+        }
+        None => text,
+    }
 }

@@ -308,7 +308,7 @@ pub(crate) fn is_constant_term(arena: &Arena, id: ExprId) -> bool {
         Op::Zero | Op::Int | Op::Rat => true,
         Op::Ext => matches!(
             arena.ext_of(id).map(|e| e.kind),
-            Some(zym_core::ExtKind::Const | zym_core::ExtKind::Float)
+            Some(zym_core::ExtKind::Const | zym_core::ExtKind::Float | zym_core::ExtKind::BigFloat)
         ),
         _ => false,
     }

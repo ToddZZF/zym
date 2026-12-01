@@ -1862,6 +1862,7 @@ fn op_kind_tag(arena: &Arena, id: ExprId) -> &'static str {
             Some(ExtKind::RootOf) => "RootOf",
             Some(ExtKind::Complex) => "Complex",
             Some(ExtKind::Float) => "Float",
+            Some(ExtKind::BigFloat) => "BigFloat",
             Some(ExtKind::Const) => "Const",
             Some(ExtKind::Special) => "Special",
             Some(ExtKind::Order) => "Order",

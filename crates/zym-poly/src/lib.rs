@@ -9,6 +9,7 @@ pub mod mpoly;
 pub mod mul;
 pub mod resultant;
 pub mod roots;
+pub mod roots_mp;
 
 pub use ctx::{MPolyCtx, Ordering, BIT_WIDTHS, MPOLY_MIN_BITS};
 pub use div::{
@@ -32,3 +33,4 @@ pub use resultant::{discriminant, resultant, resultant_univariate, subresultants
 pub use roots::{
     closed_form_roots, isolate_real_roots, numerical_roots, refine_root_interval, PolyRoot,
 };
+pub use roots_mp::{numerical_roots_mp, numerical_roots_mp_coeffs};
