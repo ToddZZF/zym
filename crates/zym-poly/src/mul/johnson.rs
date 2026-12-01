@@ -168,6 +168,9 @@ fn accumulate(
 /// Single-threaded Johnson heap multiplication with automatic bit-width
 /// upgrading.
 pub fn mul_johnson(a: &MPoly, b: &MPoly, arena: &Arena) -> MPoly {
+    if let Some((a, b)) = MPoly::align_contexts(a, b) {
+        return mul_johnson(&a, &b, arena);
+    }
     if a.is_empty() || b.is_empty() {
         return MPoly::zero(&a.ctx);
     }
@@ -245,6 +248,9 @@ fn johnson_rows(
 /// concatenation needs no merge and duplicate monomials cannot inflate the
 /// intermediate results.
 pub fn mul_johnson_threaded(a: &MPoly, b: &MPoly, arena: &Arena) -> MPoly {
+    if let Some((a, b)) = MPoly::align_contexts(a, b) {
+        return mul_johnson_threaded(&a, &b, arena);
+    }
     if a.is_empty() || b.is_empty() {
         return MPoly::zero(&a.ctx);
     }
