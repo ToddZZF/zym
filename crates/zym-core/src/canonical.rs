@@ -367,6 +367,11 @@ impl Arena {
         if let Some((n, d)) = c.as_small_rat() {
             return Some((n as i128, d as i128));
         }
+        // A canonical operation may receive a child interned in the other
+        // region (e.g. `expand` over a Base expression writing to Scratch).
+        // Materialise the coefficient in the caller's arena first; reading a
+        // Base big id from the Scratch arena is out of bounds.
+        let c = self.coeff_for(kind, c);
         let v = c.to_bigval(self.big_for(kind));
         Some((i128::try_from(&v.num).ok()?, i128::try_from(&v.den).ok()?))
     }
@@ -1781,6 +1786,43 @@ impl Arena {
                     }
                     _ => ExprId::ONE,
                 };
+            }
+        }
+
+        // `sqrt(x)^(2k) = x^k` for every integer k (including negative k).
+        // Without this, cross-multiplication in `cancel` turns a denominator
+        // `sqrt(3)^2` into `sqrt(3)^24` instead of the constant 3.
+        if self.op(base) == Op::Fun && self.fun_kind(base) == Some(FunKind::Sqrt) {
+            if let Some(ec) = self.const_coeff(exp) {
+                if let Some(e) = self.coeff_to_i64(self.kind_of(exp), ec) {
+                    if e != 0 && e % 2 == 0 {
+                        let args = self.children_of(base);
+                        if args.len() == 1 {
+                            let half = self.int(kind, e / 2);
+                            return self.pow_impl(kind, args[0], half);
+                        }
+                    }
+                }
+            }
+        }
+
+        // SymPy distributes an integer power over a product: `(2*x)**-1` is
+        // `(1/2)*x**-1` (so dividing by `2*x` cancels a matching factor), and
+        // `(2*I*pi)**2` folds to `-4*pi**2` (so a denominator can be detected
+        // as zero). Keeping the power nested leaves both unsimplified.
+        if self.node(base).op() == Op::Mul
+            && self.node(base).flags & NodeFlags::HAS_COEFF != 0
+            && self.meta(base).feat_mask & crate::node::FeatFlags::HAS_SYM == 0
+        {
+            if let Some(ec) = self.const_coeff(exp) {
+                if self.coeff_to_i64(self.kind_of(exp), ec).is_some() {
+                    let factors: Vec<ExprId> = self.children_of(base).to_vec();
+                    let parts: Vec<ExprId> = factors
+                        .into_iter()
+                        .map(|factor| self.pow_impl(kind, factor, exp))
+                        .collect();
+                    return self.mul(kind, &parts);
+                }
             }
         }
 

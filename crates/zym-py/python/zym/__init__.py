@@ -14,6 +14,20 @@ from ._zym import *  # noqa: F401,F403
 from ._zym import __version__  # noqa: F401
 from ._zym import _const_from_id  # noqa: F401  (used by Expr.func for constants)
 
+
+def _rebuild_expr(text: str):
+    """Unpickle hook: rebuild an expression from its lossless infix form."""
+    from ._zym import parse
+
+    return parse(text)
+
+
+def _rebuild_matrix(rows):
+    """Unpickle hook: rebuild a matrix from its row-major entry lists."""
+    from ._zym import Matrix
+
+    return Matrix(rows)
+
 from .sympy_bridge import from_sympy, to_sympy  # noqa: F401
 from .compare import (  # noqa: F401
     BenchResult,

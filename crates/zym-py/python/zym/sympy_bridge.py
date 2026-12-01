@@ -181,26 +181,26 @@ def _build_sympy(sympy, node, children, expand_parallel):
 
 
 def _expr_to_sympy(sympy, root, expand_parallel=True):
-    results: dict[int, Any] = {}
-    alive: dict[int, Any] = {}
+    # Memoise on expression values, not ``id(node)``: every ``.args`` access
+    # materialises new Python wrappers for the same arena node, so id-keyed
+    # memoisation misses shared DAG children and can expand exponentially.
+    results: dict[Any, Any] = {}
     stack: list[tuple[Any, bool, list[Any]]] = [(root, False, [])]
     while stack:
         node, expanded, children = stack.pop()
-        key = id(node)
-        alive[key] = node
+        if not expanded and node in results:
+            continue
         if expanded:
-            results[key] = _build_sympy(
-                sympy, node, [results[id(c)] for c in children], expand_parallel
+            results[node] = _build_sympy(
+                sympy, node, [results[child] for child in children], expand_parallel
             )
             continue
         children = list(node.args)
-        for child in children:
-            alive[id(child)] = child
         stack.append((node, True, children))
         for child in children:
-            if id(child) not in results:
+            if child not in results:
                 stack.append((child, False, []))
-    return results[id(root)]
+    return results[root]
 
 
 def to_sympy(obj: Any, expand_parallel: bool = True) -> Any:

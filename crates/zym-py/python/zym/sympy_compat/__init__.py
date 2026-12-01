@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import itertools as _itertools
 import math as _math
+import re as _re
 from decimal import Decimal as _Decimal
 from fractions import Fraction as _Fraction
 from typing import Any as _Any
@@ -348,6 +349,19 @@ class SympifyError(TypeError):
     """Raised when :func:`sympify` cannot interpret an object."""
 
 
+def _is_sympy_object(obj: _Any) -> bool:
+    """True for a real SymPy object, without importing SymPy to find out."""
+    module = type(obj).__module__
+    return module == "sympy" or module.startswith("sympy.")
+
+
+def _from_foreign_sympy(obj: _Any) -> Expr:
+    # Lazy: only a caller that already holds SymPy objects pays for SymPy.
+    from ..sympy_bridge import from_sympy
+
+    return from_sympy(obj)
+
+
 def sympify(obj: _Any) -> Expr:
     """Converts Python numbers/strings/expressions into a Zym expression."""
     if isinstance(obj, Expr):
@@ -368,6 +382,8 @@ def sympify(obj: _Any) -> Expr:
         return Float(obj.real) + I * Float(obj.imag)
     if isinstance(obj, (list, tuple)):
         return type(obj)(sympify(item) for item in obj)
+    if _is_sympy_object(obj):
+        return _from_foreign_sympy(obj)
     raise SympifyError(f"cannot sympify {type(obj).__name__}")
 
 
@@ -377,6 +393,8 @@ def _apply(expr: _Any, method: str, *args: _Any, **kwargs: _Any) -> _Any:
         return getattr(expr, method)(*args, **kwargs)
     if isinstance(expr, (list, tuple)):
         return type(expr)(_apply(item, method, *args, **kwargs) for item in expr)
+    if _is_sympy_object(expr):
+        return getattr(_from_foreign_sympy(expr), method)(*args, **kwargs)
     raise TypeError(f"expected a zym.Expr, got {type(expr).__name__}")
 
 
@@ -398,7 +416,14 @@ def expand(expr: _Any, **kwargs: _Any) -> _Any:
 
 
 def factor(expr: _Any, **kwargs: _Any) -> _Any:
-    return _apply(expr, "factor")
+    # SymPy maps `factor` over a rational function's numerator and denominator.
+    if isinstance(expr, Expr):
+        numerator, denominator = fraction(expr)
+        if denominator != 1:
+            return _apply(numerator, "factor", **kwargs) / _apply(
+                denominator, "factor", **kwargs
+            )
+    return _apply(expr, "factor", **kwargs)
 
 
 def cancel(expr: _Any) -> _Any:
@@ -644,7 +669,31 @@ def Max(*args: _Any):
     if not args:
         raise ValueError("Max() needs at least one argument")
     values = [_exact_number(value) for value in args]
-    if all(value is not None for value in values):
+    exact = all(value is not None for value in values)
+    if not exact:
+        # ``Abs(complex)`` and friends evaluate to an exact-looking real number
+        # only after ``evalf``; fold those too so numeric tolerance checks do
+        # not leave an uncompilable custom ``Max`` node behind.
+        for index, value in enumerate(args):
+            if values[index] is not None:
+                continue
+            try:
+                evaluated = sympify(value).evalf()
+            except (TypeError, ValueError, NotImplementedError):
+                continue
+            if isinstance(evaluated, float):
+                values[index] = evaluated
+                continue
+            if getattr(evaluated, "free_symbols", None):
+                continue
+            try:
+                values[index] = float(evaluated)
+            except (TypeError, ValueError):
+                continue
+        if all(value is not None for value in values):
+            best = max(range(len(values)), key=lambda index: values[index])
+            return Float(values[best])
+    if exact and all(value is not None for value in values):
         best = max(range(len(values)), key=lambda index: values[index])
         return sympify(args[best])
     # SymPy's Max sorts its arguments; doing it here keeps `Max(x, 1)` and
@@ -843,8 +892,13 @@ def factor_list(expression: _Any, *gens: _Any):
 # ----------------------------------------------------------------------
 
 
-def count_ops(expr: _Any) -> int:
-    """SymPy's operation count (saturated at 65535)."""
+def count_ops(expr: _Any, visual: bool | None = None) -> int:
+    """SymPy's operation count (saturated at 65535).
+
+    ``visual`` is accepted for signature compatibility; the count is always the
+    structural operation count.
+    """
+    del visual
     return sympify(expr).count_ops()
 
 
@@ -1199,9 +1253,21 @@ def latex(expr: _Any) -> str:
 
 
 def sstr(expr: _Any) -> str:
-    """SymPy-style plain text: powers use ``**`` (native ``str`` uses ``^``)."""
+    """SymPy-style plain text: powers use ``**`` and names are unquoted.
+
+    Native ``str`` uses ``^`` and backtick-escapes names that collide with
+    reserved keywords (for lossless re-parsing). SymPy prints the bare name, so
+    compatibility text uses ``**`` and drops the escape quotes.
+    """
     if isinstance(expr, (Expr, Matrix)):
-        return str(expr).replace("^", "**")
+        text = str(expr).replace("^", "**")
+        if "`" in text:
+            text = _re.sub(
+                r"`((?:[^`\\]|\\.)*)`",
+                lambda match: _re.sub(r"\\(.)", r"\1", match.group(1)),
+                text,
+            )
+        return text
     return str(expr)
 
 

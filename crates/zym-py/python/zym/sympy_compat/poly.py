@@ -50,6 +50,8 @@ class Poly:
         from . import Integer, sympify
 
         expression = sympify(expression) if not isinstance(expression, _core.Expr) else expression
+        if gens:
+            gens = tuple(sympify(gen) if not isinstance(gen, _core.Expr) else gen for gen in gens)
         if not gens:
             free = sorted(expression.free_symbols, key=lambda symbol: str(symbol))
             if len(free) != 1:
@@ -67,6 +69,12 @@ class Poly:
             self._degree = -1
 
     # -- structure -----------------------------------------------------
+    def eval(self, x: Any):
+        """Evaluate the polynomial at ``x`` (SymPy ``Poly.eval``)."""
+        from . import sympify
+
+        return self._expression.subs(self.gens[0], sympify(x))
+
     def all_coeffs(self) -> list:
         """Coefficients from the highest degree down (zeros included)."""
         return list(self._coeffs_vec)

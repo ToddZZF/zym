@@ -906,14 +906,6 @@ pub static RULES: &[TableRule] = &[
         "sqrt(|x|^2) = |x|",
     ),
     TableRule::new(
-        "sqrt-square-nonneg",
-        pow!(f!(Sqrt, [w!(0)]), i!(2)),
-        w!(0),
-        Guard::ProvablyNonNeg,
-        true,
-        "sqrt(x)^2 = x when x is provably non-negative",
-    ),
-    TableRule::new(
         "cos-neg",
         f!(Cos, [mul![i!(-1), w!(0)]]),
         f!(Cos, [w!(0)]),

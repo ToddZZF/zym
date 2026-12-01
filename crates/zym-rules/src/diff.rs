@@ -437,7 +437,16 @@ pub fn subs(arena: &Arena, expr: ExprId, pairs: &[(SymbolId, ExprId)]) -> ExprId
                 new_children.push(nc);
             }
             if changed {
-                rebuild_node(arena, region, id, &new_children)
+                let rebuilt = rebuild_node(arena, region, id, &new_children);
+                // `rebuild_node` deliberately refuses `0^-k` so rewrite rules
+                // never invent an undefined tower. A substitution, however,
+                // must reflect the user's replacement: `1/(x+y)` with x = y = 0
+                // is `zoo`/NaN, not the untouched original expression.
+                if rebuilt == id && arena.op(id) == Op::Pow && new_children.len() == 2 {
+                    arena.pow(region, new_children[0], new_children[1])
+                } else {
+                    rebuilt
+                }
             } else {
                 id
             }

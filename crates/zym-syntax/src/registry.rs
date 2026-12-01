@@ -187,7 +187,7 @@ pub(crate) fn const_name(id: ConstId) -> &'static str {
     match id {
         ConstId::Pi => "pi",
         ConstId::E => "e",
-        ConstId::I => "i",
+        ConstId::I => "I",
         ConstId::Infinity => "oo",
         ConstId::NegInfinity => "neginfinity",
         ConstId::NaN => "nan",

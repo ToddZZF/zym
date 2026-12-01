@@ -259,15 +259,37 @@ fn expand_mul(ctx: &Ctx<'_>, id: ExprId, stack: &mut Vec<Task>, out: &mut String
     if !has_num {
         tasks.push(Task::Lit("1"));
     }
-    for item in &view.den {
+    let coefficient_den = view.coeff.as_ref().and_then(|parts| parts.den.clone());
+    let denominator_count = view.den.len() + usize::from(coefficient_den.is_some());
+    if denominator_count == 1 {
+        // A single denominator factor keeps the compact `numerator/denominator`
+        // form (`x/(a + s)`).
         tasks.push(Task::Lit("/"));
-        push_den_item(&mut tasks, item);
-    }
-    if let Some(parts) = &view.coeff {
-        if let Some(den) = &parts.den {
-            tasks.push(Task::Lit("/"));
+        if let Some(item) = view.den.first() {
+            push_den_item(&mut tasks, item);
+        } else if let Some(den) = &coefficient_den {
             tasks.push(Task::Owned(den.clone()));
         }
+    } else if denominator_count > 1 {
+        // SymPy groups several denominator factors into one parenthesised
+        // product: `1/((a + s)*(b + s))`, not `1/(a + s)/(b + s)`.
+        tasks.push(Task::Lit("/"));
+        tasks.push(Task::Lit("("));
+        let mut first = true;
+        for item in &view.den {
+            if !first {
+                tasks.push(Task::Lit("*"));
+            }
+            first = false;
+            push_den_item(&mut tasks, item);
+        }
+        if let Some(den) = &coefficient_den {
+            if !first {
+                tasks.push(Task::Lit("*"));
+            }
+            tasks.push(Task::Owned(den.clone()));
+        }
+        tasks.push(Task::Lit(")"));
     }
     push_seq(stack, tasks);
 }

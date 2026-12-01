@@ -10,7 +10,8 @@
 //! All traversals use explicit heap stacks.
 
 use hashbrown::{HashMap, HashSet};
-use zym_core::{Arena, ExprId, Op, RegionKind, SymbolId};
+use malachite_nz::integer::Integer;
+use zym_core::{Arena, BigVal, Coeff8, ExprId, Op, RegionKind, SymbolId};
 use zym_poly::mpoly::MPoly;
 use zym_poly::{add_polys, mul_johnson, Ordering};
 
@@ -263,12 +264,20 @@ pub(crate) fn num_den(arena: &Arena, region: RegionKind, root: ExprId) -> (ExprI
             Op::Int => (id, ExprId::ONE),
             Op::Rat => {
                 let text = arena.coeff_to_string(arena.coeff_of(id).expect("rat"));
+                let big = arena.big_for(region);
+                let make = |part: &str| -> Option<ExprId> {
+                    let value: Integer = part.trim().parse().ok()?;
+                    let coeff = BigVal::from_parts(value, Integer::from(1u32))?;
+                    Some(arena.intern_int(region, Coeff8::demote(coeff, big)))
+                };
                 match text.split_once('/') {
-                    Some((n, d)) => {
-                        let n: i64 = n.parse().unwrap_or(1);
-                        let d: i64 = d.parse().unwrap_or(1);
-                        (arena.int(region, n), arena.int(region, d))
-                    }
+                    // Arbitrary-precision parts must not be truncated through
+                    // `i64`: a 1/10^27 coefficient previously became 1/1 and
+                    // silently dropped its denominator.
+                    Some((n, d)) => match (make(n), make(d)) {
+                        (Some(n), Some(d)) => (n, d),
+                        _ => (id, ExprId::ONE),
+                    },
                     None => (id, ExprId::ONE),
                 }
             }
@@ -520,12 +529,23 @@ pub fn cancel(arena: &Arena, expr: ExprId) -> ExprId {
         };
     }
     let fallback = |arena: &Arena| {
-        if structural {
-            let inv = arena.pow(region, den, arena.int(region, -1));
-            arena.promote_to_base(arena.mul(region, &[num, inv]))
-        } else {
-            expand(arena, expr)
+        // SymPy's ``cancel`` returns a canonical numerator/denominator pair even
+        // when the two share no factor. Distributing the numerator over the
+        // denominator (``expand``) would lose that rational form.
+        if den == ExprId::ONE {
+            return if structural {
+                arena.promote_to_base(num)
+            } else {
+                expand(arena, expr)
+            };
         }
+        // SymPy expands both sides of a canonical fraction. That keeps the
+        // rational form while still collapsing nested identities such as
+        // `(a/sqrt(3)^2 + 1) * sqrt(3)^2`.
+        let numerator = expand(arena, num);
+        let denominator = expand(arena, den);
+        let inv = arena.pow(region, denominator, arena.int(region, -1));
+        arena.promote_to_base(arena.mul(region, &[numerator, inv]))
     };
     let syms = collect_symbols(arena, &[num, den]);
     if syms.is_empty() {
@@ -539,7 +559,10 @@ pub fn cancel(arena: &Arena, expr: ExprId) -> ExprId {
         return fallback(arena);
     };
     if poly_is_constant(&pden) {
-        return fallback(arena);
+        // A constant denominator is just a numeric scale: distributing the
+        // numerator is exact and collapses like terms (e.g. a residual such as
+        // `(A*(t+1) - A*t - A)/10^27` becomes `0`, as in SymPy).
+        return expand(arena, expr);
     }
     let g = zym_factor::gcd(&pnum, &pden, arena);
     if poly_is_constant(&g) {
@@ -605,7 +628,7 @@ pub fn add_polys_expanded(a: &MPoly, b: &MPoly, arena: &Arena) -> MPoly {
 // High-level algebra: factor_expr / collect / together / apart
 // ======================================================================
 
-use zym_core::{BigArena, Coeff8};
+use zym_core::BigArena;
 use zym_factor::{factor_univariate_z, FactorExt};
 use zym_poly::roots::dense_coeffs_in;
 

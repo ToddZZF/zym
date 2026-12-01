@@ -14,8 +14,11 @@
 use std::sync::Arc;
 
 use malachite_nz::integer::Integer;
+use pyo3::basic::CompareOp;
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyComplex, PyDict, PyFloat, PyInt, PyString, PyTuple};
+use pyo3::types::{
+    PyAny, PyBool, PyComplex, PyComplexMethods, PyDict, PyFloat, PyInt, PyString, PyTuple,
+};
 use zym_core::{
     Arena, BigVal, Coeff8, ConstId, ExprId, ExtKind, FunKind, Op, RegionKind, SymbolId,
 };
@@ -42,6 +45,146 @@ impl PyExpr {
 
     pub(crate) fn id(&self) -> ExprId {
         self.id
+    }
+
+    /// Numeric `(re, im)` of a ground expression without requiring `&self`.
+    fn numeric_pair(ctx: &Arc<CtxState>, id: ExprId) -> PyResult<Option<(f64, f64)>> {
+        let arena = ctx.read()?;
+        if !zym_rules::free_symbols(&arena, id).is_empty() {
+            return Ok(None);
+        }
+        let program = zym_jit::compile_multi(&arena, &[id], &[], &[]).map_err(from_jit)?;
+        drop(arena);
+        let mut out = [[0.0f64; 2]; 1];
+        {
+            let mut cols: [&mut [[f64; 2]]; 1] = [&mut out];
+            program
+                .eval_multi_complex_aos_into(&[], &[], &mut cols)
+                .map_err(from_jit)?;
+        }
+        Ok(Some((out[0][0], out[0][1])))
+    }
+
+    /// Exact arbitrary-precision value of a numeric leaf, when available.
+    fn exact_bigfloat(ctx: &Arc<CtxState>, id: ExprId) -> Option<zym_core::BigFloat> {
+        let arena = ctx.read().ok()?;
+        if let Some(value) = arena.bigfloat_of(id) {
+            return Some(value.clone());
+        }
+        if let Some(value) = arena.float_value(id) {
+            return Some(zym_core::BigFloat::from_f64(value, 53));
+        }
+        let kind = if id.is_scratch() {
+            RegionKind::Scratch
+        } else {
+            RegionKind::Base
+        };
+        arena
+            .const_coeff(id)
+            .map(|coeff| zym_core::BigFloat::from_coeff8(coeff, arena.big_for(kind), 256))
+    }
+
+    /// Expression id of the right-hand operand, coercing numbers and SymPy.
+    fn other_id(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Option<ExprId>> {
+        if let Ok(expr) = other.cast::<PyExpr>() {
+            let expr = expr.get();
+            if !Arc::ptr_eq(&self.ctx, &expr.ctx) {
+                return Err(value(
+                    "cannot compare expressions from different zym.Context instances",
+                ));
+            }
+            return Ok(Some(expr.id));
+        }
+        if let Ok(pending) = prepare(&self.ctx, other) {
+            let arena = self.ctx.read()?;
+            return Ok(pending.mount(&arena).ok());
+        }
+        foreign_sympy_id(py, &self.ctx, other)
+    }
+
+    /// Numeric value of the right-hand operand, coercing numbers and SymPy.
+    fn other_numeric(
+        &self,
+        py: Python<'_>,
+        other: &Bound<'_, PyAny>,
+    ) -> PyResult<Option<(f64, f64)>> {
+        if let Ok(expr) = other.cast::<PyExpr>() {
+            let expr = expr.get();
+            if !Arc::ptr_eq(&self.ctx, &expr.ctx) {
+                return Err(value(
+                    "cannot compare expressions from different zym.Context instances",
+                ));
+            }
+            return Self::numeric_pair(&expr.ctx, expr.id);
+        }
+        if let Ok(pending) = prepare(&self.ctx, other) {
+            let id = {
+                let arena = self.ctx.read()?;
+                match pending.mount(&arena) {
+                    Ok(id) => id,
+                    Err(_) => return Ok(None),
+                }
+            };
+            return Self::numeric_pair(&self.ctx, id);
+        }
+        if let Some(id) = foreign_sympy_id(py, &self.ctx, other)? {
+            return Self::numeric_pair(&self.ctx, id);
+        }
+        Ok(None)
+    }
+
+    fn compare_numeric(
+        &self,
+        py: Python<'_>,
+        other: &Bound<'_, PyAny>,
+        op: CompareOp,
+    ) -> PyResult<Py<PyAny>> {
+        // Exact arbitrary-precision comparison first: a BigFloat magnitude
+        // such as `1e-616` must not underflow through binary64 before `<= 0`.
+        if let Some(rhs_id) = self.other_id(py, other)? {
+            if let (Some(left), Some(right)) = (
+                Self::exact_bigfloat(&self.ctx, self.id),
+                Self::exact_bigfloat(&self.ctx, rhs_id),
+            ) {
+                let ordering = if left.is_nan() || right.is_nan() {
+                    None
+                } else {
+                    Some(left.cmp(&right))
+                };
+                let result = match ordering {
+                    None => matches!(op, CompareOp::Ne),
+                    Some(ordering) => match op {
+                        CompareOp::Lt => ordering.is_lt(),
+                        CompareOp::Le => ordering.is_le(),
+                        CompareOp::Gt => ordering.is_gt(),
+                        CompareOp::Ge => ordering.is_ge(),
+                        CompareOp::Eq => ordering.is_eq(),
+                        CompareOp::Ne => ordering.is_ne(),
+                    },
+                };
+                return Ok(PyBool::new(py, result).to_owned().into_any().unbind());
+            }
+        }
+        let Some((left_re, left_im)) = Self::numeric_pair(&self.ctx, self.id)? else {
+            return Ok(py.NotImplemented());
+        };
+        let Some((right_re, right_im)) = self.other_numeric(py, other)? else {
+            return Ok(py.NotImplemented());
+        };
+        if left_im != 0.0 || right_im != 0.0 {
+            return Err(type_err(
+                "ordering comparisons require real numeric expressions",
+            ));
+        }
+        let result = match op {
+            CompareOp::Lt => left_re < right_re,
+            CompareOp::Le => left_re <= right_re,
+            CompareOp::Gt => left_re > right_re,
+            CompareOp::Ge => left_re >= right_re,
+            CompareOp::Eq => left_re == right_re,
+            CompareOp::Ne => left_re != right_re,
+        };
+        Ok(PyBool::new(py, result).to_owned().into_any().unbind())
     }
 }
 
@@ -95,6 +238,7 @@ pub(crate) enum Coerced {
     BigInt(String),
     Rational(String, String),
     Float(f64),
+    Complex(f64, f64),
 }
 
 impl Coerced {
@@ -106,6 +250,15 @@ impl Coerced {
             Coerced::BigInt(text) => big_int_from_str(arena, text),
             Coerced::Rational(num, den) => rational_from_str(arena, num, den),
             Coerced::Float(v) => Ok(arena.float(RegionKind::Base, *v)),
+            Coerced::Complex(re, im) => {
+                let real = arena.float(RegionKind::Base, *re);
+                if *im == 0.0 {
+                    return Ok(real);
+                }
+                let imag = arena.float(RegionKind::Base, *im);
+                let term = arena.mul(RegionKind::Base, &[arena.imag_i(), imag]);
+                Ok(arena.add(RegionKind::Base, &[real, term]))
+            }
         }
     }
 }
@@ -146,10 +299,48 @@ pub(crate) fn prepare(ctx: &Arc<CtxState>, obj: &Bound<'_, PyAny>) -> PyResult<C
     if let Ok(v) = obj.extract::<f64>() {
         return Ok(Coerced::Float(v));
     }
+    if let Ok(value) = obj.cast::<PyComplex>() {
+        return Ok(Coerced::Complex(value.real(), value.imag()));
+    }
+    if is_sympy_object(obj)? {
+        if let Some(id) = foreign_sympy_id(obj.py(), ctx, obj)? {
+            return Ok(Coerced::Existing(id));
+        }
+    }
     Err(type_err(format!(
         "expected zym.Expr, int, float or Fraction, got {}",
         obj.get_type().name()?
     )))
+}
+
+/// True when `obj` is an instance of a real SymPy class (duck-typed by module).
+pub(crate) fn is_sympy_object(obj: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let module: String = obj.get_type().getattr("__module__")?.extract()?;
+    Ok(module == "sympy" || module.starts_with("sympy."))
+}
+
+/// Converts a foreign SymPy expression into this context, if it is one.
+///
+/// The conversion is lazy: the bridge imports SymPy only when a caller actually
+/// hands a SymPy object to a Zym comparison. Pure-Zym code never pays for it.
+pub(crate) fn foreign_sympy_id(
+    py: Python<'_>,
+    ctx: &Arc<CtxState>,
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<Option<ExprId>> {
+    if !is_sympy_object(obj)? {
+        return Ok(None);
+    }
+    let bridge = py.import("zym.sympy_bridge")?;
+    let converted = bridge.getattr("from_sympy")?.call1((obj.clone(),))?;
+    let Ok(expr) = converted.cast::<PyExpr>() else {
+        return Ok(None);
+    };
+    let expr = expr.get();
+    if !Arc::ptr_eq(&expr.ctx, ctx) {
+        return Ok(None);
+    }
+    Ok(Some(expr.id))
 }
 
 /// Prepares every item before the caller acquires an arena lock.
@@ -267,6 +458,19 @@ fn node_matches_kind(arena: &Arena, id: ExprId, kind: &str) -> bool {
                     .unwrap_or(false)
         }
         "Function" => arena.op(id) == Op::Fun,
+        "Limit" | "Integral" | "Sum" | "Product" | "Order" => arena
+            .ext_of(id)
+            .map(|ext| {
+                matches!(
+                    (kind, ext.kind),
+                    ("Limit", ExtKind::Limit)
+                        | ("Integral", ExtKind::Integral)
+                        | ("Sum", ExtKind::Sum)
+                        | ("Product", ExtKind::Product)
+                        | ("Order", ExtKind::Order)
+                )
+            })
+            .unwrap_or(false),
         name => arena
             .fun_kind(id)
             .map(|k| fun_kind_name(k) == name)
@@ -369,6 +573,64 @@ fn infer_real(arena: &Arena, id: ExprId) -> Option<bool> {
     }
 }
 
+fn numeric_leaf_id(arena: &Arena, id: ExprId) -> bool {
+    arena.coeff_of(id).is_some()
+        || matches!(
+            arena.ext_of(id).map(|e| e.kind),
+            Some(ExtKind::Float | ExtKind::BigFloat)
+        )
+}
+
+fn to_bigfloat(arena: &Arena, id: ExprId, prec: u32) -> Option<zym_core::BigFloat> {
+    if let Some(bf) = arena.bigfloat_of(id) {
+        return Some(bf.round(prec));
+    }
+    if let Some(v) = arena.float_value(id) {
+        return Some(zym_core::BigFloat::from_f64(v, prec));
+    }
+    let c = arena.coeff_of(id)?;
+    let kind = if id.is_scratch() {
+        RegionKind::Scratch
+    } else {
+        RegionKind::Base
+    };
+    let _ = kind;
+    Some(zym_core::BigFloat::from_coeff8(
+        c,
+        arena.big_of_coeff(c),
+        prec,
+    ))
+}
+
+/// Structural equality with numeric cross-kind comparison for floats.
+fn exprs_equal(arena: &Arena, a: ExprId, b: ExprId) -> bool {
+    if a == b {
+        return true;
+    }
+    if !numeric_leaf_id(arena, a) || !numeric_leaf_id(arena, b) {
+        return false;
+    }
+    let a_bf = arena.bigfloat_of(a).map(|v| v.prec);
+    let b_bf = arena.bigfloat_of(b).map(|v| v.prec);
+    if a_bf.is_none() && b_bf.is_none() {
+        // Canonical exact leaves are interned by value.
+        return false;
+    }
+    let prec = a_bf.unwrap_or(53).max(b_bf.unwrap_or(53)).max(53);
+    match (to_bigfloat(arena, a, prec), to_bigfloat(arena, b, prec)) {
+        (Some(x), Some(y)) => x.val == y.val,
+        _ => false,
+    }
+}
+
+fn tri_pred(arena: &Arena, id: ExprId, pred: zym_core::Predicate) -> Option<bool> {
+    match arena.ask(id, pred) {
+        zym_core::Tri::True => Some(true),
+        zym_core::Tri::False => Some(false),
+        zym_core::Tri::Unknown => None,
+    }
+}
+
 /// Conservative tri-state `is_positive`.
 fn infer_positive(arena: &Arena, id: ExprId) -> Option<bool> {
     match arena.ask(id, zym_core::Predicate::Positive) {
@@ -425,13 +687,44 @@ fn infer_positive(arena: &Arena, id: ExprId) -> Option<bool> {
 impl PyExpr {
     /// Shared binary-operator implementation; `lhs` is always `self` unless
     /// `reversed`.
-    fn binary(&self, other: &Bound<'_, PyAny>, op: &str, reversed: bool) -> PyResult<PyExpr> {
+    /// Applies a binary operator, honouring reflected operators.
+    ///
+    /// Returning ``NotImplemented`` for a non-coercible operand (rather than
+    /// raising) is what makes ``z * Matrix(...)`` reach ``Matrix.__rmul__`` and
+    /// ``symbol + sympy_symbol`` reach SymPy's reflected handler, matching
+    /// SymPy's operator protocol. Foreign SymPy expressions are converted
+    /// eagerly so the result stays a Zym expression.
+    fn binary(
+        &self,
+        py: Python<'_>,
+        other: &Bound<'_, PyAny>,
+        op: &str,
+        reversed: bool,
+    ) -> PyResult<Py<PyAny>> {
+        if let Ok(expr) = other.cast::<PyExpr>() {
+            if !Arc::ptr_eq(&self.ctx, &expr.get().ctx) {
+                return Err(value(
+                    "cannot combine expressions from different zym.Context instances",
+                ));
+            }
+        }
         // `__float__`/`__index__`/`__getattr__` may run arbitrary Python. Do
         // that before taking the arena read lock; a callback needing
         // `ctx.write()` would otherwise deadlock.
-        let rhs_pending = prepare(&self.ctx, other)?;
+        let rhs = match prepare(&self.ctx, other) {
+            Ok(pending) => {
+                let arena = self.ctx.read()?;
+                match pending.mount(&arena) {
+                    Ok(id) => id,
+                    Err(_) => return Ok(py.NotImplemented()),
+                }
+            }
+            Err(_) => match foreign_sympy_id(py, &self.ctx, other)? {
+                Some(id) => id,
+                None => return Ok(py.NotImplemented()),
+            },
+        };
         let arena = self.ctx.read()?;
-        let rhs = rhs_pending.mount(&arena)?;
         let (lhs, rhs) = if reversed {
             (rhs, self.id)
         } else {
@@ -446,7 +739,9 @@ impl PyExpr {
             _ => return Err(runtime("unknown operator")),
         };
         drop(arena);
-        Ok(PyExpr::new(Arc::clone(&self.ctx), id))
+        Ok(Bound::new(py, PyExpr::new(Arc::clone(&self.ctx), id))?
+            .into_any()
+            .unbind())
     }
 
     /// Runs a GIL-released read-only rewrite.
@@ -500,52 +795,54 @@ impl PyExpr {
 
 #[pymethods]
 impl PyExpr {
-    fn __add__(&self, other: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
-        self.binary(other, "+", false)
+    fn __add__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        self.binary(py, other, "+", false)
     }
 
-    fn __radd__(&self, other: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
-        self.binary(other, "+", true)
+    fn __radd__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        self.binary(py, other, "+", true)
     }
 
-    fn __sub__(&self, other: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
-        self.binary(other, "-", false)
+    fn __sub__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        self.binary(py, other, "-", false)
     }
 
-    fn __rsub__(&self, other: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
-        self.binary(other, "-", true)
+    fn __rsub__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        self.binary(py, other, "-", true)
     }
 
-    fn __mul__(&self, other: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
-        self.binary(other, "*", false)
+    fn __mul__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        self.binary(py, other, "*", false)
     }
 
-    fn __rmul__(&self, other: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
-        self.binary(other, "*", true)
+    fn __rmul__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        self.binary(py, other, "*", true)
     }
 
-    fn __truediv__(&self, other: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
-        self.binary(other, "/", false)
+    fn __truediv__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        self.binary(py, other, "/", false)
     }
 
-    fn __rtruediv__(&self, other: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
-        self.binary(other, "/", true)
+    fn __rtruediv__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        self.binary(py, other, "/", true)
     }
 
     fn __pow__(
         &self,
+        py: Python<'_>,
         other: &Bound<'_, PyAny>,
         _modulo: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<PyExpr> {
-        self.binary(other, "**", false)
+    ) -> PyResult<Py<PyAny>> {
+        self.binary(py, other, "**", false)
     }
 
     fn __rpow__(
         &self,
+        py: Python<'_>,
         other: &Bound<'_, PyAny>,
         _modulo: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<PyExpr> {
-        self.binary(other, "**", true)
+    ) -> PyResult<Py<PyAny>> {
+        self.binary(py, other, "**", true)
     }
 
     fn __neg__(&self) -> PyResult<PyExpr> {
@@ -565,7 +862,7 @@ impl PyExpr {
     /// `x**2 - 1 == 0` and `zym.Integer(2) == 2` behave as expected. Comparing
     /// two expressions from *different* contexts raises instead of silently
     /// comparing unrelated ids.
-    fn __eq__(&self, other: &Bound<'_, PyAny>) -> PyResult<bool> {
+    fn __eq__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<bool> {
         if let Ok(o) = other.cast::<PyExpr>() {
             let o = o.get();
             if !Arc::ptr_eq(&self.ctx, &o.ctx) {
@@ -573,20 +870,75 @@ impl PyExpr {
                     "cannot compare expressions from different zym.Context instances",
                 ));
             }
-            return Ok(self.id == o.id);
+            let arena = self.ctx.read()?;
+            return Ok(exprs_equal(&arena, self.id, o.id));
         }
-        let Ok(pending) = prepare(&self.ctx, other) else {
-            return Ok(false);
-        };
-        let arena = self.ctx.read()?;
-        match pending.mount(&arena) {
-            Ok(id) => Ok(id == self.id),
-            Err(_) => Ok(false),
+        if let Ok(pending) = prepare(&self.ctx, other) {
+            let arena = self.ctx.read()?;
+            return match pending.mount(&arena) {
+                Ok(id) => Ok(exprs_equal(&arena, self.id, id)),
+                Err(_) => Ok(false),
+            };
         }
+        if let Some(id) = foreign_sympy_id(py, &self.ctx, other)? {
+            let arena = self.ctx.read()?;
+            return Ok(exprs_equal(&arena, self.id, id));
+        }
+        Ok(false)
     }
 
-    fn __ne__(&self, other: &Bound<'_, PyAny>) -> PyResult<bool> {
-        Ok(!self.__eq__(other)?)
+    fn __ne__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<bool> {
+        Ok(!self.__eq__(py, other)?)
+    }
+
+    /// Ordering comparisons for real numeric expressions.
+    ///
+    /// SymPy evaluates `Integer(2) <= 0` to a Python bool; it evaluates
+    /// `Symbol("x") <= 0` to a relational. Zym has no relational object, so a
+    /// symbolic operand returns ``NotImplemented`` (Python then raises
+    /// ``TypeError``) instead of silently inventing a truth value. Numeric
+    /// validation code that compares a substituted expression against a bound
+    /// gets the SymPy behaviour.
+    fn __lt__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        self.compare_numeric(py, other, CompareOp::Lt)
+    }
+
+    fn __le__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        self.compare_numeric(py, other, CompareOp::Le)
+    }
+
+    fn __gt__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        self.compare_numeric(py, other, CompareOp::Gt)
+    }
+
+    fn __ge__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        self.compare_numeric(py, other, CompareOp::Ge)
+    }
+
+    /// The documented SymPy conversion protocol: ``sympy.sympify(zym_expr)``.
+    fn _sympy_(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let bridge = py.import("zym.sympy_bridge")?;
+        Ok(bridge.getattr("to_sympy")?.call1((self.clone(),))?.unbind())
+    }
+
+    /// Pickle support: multiprocessing workers may receive expressions.
+    ///
+    /// The payload is the lossless default infix form (no ``pretty_bigfloat``),
+    /// rebuilt through ``zym._rebuild_expr`` in the target process.
+    fn __reduce__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let text = {
+            let arena = self.ctx.read()?;
+            zym_syntax::format_infix_with_config(
+                &arena,
+                self.id,
+                &zym_syntax::FormatConfig::default(),
+            )
+        };
+        let rebuild = py.import("zym")?.getattr("_rebuild_expr")?;
+        let args = pyo3::types::PyTuple::new(py, [text])?;
+        Ok(pyo3::types::PyTuple::new(py, [rebuild, args.into_any()])?
+            .into_any()
+            .unbind())
     }
 
     /// Hash that agrees with Python's numeric hashes for numeric leaves.
@@ -711,7 +1063,7 @@ impl PyExpr {
     /// (`x.has(sp.sin)`), and type/kind predicates (`x.has(sp.Float)`,
     /// `x.has(sp.Add)`, `x.has(sp.Symbol)`).
     #[pyo3(signature = (*patterns))]
-    fn has(&self, patterns: &Bound<'_, PyTuple>) -> PyResult<bool> {
+    fn has(&self, py: Python<'_>, patterns: &Bound<'_, PyTuple>) -> PyResult<bool> {
         if patterns.len() == 0 {
             return Ok(false);
         }
@@ -729,6 +1081,12 @@ impl PyExpr {
                 }
                 wanted.push(Pattern::Exact(expr.id));
                 continue;
+            }
+            if is_sympy_object(&item)? {
+                if let Some(id) = foreign_sympy_id(py, &self.ctx, &item)? {
+                    wanted.push(Pattern::Exact(id));
+                    continue;
+                }
             }
             let name = item
                 .getattr("__name__")
@@ -751,6 +1109,11 @@ impl PyExpr {
                 "Float" => "Float",
                 "Number" => "Number",
                 "Function" | "Application" => "Function",
+                "Limit" => "Limit",
+                "Integral" => "Integral",
+                "Sum" => "Sum",
+                "Product" => "Product",
+                "Order" => "Order",
                 "sin" => "sin",
                 "cos" => "cos",
                 "tan" => "tan",
@@ -858,6 +1221,15 @@ impl PyExpr {
         if arena.op(self.id) == Op::Zero {
             return Ok(Some(true));
         }
+        // Numeric leaves are determinate: SymPy reports `Float(0.0).is_zero`
+        // as True and every non-zero float as False. Check BigFloat first: its
+        // `f64` projection may underflow to zero while the value is non-zero.
+        if let Some(value) = arena.bigfloat_of(self.id) {
+            return Ok(Some(value.is_zero()));
+        }
+        if let Some(value) = arena.float_value(self.id) {
+            return Ok(Some(value == 0.0));
+        }
         if arena.ask(self.id, zym_core::Predicate::NonZero) == zym_core::Tri::True {
             return Ok(Some(false));
         }
@@ -931,6 +1303,41 @@ impl PyExpr {
     fn is_positive(&self) -> PyResult<Option<bool>> {
         let arena = self.ctx.read()?;
         Ok(infer_positive(&arena, self.id))
+    }
+
+    /// Tri-state `is_nonzero`.
+    #[getter]
+    fn is_nonzero(&self) -> PyResult<Option<bool>> {
+        let arena = self.ctx.read()?;
+        Ok(tri_pred(&arena, self.id, zym_core::Predicate::NonZero))
+    }
+
+    /// Tri-state `is_negative`.
+    #[getter]
+    fn is_negative(&self) -> PyResult<Option<bool>> {
+        let arena = self.ctx.read()?;
+        Ok(tri_pred(&arena, self.id, zym_core::Predicate::Negative))
+    }
+
+    /// Tri-state `is_nonnegative`.
+    #[getter]
+    fn is_nonnegative(&self) -> PyResult<Option<bool>> {
+        let arena = self.ctx.read()?;
+        Ok(tri_pred(&arena, self.id, zym_core::Predicate::NonNegative))
+    }
+
+    /// Tri-state `is_nonpositive`.
+    #[getter]
+    fn is_nonpositive(&self) -> PyResult<Option<bool>> {
+        let arena = self.ctx.read()?;
+        Ok(tri_pred(&arena, self.id, zym_core::Predicate::NonPositive))
+    }
+
+    /// Tri-state `is_integer` (distinct from the `is_Integer` node-kind test).
+    #[getter(is_integer)]
+    fn is_integer_pred(&self) -> PyResult<Option<bool>> {
+        let arena = self.ctx.read()?;
+        Ok(tri_pred(&arena, self.id, zym_core::Predicate::Integer))
     }
 
     // ------------------------------------------------------------------
@@ -2228,12 +2635,13 @@ fn py_int_from_text(py: Python<'_>, text: &str) -> PyResult<Py<PyAny>> {
 
 /// True when `obj` should be treated as a single substitution target rather
 /// than a sequence of targets.
-fn is_scalar_target(obj: &Bound<'_, PyAny>) -> bool {
-    obj.cast::<PyExpr>().is_ok()
+fn is_scalar_target(obj: &Bound<'_, PyAny>) -> PyResult<bool> {
+    Ok(obj.cast::<PyExpr>().is_ok()
         || obj.is_instance_of::<PyString>()
         || obj.is_instance_of::<PyInt>()
         || obj.is_instance_of::<PyFloat>()
         || obj.is_none()
+        || is_sympy_object(obj)?)
 }
 
 /// A substitution target before the arena lock is taken.
@@ -2260,6 +2668,11 @@ fn prepare_symbol(ctx: &Arc<CtxState>, obj: &Bound<'_, PyAny>) -> PyResult<Symbo
     }
     if let Ok(name) = obj.extract::<String>() {
         return Ok(SymbolKey::Name(name));
+    }
+    if is_sympy_object(obj)? {
+        if let Some(id) = foreign_sympy_id(obj.py(), ctx, obj)? {
+            return Ok(SymbolKey::Expr(id));
+        }
     }
     Err(type_err("expected a symbol expression or a symbol name"))
 }
@@ -2323,7 +2736,7 @@ pub(crate) fn prepare_subs_pairs(
                         value: prepare(ctx, &val)?,
                     });
                 }
-            } else if is_scalar_target(&obj) {
+            } else if is_scalar_target(&obj)? {
                 return Err(type_err(
                     "subs() needs a mapping or an (old, new) pair, not a single value",
                 ));
@@ -2334,7 +2747,7 @@ pub(crate) fn prepare_subs_pairs(
         2 => {
             let old = args.get_item(0)?;
             let new = args.get_item(1)?;
-            if is_scalar_target(&old) || is_scalar_target(&new) {
+            if is_scalar_target(&old)? || is_scalar_target(&new)? {
                 pairs.push(PendingPair {
                     key: prepare_symbol(ctx, &old)?,
                     value: prepare(ctx, &new)?,

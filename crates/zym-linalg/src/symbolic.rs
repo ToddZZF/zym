@@ -1059,42 +1059,69 @@ pub fn gauss_jordan_solve(
     b: &[ExprId],
 ) -> Result<GaussJordanSolution, GaussJordanError> {
     assert_eq!(m.rows, b.len(), "rhs length mismatch");
-    let aug_cols = m.cols + 1;
+    gauss_jordan_solve_matrix(arena, m, &SymMatrix::new(m.rows, 1, b.to_vec()))
+}
+
+/// Multi-column variant: solves `A X = B` for a `rows x cols` right-hand side.
+///
+/// SymPy parametrises free variables per RHS column (`tau0`, `tau1`, ...) and
+/// returns the parameters as a `free x cols` matrix; the same layout is used
+/// here so callers can substitute each column independently.
+pub fn gauss_jordan_solve_matrix(
+    arena: &Arena,
+    m: &SymMatrix,
+    b: &SymMatrix,
+) -> Result<GaussJordanSolution, GaussJordanError> {
+    assert_eq!(m.rows, b.rows, "rhs row mismatch");
+    let rhs_cols = b.cols;
+    let aug_cols = m.cols + rhs_cols;
     let mut entries = Vec::with_capacity(m.rows * aug_cols);
     for r in 0..m.rows {
         for c in 0..m.cols {
             entries.push(m.get(r, c));
         }
-        entries.push(b[r]);
+        for c in 0..rhs_cols {
+            entries.push(b.get(r, c));
+        }
     }
     let (r, pivots) = rref(arena, &SymMatrix::new(m.rows, aug_cols, entries));
-    if pivots.iter().any(|&c| c == m.cols) {
+    if pivots.iter().any(|&c| c >= m.cols) {
         return Err(GaussJordanError::Inconsistent);
     }
     let free_columns: Vec<usize> = (0..m.cols).filter(|c| !pivots.contains(c)).collect();
     let mut counter = 0usize;
-    let params: Vec<ExprId> = (0..free_columns.len())
-        .map(|_| fresh_parameter(arena, &mut counter))
-        .collect();
-    let mut solution = vec![ExprId::ZERO; m.cols];
-    for (row, &col) in pivots.iter().enumerate() {
-        let mut value = r.get(row, m.cols);
-        for (index, &free_col) in free_columns.iter().enumerate() {
-            let coeff = r.get(row, free_col);
-            if coeff == ExprId::ZERO {
-                continue;
-            }
-            let term = arena.mul(RegionKind::Base, &[coeff, params[index]]);
-            value = arena.sub(RegionKind::Base, value, term);
+    let mut params = Vec::with_capacity(free_columns.len() * rhs_cols);
+    for _ in &free_columns {
+        for _ in 0..rhs_cols {
+            params.push(fresh_parameter(arena, &mut counter));
         }
-        solution[col] = value;
+    }
+    let mut solution = vec![ExprId::ZERO; m.cols * rhs_cols];
+    for (row, &col) in pivots.iter().enumerate() {
+        for rhs_col in 0..rhs_cols {
+            let mut value = r.get(row, m.cols + rhs_col);
+            for (index, &free_col) in free_columns.iter().enumerate() {
+                let coeff = r.get(row, free_col);
+                if coeff == ExprId::ZERO {
+                    continue;
+                }
+                let term = arena.mul(
+                    RegionKind::Base,
+                    &[coeff, params[index * rhs_cols + rhs_col]],
+                );
+                value = arena.sub(RegionKind::Base, value, term);
+            }
+            solution[col * rhs_cols + rhs_col] = value;
+        }
     }
     for (index, &col) in free_columns.iter().enumerate() {
-        solution[col] = params[index];
+        for rhs_col in 0..rhs_cols {
+            solution[col * rhs_cols + rhs_col] = params[index * rhs_cols + rhs_col];
+        }
     }
     Ok(GaussJordanSolution {
-        solution: SymMatrix::new(m.cols, 1, solution),
-        params: SymMatrix::new(free_columns.len(), 1, params),
+        solution: SymMatrix::new(m.cols, rhs_cols, solution),
+        params: SymMatrix::new(free_columns.len(), rhs_cols, params),
         free_columns,
     })
 }

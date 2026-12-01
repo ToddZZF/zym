@@ -11,8 +11,8 @@ use zym_linalg::{IntMatrix, SymMatrix};
 use crate::context::CtxState;
 use crate::error::{from_int_forms, type_err, value};
 use crate::expr::{
-    expr_symbol, mount_subs_pairs, prepare, prepare_all, prepare_subs_pairs, xreplace_dag, Coerced,
-    PyExpr,
+    expr_symbol, is_sympy_object, mount_subs_pairs, prepare, prepare_all, prepare_subs_pairs,
+    xreplace_dag, Coerced, PyExpr,
 };
 
 /// Maximum number of entries a Python symbolic matrix may request.
@@ -127,9 +127,84 @@ impl PyMatrix {
         crate::expr::mount_all(&arena, &pending)
     }
 
-    fn solution_matrix(&self, ctx: Arc<CtxState>, values: Vec<ExprId>) -> PyMatrix {
-        let rows = values.len();
-        PyMatrix::from_matrix(ctx, SymMatrix::new(rows, 1, values))
+    /// Right-hand side as a matrix, accepting any number of columns.
+    ///
+    /// `LUsolve` keeps the single-column contract, while
+    /// `gauss_jordan_solve` (like SymPy) solves `A X = B` for a matrix `B`.
+    fn rhs_matrix(&self, obj: &Bound<'_, PyAny>) -> PyResult<SymMatrix> {
+        if let Ok(matrix) = obj.cast::<PyMatrix>() {
+            let src = matrix.borrow();
+            if !Arc::ptr_eq(&src.ctx, &self.ctx) {
+                return Err(value(
+                    "cannot combine matrices from different zym.Context instances",
+                ));
+            }
+            if src.m.rows != self.m.rows {
+                return Err(value(format!(
+                    "right-hand side must have {} rows, got {}",
+                    self.m.rows, src.m.rows
+                )));
+            }
+            return Ok(src.m.clone());
+        }
+        if let Some(matrix) = self.foreign_matrix(obj.py(), obj)? {
+            if matrix.m.rows != self.m.rows {
+                return Err(value(format!(
+                    "right-hand side must have {} rows, got {}",
+                    self.m.rows, matrix.m.rows
+                )));
+            }
+            return Ok(matrix.m);
+        }
+        let entries = self.rhs_entries(obj)?;
+        Ok(SymMatrix::new(self.m.rows, 1, entries))
+    }
+
+    /// Coerces an add/sub operand into a same-shape matrix of this context.
+    fn matrix_operand(
+        &self,
+        py: Python<'_>,
+        other: &Bound<'_, PyAny>,
+    ) -> PyResult<Option<SymMatrix>> {
+        let rhs = if let Ok(matrix) = other.cast::<PyMatrix>() {
+            let src = matrix.borrow();
+            if !Arc::ptr_eq(&src.ctx, &self.ctx) {
+                return Err(value(
+                    "cannot combine matrices from different zym.Context instances",
+                ));
+            }
+            src.m.clone()
+        } else if let Some(matrix) = self.foreign_matrix(py, other)? {
+            matrix.m
+        } else {
+            return Ok(None);
+        };
+        if rhs.rows != self.m.rows || rhs.cols != self.m.cols {
+            return Err(value(format!(
+                "matrix shapes differ: {}x{} and {}x{}",
+                self.m.rows, self.m.cols, rhs.rows, rhs.cols
+            )));
+        }
+        Ok(Some(rhs))
+    }
+
+    /// Converts a foreign SymPy matrix into this context, if it is one.
+    fn foreign_matrix(&self, py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Option<PyMatrix>> {
+        if !is_sympy_object(obj)? {
+            return Ok(None);
+        }
+        let bridge = py.import("zym.sympy_bridge")?;
+        let converted = bridge.getattr("from_sympy")?.call1((obj.clone(),))?;
+        match converted.cast::<PyMatrix>() {
+            Ok(matrix) => {
+                let src = matrix.borrow();
+                Ok(Some(PyMatrix::from_matrix(
+                    Arc::clone(&self.ctx),
+                    src.m.clone(),
+                )))
+            }
+            Err(_) => Ok(None),
+        }
     }
 }
 
@@ -263,22 +338,6 @@ fn first_expr_ctx(data: &Bound<'_, PyAny>) -> Option<Arc<CtxState>> {
 }
 
 impl PyMatrix {
-    /// Rejects a foreign context or a shape mismatch between two matrices.
-    fn ensure_same(&self, other: &PyMatrix) -> PyResult<()> {
-        if !Arc::ptr_eq(&self.ctx, &other.ctx) {
-            return Err(value(
-                "cannot combine matrices from different zym.Context instances",
-            ));
-        }
-        if self.m.rows != other.m.rows || self.m.cols != other.m.cols {
-            return Err(value(format!(
-                "matrix shape mismatch: ({}, {}) vs ({}, {})",
-                self.m.rows, self.m.cols, other.m.rows, other.m.cols
-            )));
-        }
-        Ok(())
-    }
-
     /// Matrix product `self * rhs` (shared by `*` and `@`).
     fn mul_matrix(&self, rhs: &PyMatrix) -> PyResult<PyMatrix> {
         if !Arc::ptr_eq(&self.ctx, &rhs.ctx) {
@@ -516,8 +575,53 @@ impl PyMatrix {
         (self.m.rows, self.m.cols)
     }
 
+    /// Union of the entries' free symbols, matching ``sympy.Matrix``.
+    #[getter]
+    fn free_symbols(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let arena = self.ctx.read()?;
+        let mut symbols: Vec<SymbolId> = Vec::new();
+        for &entry in &self.m.entries {
+            for symbol in zym_rules::free_symbols(&arena, entry) {
+                if !symbols.contains(&symbol) {
+                    symbols.push(symbol);
+                }
+            }
+        }
+        let ids: Vec<ExprId> = symbols
+            .iter()
+            .map(|&symbol| arena.intern_sym(RegionKind::Base, symbol))
+            .collect();
+        drop(arena);
+        let set = pyo3::types::PySet::empty(py)?;
+        for id in ids {
+            set.add(Bound::new(py, PyExpr::new(Arc::clone(&self.ctx), id))?.into_any())?;
+        }
+        Ok(set.into_any().unbind())
+    }
+
     fn __len__(&self) -> usize {
         self.m.rows
+    }
+
+    /// The documented SymPy conversion protocol: ``sympy.Matrix(zym_matrix)``
+    /// and ``sympy.sympify(zym_matrix)`` both land here.
+    fn _sympy_(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let bridge = py.import("zym.sympy_bridge")?;
+        let clone = PyMatrix::from_matrix(Arc::clone(&self.ctx), self.m.clone());
+        Ok(bridge
+            .getattr("to_sympy")?
+            .call1((Bound::new(py, clone)?,))?
+            .unbind())
+    }
+
+    /// Pickle support for multiprocessing payloads (row-major entry lists).
+    fn __reduce__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let rows = self.tolist(py)?;
+        let rebuild = py.import("zym")?.getattr("_rebuild_matrix")?;
+        let args = PyTuple::new(py, [rows])?;
+        Ok(PyTuple::new(py, [rebuild, args.into_any()])?
+            .into_any()
+            .unbind())
     }
 
     /// `M[r, c]`, `M[flat]`, `M[r, :]`, `M[:, c]`, `M[a:b, c:d]`.
@@ -668,7 +772,12 @@ impl PyMatrix {
     }
 
     /// Determinant (square matrices).
-    fn det(&self, py: Python<'_>) -> PyResult<PyExpr> {
+    ///
+    /// ``method`` is accepted for SymPy call compatibility; Zym always computes
+    /// the exact determinant, so the algorithm hint does not change the result.
+    #[pyo3(signature = (method=None))]
+    fn det(&self, py: Python<'_>, method: Option<String>) -> PyResult<PyExpr> {
+        let _ = method;
         if !self.m.is_square() {
             return Err(value("det() requires a square matrix"));
         }
@@ -733,15 +842,31 @@ impl PyMatrix {
         let ctx = Arc::clone(&self.ctx);
         let worker = Arc::clone(&ctx);
         let m = self.m.clone();
-        let rhs = self.rhs_entries(b)?;
-        let sol = py.detach(move || -> PyResult<Option<Vec<ExprId>>> {
+        let rhs = self.rhs_matrix(b)?;
+        let sol = py.detach(move || -> PyResult<Option<SymMatrix>> {
             let arena = worker.read()?;
-            Ok(zym_linalg::sym_solve(&arena, &m, &rhs))
+            if rhs.cols <= 1 {
+                let Some(values) = zym_linalg::sym_solve(&arena, &m, &rhs.entries) else {
+                    return Ok(None);
+                };
+                return Ok(Some(SymMatrix::new(values.len(), 1, values)));
+            }
+            let mut out = vec![ExprId::ZERO; m.cols * rhs.cols];
+            for column in 0..rhs.cols {
+                let entries: Vec<ExprId> = (0..rhs.rows).map(|row| rhs.get(row, column)).collect();
+                let Some(values) = zym_linalg::sym_solve(&arena, &m, &entries) else {
+                    return Ok(None);
+                };
+                for (row, value) in values.into_iter().enumerate() {
+                    out[row * rhs.cols + column] = value;
+                }
+            }
+            Ok(Some(SymMatrix::new(m.cols, rhs.cols, out)))
         })?;
         let sol = sol.ok_or_else(|| {
             crate::NonInvertibleMatrixError::new_err("matrix is singular or not full rank")
         })?;
-        Ok(self.solution_matrix(ctx, sol))
+        Ok(PyMatrix::from_matrix(ctx, sol))
     }
 
     /// General solution of `A x = b` with free parameters.
@@ -757,10 +882,10 @@ impl PyMatrix {
     ) -> PyResult<Py<PyAny>> {
         let ctx = Arc::clone(&self.ctx);
         let m = self.m.clone();
-        let rhs = self.rhs_entries(b)?;
+        let rhs = self.rhs_matrix(b)?;
         let solved = py.detach(move || -> PyResult<zym_linalg::GaussJordanSolution> {
             let arena = ctx.read()?;
-            zym_linalg::sym_gauss_jordan_solve(&arena, &m, &rhs)
+            zym_linalg::sym_gauss_jordan_solve_matrix(&arena, &m, &rhs)
                 .map_err(|_| value("System has no solution"))
         })?;
         Python::attach(|py| {
@@ -1177,38 +1302,52 @@ impl PyMatrix {
         ))
     }
 
-    /// Element-wise `A + B`.
-    fn __add__(&self, other: &PyMatrix) -> PyResult<PyMatrix> {
-        self.ensure_same(other)?;
+    /// Element-wise `A + B` (foreign SymPy matrices are converted first).
+    fn __add__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let Some(rhs) = self.matrix_operand(py, other)? else {
+            return Ok(py.NotImplemented());
+        };
         let arena = self.ctx.read()?;
         let entries = self
             .m
             .entries
             .iter()
-            .zip(other.m.entries.iter())
+            .zip(rhs.entries.iter())
             .map(|(&a, &b)| arena.add(RegionKind::Base, &[a, b]))
             .collect();
-        Ok(PyMatrix::from_matrix(
-            Arc::clone(&self.ctx),
-            SymMatrix::new(self.m.rows, self.m.cols, entries),
-        ))
+        Ok(Bound::new(
+            py,
+            PyMatrix::from_matrix(
+                Arc::clone(&self.ctx),
+                SymMatrix::new(self.m.rows, self.m.cols, entries),
+            ),
+        )?
+        .into_any()
+        .unbind())
     }
 
     /// Element-wise `A - B`.
-    fn __sub__(&self, other: &PyMatrix) -> PyResult<PyMatrix> {
-        self.ensure_same(other)?;
+    fn __sub__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let Some(rhs) = self.matrix_operand(py, other)? else {
+            return Ok(py.NotImplemented());
+        };
         let arena = self.ctx.read()?;
         let entries = self
             .m
             .entries
             .iter()
-            .zip(other.m.entries.iter())
+            .zip(rhs.entries.iter())
             .map(|(&a, &b)| arena.sub(RegionKind::Base, a, b))
             .collect();
-        Ok(PyMatrix::from_matrix(
-            Arc::clone(&self.ctx),
-            SymMatrix::new(self.m.rows, self.m.cols, entries),
-        ))
+        Ok(Bound::new(
+            py,
+            PyMatrix::from_matrix(
+                Arc::clone(&self.ctx),
+                SymMatrix::new(self.m.rows, self.m.cols, entries),
+            ),
+        )?
+        .into_any()
+        .unbind())
     }
 
     /// `-A`.
@@ -1218,13 +1357,27 @@ impl PyMatrix {
     }
 
     /// `A * B` (matrix product) or `A * scalar` (element-wise scaling).
-    fn __mul__(&self, other: &Bound<'_, PyAny>) -> PyResult<PyMatrix> {
-        if let Ok(rhs) = other.cast::<PyMatrix>() {
-            let rhs = rhs.borrow();
-            return self.mul_matrix(&rhs);
+    fn __mul__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let product = if let Ok(matrix) = other.cast::<PyMatrix>() {
+            let src = matrix.borrow();
+            if !Arc::ptr_eq(&src.ctx, &self.ctx) {
+                return Err(value(
+                    "cannot combine matrices from different zym.Context instances",
+                ));
+            }
+            Some(self.mul_matrix(&src)?)
+        } else if let Some(matrix) = self.foreign_matrix(py, other)? {
+            Some(self.mul_matrix(&matrix)?)
+        } else {
+            None
+        };
+        if let Some(product) = product {
+            return Ok(Bound::new(py, product)?.into_any().unbind());
         }
         // Scalar scaling.
-        let factor_pending = prepare(&self.ctx, other)?;
+        let Ok(factor_pending) = prepare(&self.ctx, other) else {
+            return Ok(py.NotImplemented());
+        };
         let arena = self.ctx.read()?;
         let factor = factor_pending.mount(&arena)?;
         let entries = self
@@ -1233,15 +1386,20 @@ impl PyMatrix {
             .iter()
             .map(|&e| arena.mul(RegionKind::Base, &[e, factor]))
             .collect();
-        Ok(PyMatrix::from_matrix(
-            Arc::clone(&self.ctx),
-            SymMatrix::new(self.m.rows, self.m.cols, entries),
-        ))
+        Ok(Bound::new(
+            py,
+            PyMatrix::from_matrix(
+                Arc::clone(&self.ctx),
+                SymMatrix::new(self.m.rows, self.m.cols, entries),
+            ),
+        )?
+        .into_any()
+        .unbind())
     }
 
     /// `scalar * A` (element-wise scaling).
-    fn __rmul__(&self, other: &Bound<'_, PyAny>) -> PyResult<PyMatrix> {
-        self.__mul__(other)
+    fn __rmul__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        self.__mul__(py, other)
     }
 
     /// `A @ B` — always the matrix product.
@@ -1250,21 +1408,43 @@ impl PyMatrix {
     }
 
     /// Structural equality over shape and entries.
-    fn __eq__(&self, other: &PyMatrix) -> PyResult<bool> {
-        if self.m.rows != other.m.rows || self.m.cols != other.m.cols {
-            return Ok(false);
+    ///
+    /// Foreign SymPy matrices are converted through the lazy bridge, so tests
+    /// and oracle code can compare ``system.matrix == sympy.zeros(...)``.
+    fn __eq__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<bool> {
+        if let Ok(matrix) = other.cast::<PyMatrix>() {
+            let matrix = matrix.borrow();
+            if self.m.rows != matrix.m.rows || self.m.cols != matrix.m.cols {
+                return Ok(false);
+            }
+            if !Arc::ptr_eq(&self.ctx, &matrix.ctx) {
+                return Err(value(
+                    "cannot compare matrices from different zym.Context instances",
+                ));
+            }
+            return Ok(self.m.entries == matrix.m.entries);
         }
-        if !Arc::ptr_eq(&self.ctx, &other.ctx) {
-            return Err(value(
-                "cannot compare matrices from different zym.Context instances",
-            ));
+        if is_sympy_object(other)? {
+            let bridge = py.import("zym.sympy_bridge")?;
+            let converted = bridge.getattr("from_sympy")?.call1((other.clone(),))?;
+            if let Ok(matrix) = converted.cast::<PyMatrix>() {
+                let matrix = matrix.borrow();
+                if !Arc::ptr_eq(&self.ctx, &matrix.ctx) {
+                    return Err(value(
+                        "cannot compare matrices from different zym.Context instances",
+                    ));
+                }
+                return Ok(self.m.rows == matrix.m.rows
+                    && self.m.cols == matrix.m.cols
+                    && self.m.entries == matrix.m.entries);
+            }
         }
-        Ok(self.m.entries == other.m.entries)
+        Ok(false)
     }
 
     /// Structural inequality.
-    fn __ne__(&self, other: &PyMatrix) -> PyResult<bool> {
-        Ok(!self.__eq__(other)?)
+    fn __ne__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<bool> {
+        Ok(!self.__eq__(py, other)?)
     }
 }
 
