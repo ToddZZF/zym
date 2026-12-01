@@ -76,6 +76,13 @@ pub mod error;
 pub mod expr;
 pub mod matrix;
 
+/// Pure-Rust arbitrary precision: floats, complex values, `evalf_mp` and the
+/// high-precision polynomial root finder.
+pub mod mp {
+    pub use zym_core::mp::*;
+    pub use zym_poly::{numerical_roots_mp, numerical_roots_mp_coeffs};
+}
+
 use std::borrow::Borrow;
 use std::sync::OnceLock;
 

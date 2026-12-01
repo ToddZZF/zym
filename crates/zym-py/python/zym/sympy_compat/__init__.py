@@ -170,16 +170,49 @@ def _as_fraction(value) -> _Fraction:
     raise TypeError(f"cannot convert {type(value).__name__} to a rational")
 
 
-class Float(metaclass=_KindMeta):
-    """``Float("1e-12")`` / ``Float(1, 50)`` — binary64 leaf + precision metadata."""
+def _significant_digits(text: str) -> int:
+    """Digits after dropping sign/decimal/leading zeros and the exponent."""
+    count = 0
+    started = False
+    for char in text:
+        if char in "+-":
+            continue
+        if char == ".":
+            continue
+        if char in "eE":
+            break
+        if not char.isdigit():
+            return 0
+        if char == "0" and not started:
+            continue
+        started = True
+        count += 1
+    return count
 
-    _matches = staticmethod(lambda obj: _op_kind(obj) == "Float")
+
+class Float(metaclass=_KindMeta):
+    """``Float("1e-12")`` / ``Float(1, 50)``.
+
+    ``dps <= 15`` is a binary64 leaf with ``_dps``/``_prec`` metadata;
+    ``dps > 15`` (or a >15-significant-digit string when ``dps`` is omitted)
+    interns a native arbitrary-precision ``BigFloat`` leaf.
+    """
+
+    _matches = staticmethod(lambda obj: _op_kind(obj) in ("Float", "BigFloat"))
 
     def __new__(cls, value=0.0, precision=None):
         if isinstance(value, Expr):
-            if prec := (None if precision is None else int(precision)):
-                _core._set_float_dps(value, prec)
+            if precision is not None:
+                _core._set_float_dps(value, int(precision))
             return value
+        if precision is None and isinstance(value, str):
+            digits = _significant_digits(value)
+            if digits > 15:
+                precision = digits
+        if precision is not None and int(precision) > 15:
+            if isinstance(value, _Decimal):
+                value = str(value)
+            return _NativeFloat(value, int(precision))
         if isinstance(value, str):
             value = float(value)
         elif isinstance(value, _Decimal):
@@ -198,7 +231,7 @@ class Number(metaclass=_KindMeta):
     """``Number`` — exact/float numeric leaves (for ``isinstance``)."""
 
     _matches = staticmethod(
-        lambda obj: _op_kind(obj) in ("Zero", "Int", "Rat", "Float")
+        lambda obj: _op_kind(obj) in ("Zero", "Int", "Rat", "Float", "BigFloat")
     )
 
 
@@ -456,6 +489,8 @@ def _exact_number(value: _Any):
     if kind == "Rat":
         numerator, denominator = value.as_rat_strs()
         return _Fraction(int(numerator), int(denominator))
+    if kind == "BigFloat":
+        return _Fraction(_Decimal(value.as_bigfloat_str()))
     if kind == "Float":
         number = value.as_float()
         if not _math.isfinite(number):
@@ -546,34 +581,46 @@ def _complex_parts(value: _Any):
 
 
 def re(value: _Any):
-    """Real part; exact on concrete complex constants."""
+    """Real part, using Rust symbolic decomposition."""
     value = sympify(value)
+    if value == nan or value == zoo:
+        return nan
+    if value.is_real is True:
+        return value
     parts = _complex_parts(value)
     if parts is not None:
         return _to_expr(parts[0])
-    return custom_fun("re", [value])
+    return value.re()
 
 
 def im(value: _Any):
-    """Imaginary part; exact on concrete complex constants."""
+    """Imaginary part, using Rust symbolic decomposition."""
     value = sympify(value)
+    if value == nan or value == zoo:
+        return nan
+    if value.is_real is True:
+        return Integer(0)
     parts = _complex_parts(value)
     if parts is not None:
         return _to_expr(parts[1])
-    return custom_fun("im", [value])
+    return value.im()
 
 
 def conjugate(value: _Any):
-    """Complex conjugate; exact on concrete complex constants."""
+    """Complex conjugate, using Rust symbolic decomposition."""
     value = sympify(value)
+    if value == nan:
+        return nan
+    if value.is_real is True:
+        return value
     parts = _complex_parts(value)
     if parts is not None:
         return _to_expr(parts[0]) - I * _to_expr(parts[1])
-    return custom_fun("conjugate", [value])
+    return value.conjugate()
 
 
 def arg(value: _Any):
-    """Argument; exact for positive/negative real and pure imaginary values."""
+    """Argument; exact for real/pure-imaginary values else symbolic."""
     value = sympify(value)
     parts = _complex_parts(value)
     if parts is not None:
@@ -587,7 +634,7 @@ def arg(value: _Any):
                 return pi
         elif _is_zero(real) and _real_number(imag):
             return pi / 2 if imag > 0 else -pi / 2
-    return custom_fun("arg", [value])
+    return value.arg()
 
 
 def Max(*args: _Any):
@@ -1127,10 +1174,22 @@ def lambdify(
     return _lambdified
 
 
-def N(expr: _Any, n: int = 15, **kwargs: _Any) -> _Any:
-    """``sp.N(expr)`` — numeric evaluation (alias of ``Expr.evalf``)."""
-    del n, kwargs
-    return expr.evalf()
+def N(expr: _Any, n: int = 15, chop: bool = False, **kwargs: _Any) -> _Any:
+    """``sp.N(expr, n)`` — pure-Rust numeric evaluation.
+
+    ``n > 15`` or ``chop=True`` returns a ``BigFloat`` expression tree from
+    ``zym-core``'s adaptive ``evalf_mp``; the default keeps the legacy binary64
+    return value for script compatibility.
+    """
+    subs = kwargs.pop("subs", None)
+    if kwargs:
+        raise TypeError(f"unexpected N() keyword(s): {', '.join(kwargs)}")
+    if isinstance(expr, _NativeMatrix):
+        return expr.evalf(n, chop)
+    expr = sympify(expr)
+    if subs is None:
+        return expr.evalf(n=n, chop=chop)
+    return expr.evalf(subs=subs, n=n, chop=chop)
 
 
 def latex(expr: _Any) -> str:

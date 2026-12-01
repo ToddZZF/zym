@@ -628,6 +628,7 @@ fn _zym(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(poly::poly_all_coeffs, m)?)?;
     m.add_function(wrap_pyfunction!(poly::poly_extract, m)?)?;
     m.add_function(wrap_pyfunction!(poly::poly_nroots, m)?)?;
+    m.add_function(wrap_pyfunction!(poly::poly_nroots_mp, m)?)?;
     m.add_function(wrap_pyfunction!(poly::factor_list, m)?)?;
     m.add_function(wrap_pyfunction!(py_integral, m)?)?;
     m.add_function(wrap_pyfunction!(py_sum, m)?)?;

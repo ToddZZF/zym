@@ -1491,3 +1491,76 @@ fn custom_function_arguments_survive_simplification() {
         "zero-argument custom function did not survive simplify"
     );
 }
+
+#[test]
+fn arbitrary_precision_facade_surface() {
+    let ctx = Context::new();
+    let tiny = ctx.bigfloat_str("1.380649e-23", 40).unwrap();
+    assert_eq!(tiny.to_infix(), "1.380649e-23");
+    assert!(tiny.to_latex().contains("10^{-23}"));
+
+    let pi40 = ctx.pi().evalf_mp(40);
+    assert!(
+        pi40.to_infix()
+            .starts_with("3.141592653589793238462643383279502884197"),
+        "{}",
+        pi40.to_infix()
+    );
+
+    // 1/(1 + 3i): real part 1/10, imaginary part -3/10.
+    let h = ctx.parse("1/(1 + 3*i)").unwrap();
+    let (re, im) = h.as_real_imag();
+    let re_v = re.evalf().unwrap();
+    let im_v = im.evalf().unwrap();
+    assert!((re_v - 0.1).abs() < 1e-12, "{re_v}");
+    assert!((im_v + 0.3).abs() < 1e-12, "{im_v}");
+
+    let s = ctx.symbol("s");
+    let poly = ctx.parse("(s + 100)*(s + 10^6)*(s + 10^10)").unwrap();
+    let roots = poly.poly_nroots(&s, 40).unwrap();
+    assert_eq!(roots.len(), 3);
+    let mut values: Vec<f64> = roots.iter().map(|r| r.evalf().unwrap()).collect();
+    values.sort_by(|a, b| a.total_cmp(b));
+    for (got, want) in values.iter().zip([-1e10, -1e6, -1e2]) {
+        assert!(((got - want) / want).abs() < 1e-12, "{got} vs {want}");
+    }
+    assert_eq!(ctx.pi().conjugate(), ctx.pi());
+}
+
+#[test]
+fn recursive_assumptions_are_shared_with_wasm_and_python() {
+    let ctx = Context::new();
+    let (r1, r2, c, w) = (
+        ctx.symbol("R1"),
+        ctx.symbol("R2"),
+        ctx.symbol("C"),
+        ctx.symbol("w"),
+    );
+    let h = ctx.one() + ctx.i() * w.clone() * r1.clone() * r2.clone() * c.clone();
+    let inv = h.powi(-1);
+    ctx.with_arena(|a| {
+        use zym::raw::zym_core::{Predicate, Tri};
+        assert_eq!(a.ask(inv.raw_id(), Predicate::Finite), Tri::Unknown);
+    });
+
+    // Explicit positivity makes the same shape finite.
+    let ctx2 = Context::new();
+    ctx2.assume(zym::Assumptions::POSITIVE).unwrap();
+    let r1 = ctx2.symbol("R1");
+    let r2 = ctx2.symbol("R2");
+    let c = ctx2.symbol("C");
+    let w = ctx2.symbol("w");
+    let h = ctx2.one() + ctx2.i() * w.clone() * r1.clone() * r2.clone() * c.clone();
+    let inv = h.powi(-1);
+    ctx2.with_arena(|a| {
+        use zym::raw::zym_core::{Predicate, Tri};
+        assert_eq!(a.ask(inv.raw_id(), Predicate::Finite), Tri::True);
+        assert_eq!(
+            a.ask(
+                (r1.clone() + ctx2.i() * w.clone()).raw_id(),
+                Predicate::Real
+            ),
+            Tri::False
+        );
+    });
+}

@@ -12,8 +12,9 @@ from typing import Any
 from .. import _zym as _core
 from .matrices.exceptions import PolynomialError
 
-#: Zym's exact `nroots` path is f64-only until Step 2 wires multi-precision.
-_NROOTS_MAX_DEGREE = 15
+#: Degrees above this use the arbitrary-precision Aberth–Ehrlich engine.
+_NROOTS_F64_MAX_DEGREE = 15
+_NROOTS_F64_MAX_DIGITS = 15
 
 
 def _coeffs(expression: Any, gens: tuple) -> tuple[list, int]:
@@ -95,17 +96,27 @@ class Poly:
         return any(coeff.has(*patterns) for coeff in self._coeffs_vec)
 
     # -- solving -------------------------------------------------------
-    def nroots(self, n: int = 15, maxsteps: int = 100) -> list:
-        """f64 numerical roots (``n <= 15``; Step 2 adds multi-precision)."""
-        del n, maxsteps
+    def nroots(self, n: int = 15, maxsteps: int = 50, cleanup: bool = True) -> list:
+        """Numerical roots via Zym's native Aberth–Ehrlich kernel.
+
+        ``n <= 15`` and degree ``<= 15`` keep the fast binary64 path; larger
+        precision, degree, or complex coefficients use the pure-Rust
+        arbitrary-precision solver.
+        """
         if self._zero:
             return []
-        if self._degree > _NROOTS_MAX_DEGREE:
-            raise NotImplementedError(
-                "nroots() supports degree <= 15 at f64 precision"
+        if self._degree <= _NROOTS_F64_MAX_DEGREE and n <= _NROOTS_F64_MAX_DIGITS:
+            roots = _core._poly_nroots(self._expression, self.gens[0])
+            return [_as_float_expr(real, imag) for real, imag in roots]
+        return list(
+            _core._poly_nroots_mp(
+                self._expression,
+                self.gens[0],
+                int(n),
+                int(maxsteps),
+                bool(cleanup),
             )
-        roots = _core._poly_nroots(self._expression, self.gens[0])
-        return [_as_float_expr(real, imag) for real, imag in roots]
+        )
 
     def roots(self, multiple: bool = False):
         from . import roots as _roots

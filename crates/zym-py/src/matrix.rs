@@ -1059,6 +1059,30 @@ impl PyMatrix {
         Ok(dict.into_any().unbind())
     }
 
+    /// Arbitrary-precision evaluation of every entry.
+    #[pyo3(signature = (n=15, chop=false))]
+    fn evalf(&self, n: u32, chop: bool) -> PyResult<PyMatrix> {
+        self.evalf_mp(n, chop)
+    }
+
+    /// Pure-Rust `evalf_mp` applied to every entry.
+    #[pyo3(signature = (dps=15, chop=false))]
+    fn evalf_mp(&self, dps: u32, chop: bool) -> PyResult<PyMatrix> {
+        let prec = zym_core::dps_to_prec(dps.max(1));
+        let arena = self.ctx.read()?;
+        let entries = self
+            .m
+            .entries
+            .iter()
+            .map(|&e| zym_core::evalf_mp(&arena, RegionKind::Base, e, prec, chop))
+            .collect();
+        drop(arena);
+        Ok(PyMatrix::from_matrix(
+            Arc::clone(&self.ctx),
+            SymMatrix::new(self.m.rows, self.m.cols, entries),
+        ))
+    }
+
     /// Applies the full simplifier to every entry.
     fn simplify(&self, py: Python<'_>) -> PyResult<PyMatrix> {
         let ctx = Arc::clone(&self.ctx);

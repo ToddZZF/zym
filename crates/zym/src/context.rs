@@ -332,6 +332,20 @@ impl Context {
         self.make_expr(arena.float(RegionKind::Base, v))
     }
 
+    /// An arbitrary-precision leaf parsed from a decimal/scientific string.
+    pub fn bigfloat_str(&self, s: &str, dps: u32) -> Result<Expr, ZymError> {
+        let value = zym_core::BigFloat::parse_decimal(s, zym_core::dps_to_prec(dps))
+            .map_err(|e| ZymError::value(format!("invalid bigfloat literal: {e}")))?;
+        let arena = self.read();
+        Ok(self.make_expr(arena.bigfloat(RegionKind::Base, value)))
+    }
+
+    /// An arbitrary-precision leaf from an already-parsed value.
+    pub fn bigfloat(&self, value: zym_core::BigFloat) -> Expr {
+        let arena = self.read();
+        self.make_expr(arena.bigfloat(RegionKind::Base, value))
+    }
+
     /// Exact zero.
     pub fn zero(&self) -> Expr {
         self.wrap_raw(ExprId::ZERO)

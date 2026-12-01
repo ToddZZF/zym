@@ -624,7 +624,11 @@ impl PyExpr {
 
     fn __str__(&self) -> PyResult<String> {
         let arena = self.ctx.read()?;
-        Ok(zym_syntax::format_infix(&arena, self.id))
+        let cfg = zym_syntax::FormatConfig {
+            pretty_bigfloat: true,
+            ..zym_syntax::FormatConfig::default()
+        };
+        Ok(zym_syntax::format_infix_with_config(&arena, self.id, &cfg))
     }
 
     fn __repr__(&self) -> PyResult<String> {
@@ -649,6 +653,7 @@ impl PyExpr {
         let cfg = zym_syntax::FormatConfig {
             circuit_parallel_op: circuit,
             order: format_order(canonical),
+            pretty_bigfloat: true,
             ..zym_syntax::FormatConfig::default()
         };
         Ok(zym_syntax::format_infix_with_config(&arena, self.id, &cfg))
@@ -660,6 +665,7 @@ impl PyExpr {
         let arena = self.ctx.read()?;
         let cfg = zym_syntax::FormatConfig {
             order: format_order(canonical),
+            pretty_bigfloat: true,
             ..zym_syntax::FormatConfig::default()
         };
         Ok(zym_syntax::format_latex_with_config(&arena, self.id, &cfg))
@@ -828,13 +834,21 @@ impl PyExpr {
     /// Requested decimal digits of an explicit `Float` leaf (SymPy `_dps`).
     #[getter]
     fn _dps(&self) -> PyResult<u32> {
+        let arena = self.ctx.read()?;
+        if let Some(bf) = arena.bigfloat_of(self.id) {
+            return Ok(zym_core::prec_to_dps(bf.prec));
+        }
         Ok(self.ctx.float_dps(self.id))
     }
 
     /// Requested binary precision bits (SymPy `_prec`).
     #[getter]
     fn _prec(&self) -> PyResult<u32> {
-        Ok((self.ctx.float_dps(self.id) as f64 * std::f64::consts::LOG2_10).ceil() as u32)
+        let arena = self.ctx.read()?;
+        if let Some(bf) = arena.bigfloat_of(self.id) {
+            return Ok(bf.prec);
+        }
+        Ok(zym_core::dps_to_prec(self.ctx.float_dps(self.id)))
     }
 
     /// `True`, `False` or `None`, mirroring SymPy's tri-state assumptions.
@@ -1410,11 +1424,30 @@ impl PyExpr {
     /// Value of an `f64` leaf.
     fn as_float(&self) -> PyResult<f64> {
         let arena = self.ctx.read()?;
+        if let Some(bf) = arena.bigfloat_of(self.id) {
+            return Ok(bf.to_f64());
+        }
         let ext = arena
             .ext_of(self.id)
             .filter(|e| e.kind == ExtKind::Float)
             .ok_or_else(|| type_err("as_float() needs a float leaf"))?;
         Ok(f64::from_bits(ext.aux_u64()))
+    }
+
+    /// Full decimal text of a BigFloat leaf.
+    fn as_bigfloat_str(&self) -> PyResult<String> {
+        let arena = self.ctx.read()?;
+        let bf = arena
+            .bigfloat_of(self.id)
+            .ok_or_else(|| type_err("as_bigfloat_str() needs a BigFloat leaf"))?;
+        Ok(bf.to_decimal_string(zym_core::prec_to_dps(bf.prec)))
+    }
+
+    /// Binary precision of a BigFloat leaf.
+    #[getter]
+    fn bigfloat_prec(&self) -> PyResult<Option<u32>> {
+        let arena = self.ctx.read()?;
+        Ok(arena.bigfloat_of(self.id).map(|bf| bf.prec))
     }
 
     /// Symbol name of a `Sym` leaf.
@@ -1515,7 +1548,10 @@ impl PyExpr {
     #[getter(is_Float)]
     fn is_float(&self) -> PyResult<bool> {
         let arena = self.ctx.read()?;
-        Ok(arena.ext_of(self.id).map(|e| e.kind) == Some(ExtKind::Float))
+        Ok(matches!(
+            arena.ext_of(self.id).map(|e| e.kind),
+            Some(ExtKind::Float | ExtKind::BigFloat)
+        ))
     }
 
     /// `True` for integer/rational/float leaves.
@@ -1525,7 +1561,10 @@ impl PyExpr {
         let op = arena.op(self.id);
         Ok(op == Op::Int
             || op == Op::Rat
-            || arena.ext_of(self.id).map(|e| e.kind) == Some(ExtKind::Float))
+            || matches!(
+                arena.ext_of(self.id).map(|e| e.kind),
+                Some(ExtKind::Float | ExtKind::BigFloat)
+            ))
     }
 
     /// `True` when the expression has no free symbols.
@@ -1550,7 +1589,7 @@ impl PyExpr {
             && (arena.op(self.id).is_leaf()
                 || matches!(
                     arena.ext_of(self.id).map(|e| e.kind),
-                    Some(ExtKind::Float) | Some(ExtKind::Const)
+                    Some(ExtKind::Float) | Some(ExtKind::BigFloat) | Some(ExtKind::Const)
                 )))
     }
 
@@ -1639,21 +1678,114 @@ impl PyExpr {
 
     /// Numerically evaluates a ground expression.
     ///
-    /// Returns a Python `float` (real) or `complex` value. When free symbols
-    /// remain after the optional `subs` mapping the expression is returned
-    /// unchanged, mirroring SymPy. `n` is the requested decimal digits; the
-    /// engine evaluates in `f64`, so it is accepted for API compatibility.
-    #[pyo3(signature = (subs=None))]
-    fn evalf(&self, py: Python<'_>, subs: Option<&Bound<'_, PyAny>>) -> PyResult<Py<PyAny>> {
+    /// With no `n` (or `n <= 15`) this keeps the fast binary64 path and
+    /// returns a Python `float`/`complex` (or the rewritten expression when
+    /// symbols remain). With `n > 15` or `chop=True` it runs the pure-Rust
+    /// adaptive `evalf_mp` and returns a `BigFloat` expression tree.
+    #[pyo3(signature = (subs=None, n=None, chop=None))]
+    fn evalf(
+        &self,
+        py: Python<'_>,
+        subs: Option<&Bound<'_, PyAny>>,
+        n: Option<u32>,
+        chop: Option<bool>,
+    ) -> PyResult<Py<PyAny>> {
+        // SymPy accepts `expr.evalf(25)` as a precision as well as
+        // `expr.evalf(subs={...})`; the first positional argument is overloaded.
+        let mut n = n;
+        let mut subs = subs;
+        if let Some(obj) = subs {
+            if n.is_none() && (obj.is_instance_of::<PyInt>() || obj.is_instance_of::<PyFloat>()) {
+                n = Some(obj.extract::<u32>()?);
+                subs = None;
+            }
+        }
         let target = match subs {
             Some(obj) if !obj.is_none() => self.subs_from_object(py, obj)?,
             _ => PyExpr::new(Arc::clone(&self.ctx), self.id),
         };
+        let high_precision = n.map(|d| d > 15).unwrap_or(false) || chop.unwrap_or(false);
+        if high_precision {
+            let dps = n.unwrap_or(15).max(15);
+            let prec = zym_core::dps_to_prec(dps);
+            let arena = self.ctx.read()?;
+            let id = zym_core::evalf_mp(
+                &arena,
+                RegionKind::Base,
+                target.id,
+                prec,
+                chop.unwrap_or(false),
+            );
+            drop(arena);
+            return Ok(Bound::new(py, PyExpr::new(Arc::clone(&self.ctx), id))?
+                .into_any()
+                .unbind());
+        }
         match target.numeric_value()? {
             Some((re, im)) if im == 0.0 => Ok(PyFloat::new(py, re).into_any().unbind()),
             Some((re, im)) => Ok(PyComplex::from_doubles(py, re, im).into_any().unbind()),
             None => Ok(Bound::new(py, target)?.into_any().unbind()),
         }
+    }
+
+    /// Pure-Rust arbitrary-precision evaluation (always returns an expression).
+    #[pyo3(signature = (dps=15, chop=false))]
+    fn evalf_mp(&self, dps: u32, chop: bool) -> PyResult<PyExpr> {
+        let prec = zym_core::dps_to_prec(dps.max(1));
+        let arena = self.ctx.read()?;
+        let id = zym_core::evalf_mp(&arena, RegionKind::Base, self.id, prec, chop);
+        drop(arena);
+        Ok(PyExpr::new(Arc::clone(&self.ctx), id))
+    }
+
+    /// Splits into `(real, imaginary)` parts.
+    fn as_real_imag(&self) -> PyResult<(PyExpr, PyExpr)> {
+        let arena = self.ctx.read()?;
+        let (re, im) = zym_rules::as_real_imag(&arena, RegionKind::Base, self.id);
+        drop(arena);
+        Ok((
+            PyExpr::new(Arc::clone(&self.ctx), re),
+            PyExpr::new(Arc::clone(&self.ctx), im),
+        ))
+    }
+
+    /// Symbolic real part.
+    fn re(&self) -> PyResult<PyExpr> {
+        let arena = self.ctx.read()?;
+        let id = zym_rules::re_expr(&arena, RegionKind::Base, self.id);
+        drop(arena);
+        Ok(PyExpr::new(Arc::clone(&self.ctx), id))
+    }
+
+    /// Symbolic imaginary part.
+    fn im(&self) -> PyResult<PyExpr> {
+        let arena = self.ctx.read()?;
+        let id = zym_rules::im_expr(&arena, RegionKind::Base, self.id);
+        drop(arena);
+        Ok(PyExpr::new(Arc::clone(&self.ctx), id))
+    }
+
+    /// Symbolic complex conjugate.
+    fn conjugate(&self) -> PyResult<PyExpr> {
+        let arena = self.ctx.read()?;
+        let id = zym_rules::conjugate_expr(&arena, RegionKind::Base, self.id);
+        drop(arena);
+        Ok(PyExpr::new(Arc::clone(&self.ctx), id))
+    }
+
+    /// Symbolic argument.
+    fn arg(&self) -> PyResult<PyExpr> {
+        let arena = self.ctx.read()?;
+        let id = zym_rules::arg_expr(&arena, RegionKind::Base, self.id);
+        drop(arena);
+        Ok(PyExpr::new(Arc::clone(&self.ctx), id))
+    }
+
+    /// SymPy-style `is_constant()`: true when no free symbols remain.
+    #[pyo3(name = "is_constant")]
+    fn is_constant_method(&self) -> PyResult<bool> {
+        let arena = self.ctx.read()?;
+        Ok(zym_rules::free_symbols(&arena, self.id).is_empty())
     }
 
     /// Converts this expression to a SymPy object.
@@ -1727,12 +1859,123 @@ fn format_order(canonical: bool) -> zym_syntax::DisplayOrder {
 
 /// Builds `zym.Float(x)` / `zym.Rational(p, q)` / `zym.Integer(n)` expressions
 /// in the default context.
+fn significant_digits(text: &str) -> u32 {
+    let mut digits = 0u32;
+    let mut started = false;
+    for byte in text.bytes() {
+        match byte {
+            b'0' if !started => {}
+            b'0'..=b'9' => {
+                started = true;
+                digits += 1;
+            }
+            b'.' => {}
+            b'e' | b'E' => break,
+            b'+' | b'-' => {}
+            _ => return 0,
+        }
+    }
+    digits
+}
+
+/// Builds `zym.Float(x, dps=None)`.
+///
+/// `dps <= 15` keeps the binary64 leaf (with `_dps` metadata); `dps > 15`
+/// interns a native arbitrary-precision `ExtKind::BigFloat` parsed from the
+/// decimal text without a binary64 intermediate.
 #[pyfunction]
-#[pyo3(name = "Float")]
-pub fn py_float(x: f64) -> PyResult<PyExpr> {
+#[pyo3(name = "Float", signature = (x, dps=None))]
+pub fn py_float(x: &Bound<'_, PyAny>, dps: Option<u32>) -> PyResult<PyExpr> {
     let ctx = crate::context::global_state();
+    if let Ok(expr) = x.cast::<PyExpr>() {
+        let expr = expr.get();
+        if !Arc::ptr_eq(&expr.ctx, &ctx) {
+            return Err(value("cannot copy a Float between zym.Context instances"));
+        }
+        if let Some(d) = dps {
+            ctx.set_float_dps(expr.id, d);
+        }
+        return Ok(PyExpr::new(ctx, expr.id));
+    }
+
+    enum Source {
+        Text(String),
+        Float(f64),
+        Rational(String, String),
+    }
+    let source = if x.is_instance_of::<PyString>() {
+        Source::Text(x.extract::<String>()?)
+    } else if x.is_instance_of::<PyInt>() {
+        Source::Text(x.str()?.to_string())
+    } else if let (Ok(num), Ok(den)) = (x.getattr("numerator"), x.getattr("denominator")) {
+        if num.is_instance_of::<PyInt>() && den.is_instance_of::<PyInt>() {
+            Source::Rational(num.str()?.to_string(), den.str()?.to_string())
+        } else {
+            Source::Float(x.extract::<f64>()?)
+        }
+    } else {
+        Source::Float(x.extract::<f64>()?)
+    };
+
+    let requested = match (dps, &source) {
+        (Some(d), _) => d.max(1),
+        (None, Source::Text(text)) => {
+            let digits = significant_digits(text);
+            if digits > 15 {
+                digits
+            } else {
+                15
+            }
+        }
+        (None, _) => 15,
+    };
+
     let arena = ctx.read()?;
-    let id = arena.float(RegionKind::Base, x);
+    let id = if requested <= 15 {
+        let value = match &source {
+            Source::Text(text) => text
+                .trim()
+                .parse::<f64>()
+                .map_err(|_| value(format!("cannot interpret {text:?} as a float")))?,
+            Source::Float(v) => *v,
+            Source::Rational(n, d) => {
+                let num = n.trim().parse::<f64>().unwrap_or(f64::NAN);
+                let den = d.trim().parse::<f64>().unwrap_or(f64::NAN);
+                num / den
+            }
+        };
+        let id = arena.float(RegionKind::Base, value);
+        if dps.is_some() {
+            ctx.set_float_dps(id, requested);
+        }
+        id
+    } else {
+        let prec = zym_core::dps_to_prec(requested);
+        let value = match &source {
+            Source::Text(text) => zym_core::BigFloat::parse_decimal(text, prec)
+                .map_err(|e| value(format!("invalid arbitrary-precision float {text:?}: {e}")))?,
+            Source::Float(v) => zym_core::BigFloat::from_f64(*v, prec),
+            Source::Rational(n, d) => {
+                let num = n
+                    .trim()
+                    .parse::<Integer>()
+                    .map_err(|_| value(format!("cannot interpret {n:?} as an integer")))?;
+                let den = d
+                    .trim()
+                    .parse::<Integer>()
+                    .map_err(|_| value(format!("cannot interpret {d:?} as an integer")))?;
+                let rational = BigVal::from_parts(num, den).ok_or_else(value_zero)?;
+                zym_core::BigFloat::from_bigval(&rational, prec)
+            }
+        };
+        let id = arena.bigfloat(RegionKind::Base, value);
+        if arena.bigfloat_of(id).is_none() {
+            // Exact zero canonicalizes to the binary64 zero leaf; retain the
+            // requested precision metadata so `_prec`/`_dps` stay meaningful.
+            ctx.set_float_dps(id, requested);
+        }
+        id
+    };
     drop(arena);
     Ok(PyExpr::new(ctx, id))
 }

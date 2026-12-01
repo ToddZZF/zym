@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyList, PyTuple};
+use zym_core::mp::{BigComplex, BigFloat};
 use zym_core::{ExprId, RegionKind, SymbolId};
 use zym_poly::mpoly::MPoly;
 use zym_poly::Ordering;
@@ -123,6 +124,111 @@ fn symbolic_univariate_coeffs(
     Ok(coeffs)
 }
 
+fn is_var(arena: &zym_core::Arena, id: ExprId, var: SymbolId) -> bool {
+    arena.op(id) == zym_core::Op::Sym && arena.node(id).payload == var.0
+}
+
+fn var_power(arena: &zym_core::Arena, id: ExprId, var: SymbolId) -> Option<u64> {
+    if is_var(arena, id, var) {
+        return Some(1);
+    }
+    if arena.op(id) != zym_core::Op::Pow {
+        return None;
+    }
+    let children = arena.children_of(id);
+    if children.len() != 2 || !is_var(arena, children[0], var) {
+        return None;
+    }
+    let coeff = arena.coeff_of(children[1])?;
+    let kind = if children[1].is_scratch() {
+        RegionKind::Scratch
+    } else {
+        RegionKind::Base
+    };
+    let exponent = arena.coeff_to_i64(kind, coeff)?;
+    u64::try_from(exponent).ok()
+}
+
+/// Coefficient/power split that tolerates complex (non-rational) coefficients
+/// such as `I` or `pi`.
+fn term_coeff_power(arena: &zym_core::Arena, term: ExprId, var: SymbolId) -> Option<(u64, ExprId)> {
+    if term == ExprId::ZERO {
+        return Some((0, ExprId::ZERO));
+    }
+    let factors: Vec<ExprId> = if arena.op(term) == zym_core::Op::Mul {
+        arena.children_of(term).to_vec()
+    } else {
+        vec![term]
+    };
+    let mut power = 0u64;
+    let mut rest: Vec<ExprId> = Vec::new();
+    for factor in factors {
+        if let Some(k) = var_power(arena, factor, var) {
+            power = power.checked_add(k)?;
+            if power > 512 {
+                return None;
+            }
+            continue;
+        }
+        if zym_rules::free_symbols(arena, factor).contains(&var) {
+            return None;
+        }
+        rest.push(factor);
+    }
+    let coeff = if rest.is_empty() {
+        arena.intern_int(RegionKind::Base, zym_core::Coeff8::ONE)
+    } else {
+        arena.mul(RegionKind::Base, &rest)
+    };
+    Some((power, coeff))
+}
+
+/// Complex-coefficient univariate extraction (falls back from `MPoly`).
+fn complex_univariate_coeffs(
+    arena: &zym_core::Arena,
+    expr: ExprId,
+    var: SymbolId,
+) -> PyResult<Vec<ExprId>> {
+    let expanded = zym_rules::expand(arena, expr);
+    if expanded == ExprId::ZERO {
+        return Ok(Vec::new());
+    }
+    let terms: Vec<ExprId> = if arena.op(expanded) == zym_core::Op::Add {
+        arena.children_of(expanded).to_vec()
+    } else {
+        vec![expanded]
+    };
+    let mut max_exp = 0u64;
+    let mut split = Vec::with_capacity(terms.len());
+    for term in terms {
+        let Some((power, coeff)) = term_coeff_power(arena, term, var) else {
+            return Err(value("not a polynomial in the given generator"));
+        };
+        max_exp = max_exp.max(power);
+        split.push((power as usize, coeff));
+    }
+    if max_exp > 512 {
+        return Err(value("polynomial degree exceeds the extraction limit"));
+    }
+    let mut coeffs = vec![ExprId::ZERO; max_exp as usize + 1];
+    for (power, coeff) in split {
+        coeffs[power] = arena.add(RegionKind::Base, &[coeffs[power], coeff]);
+    }
+    coeffs.reverse();
+    Ok(coeffs)
+}
+
+fn all_univariate_coeffs(
+    arena: &zym_core::Arena,
+    expr: ExprId,
+    var: SymbolId,
+) -> PyResult<Vec<ExprId>> {
+    match symbolic_univariate_coeffs(arena, expr, var) {
+        Ok(coeffs) => Ok(coeffs),
+        Err(_) => complex_univariate_coeffs(arena, expr, var),
+    }
+}
+
 fn univariate_coeffs(arena: &zym_core::Arena, poly: &MPoly) -> PyResult<Vec<ExprId>> {
     let mut max_exp = 0usize;
     for i in 0..poly.len() {
@@ -164,7 +270,7 @@ pub fn poly_all_coeffs(
         let id = expr_pending.mount(&arena)?;
         let gen_expr = gen_pending.mount(&arena)?;
         let sym = expr_symbol(&arena, gen_expr)?;
-        let coeffs = symbolic_univariate_coeffs(&arena, id, sym)?;
+        let coeffs = all_univariate_coeffs(&arena, id, sym)?;
         let degree = coeffs.len().saturating_sub(1);
         (coeffs, degree)
     };
@@ -215,6 +321,152 @@ pub fn poly_nroots(expr: &Bound<'_, PyAny>, gens: &Bound<'_, PyAny>) -> PyResult
     Ok(zym_poly::roots::numerical_roots(&poly, 0, &arena)
         .into_iter()
         .map(|root| (root[0], root[1]))
+        .collect())
+}
+
+fn expr_to_bigcomplex(arena: &zym_core::Arena, id: ExprId, prec: u32) -> Option<BigComplex> {
+    match arena.op(id) {
+        zym_core::Op::Zero => Some(BigComplex::zero(prec)),
+        zym_core::Op::Int | zym_core::Op::Rat => {
+            let c = arena.coeff_of(id)?;
+            Some(BigComplex::from_real(BigFloat::from_coeff8(
+                c,
+                arena.big_of_coeff(c),
+                prec,
+            )))
+        }
+        zym_core::Op::Add => {
+            let mut sum = BigComplex::zero(prec);
+            for &child in arena.children_of(id) {
+                sum = sum.add(&expr_to_bigcomplex(arena, child, prec)?, prec);
+            }
+            Some(sum)
+        }
+        zym_core::Op::Mul => {
+            let mut product = BigComplex::one(prec);
+            for &child in arena.children_of(id) {
+                product = product.mul(&expr_to_bigcomplex(arena, child, prec)?, prec);
+            }
+            Some(product)
+        }
+        zym_core::Op::Pow => {
+            let children = arena.children_of(id);
+            if children.len() != 2 {
+                return None;
+            }
+            let base = expr_to_bigcomplex(arena, children[0], prec)?;
+            let exponent = expr_to_bigcomplex(arena, children[1], prec)?;
+            Some(base.pow(&exponent, prec))
+        }
+        zym_core::Op::Ext => {
+            let ext = arena.ext_of(id)?;
+            match ext.kind {
+                zym_core::ExtKind::BigFloat => {
+                    Some(BigComplex::from_real(arena.bigfloat_of(id)?.round(prec)))
+                }
+                zym_core::ExtKind::Float => Some(BigComplex::from_real(BigFloat::from_f64(
+                    f64::from_bits(ext.aux_u64()),
+                    prec,
+                ))),
+                zym_core::ExtKind::Complex => {
+                    let children = arena.children_of(id);
+                    if children.len() != 2 {
+                        return None;
+                    }
+                    let re = expr_to_bigcomplex(arena, children[0], prec)?;
+                    let im = expr_to_bigcomplex(arena, children[1], prec)?;
+                    Some(BigComplex::new(re.re, im.re))
+                }
+                zym_core::ExtKind::Const => match zym_core::ConstId::from_u16(ext.sub)? {
+                    zym_core::ConstId::I => Some(BigComplex::i(prec)),
+                    zym_core::ConstId::Pi => Some(BigComplex::from_real(zym_core::mp::pi(prec))),
+                    zym_core::ConstId::E => {
+                        Some(BigComplex::from_real(zym_core::mp::euler_e(prec)))
+                    }
+                    zym_core::ConstId::Infinity => Some(BigComplex {
+                        re: BigFloat::infinity(prec),
+                        im: BigFloat::zero(prec),
+                    }),
+                    zym_core::ConstId::NegInfinity => Some(BigComplex {
+                        re: BigFloat::neg_infinity(prec),
+                        im: BigFloat::zero(prec),
+                    }),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Arbitrary-precision numerical roots for `Poly.nroots(n>15)`.
+#[pyfunction]
+#[pyo3(name = "_poly_nroots_mp", signature = (expr, gens, dps, maxsteps=100, cleanup=true))]
+pub fn poly_nroots_mp(
+    expr: &Bound<'_, PyAny>,
+    gens: &Bound<'_, PyAny>,
+    dps: u32,
+    maxsteps: u32,
+    cleanup: bool,
+) -> PyResult<Vec<PyExpr>> {
+    let ctx = expr_ctx(expr);
+    let expr_pending = prepare(&ctx, expr)?;
+    let gen_objects = collect_items(gens)?;
+    if gen_objects.len() != 1 {
+        return Err(value("Poly currently requires exactly one generator"));
+    }
+    let gen_pending = prepare(&ctx, &gen_objects[0])?;
+    let out = {
+        let arena = ctx.read()?;
+        let id = expr_pending.mount(&arena)?;
+        let gen_expr = gen_pending.mount(&arena)?;
+        let sym = expr_symbol(&arena, gen_expr)?;
+        let coeffs = all_univariate_coeffs(&arena, id, sym)?;
+        if coeffs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let work_prec = zym_core::dps_to_prec(dps.max(40)).saturating_add(64);
+        let root_prec = zym_core::dps_to_prec(dps.max(1));
+        let mut evaluated = Vec::with_capacity(coeffs.len());
+        for coeff in coeffs {
+            let evaluated_id =
+                zym_core::evalf_mp(&arena, RegionKind::Base, coeff, work_prec, false);
+            if !zym_rules::free_symbols(&arena, evaluated_id).is_empty() {
+                return Err(value(
+                    "nroots() needs constant coefficients (free symbols remain)",
+                ));
+            }
+            let complex = expr_to_bigcomplex(&arena, evaluated_id, work_prec)
+                .ok_or_else(|| value("nroots() could not evaluate a coefficient"))?;
+            evaluated.push(complex);
+        }
+        let roots = zym_poly::numerical_roots_mp_coeffs(
+            &evaluated,
+            root_prec,
+            maxsteps.max(1) as usize,
+            cleanup,
+        )
+        .map_err(|e| value(format!("nroots() failed: {e:?}")))?;
+        let mut ids = Vec::with_capacity(roots.len());
+        for root in roots {
+            if root.im.is_zero() {
+                if root.re.is_zero() {
+                    ids.push(ExprId::ZERO);
+                } else {
+                    ids.push(arena.bigfloat(RegionKind::Base, root.re));
+                }
+            } else {
+                let re = arena.bigfloat(RegionKind::Base, root.re);
+                let im = arena.bigfloat(RegionKind::Base, root.im);
+                ids.push(arena.complex_from_parts(RegionKind::Base, re, im));
+            }
+        }
+        ids
+    };
+    Ok(out
+        .into_iter()
+        .map(|id| PyExpr::new(Arc::clone(&ctx), id))
         .collect())
 }
 

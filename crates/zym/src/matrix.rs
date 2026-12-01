@@ -225,6 +225,11 @@ impl Matrix {
     }
 
     /// Full simplifier applied to every entry.
+    /// Arbitrary-precision evaluation of every entry.
+    pub fn evalf_mp(&self, dps: u32) -> Matrix {
+        self.apply(|e| e.evalf_mp(dps))
+    }
+
     pub fn simplify(&self) -> Matrix {
         let entries = {
             let arena = self.ctx.read();
@@ -531,9 +536,14 @@ impl Matrix {
                 if c > 0 {
                     out.push_str(" & ");
                 }
-                out.push_str(&zym_syntax::format_latex(
+                let cfg = zym_syntax::FormatConfig {
+                    pretty_bigfloat: true,
+                    ..zym_syntax::FormatConfig::default()
+                };
+                out.push_str(&zym_syntax::format_latex_with_config(
                     &arena,
                     self.entries[r * self.cols + c].raw_id(),
+                    &cfg,
                 ));
             }
         }

@@ -132,6 +132,8 @@ def _build_sympy(sympy, node, children, expand_parallel):
     if kind == "Rat":
         numerator, denominator = node.as_rat_strs()
         return sympy.Rational(int(numerator), int(denominator))
+    if kind == "BigFloat":
+        return sympy.Float(node.as_bigfloat_str(), int(node._dps))
     if kind == "Float":
         return sympy.Float(node.as_float())
     if kind == "Sym":
@@ -287,6 +289,13 @@ def _leaf_from_sympy(sympy, core, node, ctx):
     if isinstance(node, sympy.Rational):
         return ctx.import_expr(core.Rational(int(node.p), int(node.q)))
     if isinstance(node, sympy.Float):
+        bits = int(getattr(node, "_prec", 53) or 53)
+        if bits > 53:
+            sign, man, exponent, bc = node._mpf_
+            numerator = -man if sign else man
+            value = Fraction(numerator) * (Fraction(2) ** int(exponent))
+            dps = max(15, int(round(int(bc) * 0.3010299956639812)))
+            return ctx.import_expr(core.Float(value, dps))
         return ctx.import_expr(core.Float(float(node)))
     if isinstance(node, sympy.Symbol):
         return ctx.symbol(node.name)

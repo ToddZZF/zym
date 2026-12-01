@@ -324,6 +324,16 @@ impl ZymContext {
         Ok(ZymExpr::new(Arc::clone(&self.state), id))
     }
 
+    /// Interns an arbitrary-precision decimal/scientific literal.
+    #[wasm_bindgen(js_name = bigFloat)]
+    pub fn big_float(&self, s: &str, dps: u32) -> Result<ZymExpr> {
+        let value = zym_core::BigFloat::parse_decimal(s, zym_core::dps_to_prec(dps.max(1)))
+            .map_err(|e| invalid(format!("invalid bigfloat literal: {e}")))?;
+        let arena = self.state.read()?;
+        let id = arena.bigfloat(RegionKind::Base, value);
+        Ok(ZymExpr::new(Arc::clone(&self.state), id))
+    }
+
     /// `ctx.parallel([a, b, ...])`: `a || b = 1 / (1/a + 1/b)`.
     pub fn parallel(&self, exprs: &js_sys::Array) -> Result<ZymExpr> {
         if exprs.length() == 0 {

@@ -132,6 +132,35 @@ check(half.toString() === "float(0.5)", `floatVal(0.5) -> ${half}`);
 check(zym.parallel([R1, R2]).toString().length > 0, "parallel() free function");
 check(ctx.parallel([R1, R2, C]).toString().length > 0, "ctx.parallel()");
 
+// Arbitrary-precision leaves and adaptive evaluation.
+const bf = ctx.bigFloat("3.141592653589793238462643383279502884197", 40);
+check(bf.toString().startsWith("3.141592653589793238462643383279502884197"),
+  `bigFloat() pretty display (${bf})`);
+check(!bf.toString().includes("bigfloat("), "bigFloat() display has no escape leak");
+const pi40 = ctx.parse("pi").evalfMp(40);
+check(pi40.toString().startsWith("3.141592653589793238462643383279502884197"),
+  `evalfMp(40) on pi (${pi40})`);
+const cancel = ctx.parse("(1 + 10^-30) - 1").evalfMp(40);
+const cancelValue = Number(cancel.toString());
+check(Math.abs(cancelValue - 1e-30) < 1e-38,
+  `evalfMp cancellation recovery (${cancel}, ${cancelValue})`);
+{
+  const ac = new zym.ZymContext();
+  ac.assumePositive("w");
+  ac.assumePositive("R");
+  ac.assumePositive("C");
+  const [wc, rc, cc] = ac.symbols("w R C");
+  const Hc = ac.parse("1/(1 + I*w*R*C)");
+  const [re, im] = Hc.asRealImag();
+  check(re.equals(Hc.re()) && im.equals(Hc.im()), "asRealImag() matches re()/im()");
+  const values = [ac.floatVal(1000), ac.floatVal(1000), ac.floatVal(1e-6)];
+  const reNum = Number(re.subs([wc, rc, cc], values).evalfMp(40).toString());
+  const imNum = Number(im.subs([wc, rc, cc], values).evalfMp(40).toString());
+  check(Math.abs(reNum - 0.5) < 1e-30, `asRealImag() real part (${reNum})`);
+  check(Math.abs(imNum + 0.5) < 1e-30, `asRealImag() imaginary part (${imNum})`);
+  check(Hc.conjugate().toString().length > 0, "conjugate()");
+}
+
 // Substitution borrows both arrays' elements.
 const sub = zym.parse("x^2 + y").subs([zym.symbols("x y")[0]], [two]);
 // Constant folding now evaluates 2^2 at substitution time.

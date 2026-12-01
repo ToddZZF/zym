@@ -244,8 +244,12 @@ impl Expr {
 
     /// Plain infix text (`x**2`-free: powers print as `x^2`).
     pub fn to_infix(&self) -> String {
+        let cfg = zym_syntax::FormatConfig {
+            pretty_bigfloat: true,
+            ..zym_syntax::FormatConfig::default()
+        };
         self.ctx
-            .with_arena(|a| zym_syntax::format_infix(a, self.id))
+            .with_arena(|a| zym_syntax::format_infix_with_config(a, self.id, &cfg))
     }
 
     /// Infix text in circuit mode: parallel nodes print as `a || b` and `i` is
@@ -264,8 +268,12 @@ impl Expr {
 
     /// LaTeX text (parallel nodes always print as `\parallel`).
     pub fn to_latex(&self) -> String {
+        let cfg = zym_syntax::FormatConfig {
+            pretty_bigfloat: true,
+            ..zym_syntax::FormatConfig::default()
+        };
         self.ctx
-            .with_arena(|a| zym_syntax::format_latex(a, self.id))
+            .with_arena(|a| zym_syntax::format_latex_with_config(a, self.id, &cfg))
     }
 
     /// LaTeX text with an explicit [`zym_syntax::FormatConfig`].
@@ -566,6 +574,84 @@ impl Expr {
     /// Count of trigonometric function atoms in the subtree.
     pub fn n_trig(&self) -> u16 {
         self.ctx.with_arena(|a| a.meta(self.id).n_trig)
+    }
+
+    /// Arbitrary-precision evaluation at `dps` decimal digits.
+    ///
+    /// Constant subexpressions become `BigFloat` leaves; free symbols are
+    /// preserved.
+    pub fn evalf_mp(&self, dps: u32) -> Expr {
+        self.evalf_mp_chop(dps, false)
+    }
+
+    /// [`Expr::evalf_mp`] with optional small-imaginary-part chopping.
+    pub fn evalf_mp_chop(&self, dps: u32, chop: bool) -> Expr {
+        let prec = zym_core::dps_to_prec(dps.max(1));
+        let id = self
+            .ctx
+            .with_arena(|arena| zym_core::evalf_mp(arena, RegionKind::Base, self.id, prec, chop));
+        self.ctx.make_expr(id)
+    }
+
+    /// Splits this expression into `(real, imaginary)` parts.
+    pub fn as_real_imag(&self) -> (Expr, Expr) {
+        let (re, im) = self
+            .ctx
+            .with_arena(|arena| zym_rules::as_real_imag(arena, RegionKind::Base, self.id));
+        (self.ctx.make_expr(re), self.ctx.make_expr(im))
+    }
+
+    /// Symbolic real part.
+    pub fn re(&self) -> Expr {
+        let id = self
+            .ctx
+            .with_arena(|arena| zym_rules::re_expr(arena, RegionKind::Base, self.id));
+        self.ctx.make_expr(id)
+    }
+
+    /// Symbolic imaginary part.
+    pub fn im(&self) -> Expr {
+        let id = self
+            .ctx
+            .with_arena(|arena| zym_rules::im_expr(arena, RegionKind::Base, self.id));
+        self.ctx.make_expr(id)
+    }
+
+    /// Symbolic complex conjugate.
+    pub fn conjugate(&self) -> Expr {
+        let id = self
+            .ctx
+            .with_arena(|arena| zym_rules::conjugate_expr(arena, RegionKind::Base, self.id));
+        self.ctx.make_expr(id)
+    }
+
+    /// Numerical roots of this univariate polynomial in `var`.
+    pub fn poly_nroots(&self, var: &Expr, dps: u32) -> Result<Vec<Expr>, ZymError> {
+        let ctx = self.context();
+        let (id, var_id) = (self.id, var.id);
+        let (roots, _) = ctx.with_arena(|arena| {
+            let poly = zym_poly::MPoly::from_dag(arena, id, &[var_id], zym_poly::Ordering::Lex)
+                .map_err(|e| ZymError::value(format!("poly_nroots() needs a polynomial: {e:?}")))?;
+            let roots =
+                zym_poly::numerical_roots_mp(&poly, 0, arena, zym_core::dps_to_prec(dps.max(1)))
+                    .map_err(|e| ZymError::value(format!("numerical_roots_mp failed: {e:?}")))?;
+            let mut out = Vec::with_capacity(roots.len());
+            for root in roots {
+                if root.im.is_zero() {
+                    out.push(if root.re.is_zero() {
+                        ExprId::ZERO
+                    } else {
+                        arena.bigfloat(RegionKind::Base, root.re)
+                    });
+                } else {
+                    let re = arena.bigfloat(RegionKind::Base, root.re);
+                    let im = arena.bigfloat(RegionKind::Base, root.im);
+                    out.push(arena.complex_from_parts(RegionKind::Base, re, im));
+                }
+            }
+            Ok::<_, ZymError>((out, ()))
+        })?;
+        Ok(roots.into_iter().map(|id| ctx.make_expr(id)).collect())
     }
 
     /// Numeric real value of a ground expression.

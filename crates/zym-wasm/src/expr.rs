@@ -376,6 +376,7 @@ impl ZymExpr {
         let cfg = zym_syntax::FormatConfig {
             circuit_parallel_op: circuit.unwrap_or(false),
             order: format_order(canonical.unwrap_or(false)),
+            pretty_bigfloat: true,
             ..zym_syntax::FormatConfig::default()
         };
         Ok(zym_syntax::format_infix_with_config(&arena, self.id, &cfg))
@@ -387,6 +388,7 @@ impl ZymExpr {
         let arena = self.ctx.read()?;
         let cfg = zym_syntax::FormatConfig {
             order: format_order(canonical.unwrap_or(false)),
+            pretty_bigfloat: true,
             ..zym_syntax::FormatConfig::default()
         };
         Ok(zym_syntax::format_latex_with_config(&arena, self.id, &cfg))
@@ -402,6 +404,53 @@ impl ZymExpr {
     #[wasm_bindgen(getter)]
     pub fn context(&self) -> crate::context::ZymContext {
         crate::context::ZymContext::from_state(Arc::clone(&self.ctx))
+    }
+
+    /// Arbitrary-precision evaluation at `dps` decimal digits.
+    #[wasm_bindgen(js_name = evalfMp)]
+    pub fn evalf_mp(&self, dps: u32, chop: Option<bool>) -> Result<ZymExpr> {
+        let prec = zym_core::dps_to_prec(dps.max(1));
+        let arena = self.ctx.read()?;
+        let id = zym_core::evalf_mp(
+            &arena,
+            RegionKind::Base,
+            self.id,
+            prec,
+            chop.unwrap_or(false),
+        );
+        Ok(ZymExpr::new(Arc::clone(&self.ctx), id))
+    }
+
+    /// Splits into `[real, imaginary]` parts.
+    #[wasm_bindgen(js_name = asRealImag)]
+    pub fn as_real_imag(&self) -> Result<Vec<ZymExpr>> {
+        let arena = self.ctx.read()?;
+        let (re, im) = zym_rules::as_real_imag(&arena, RegionKind::Base, self.id);
+        Ok(vec![
+            ZymExpr::new(Arc::clone(&self.ctx), re),
+            ZymExpr::new(Arc::clone(&self.ctx), im),
+        ])
+    }
+
+    /// Symbolic real part.
+    pub fn re(&self) -> Result<ZymExpr> {
+        let arena = self.ctx.read()?;
+        let id = zym_rules::re_expr(&arena, RegionKind::Base, self.id);
+        Ok(ZymExpr::new(Arc::clone(&self.ctx), id))
+    }
+
+    /// Symbolic imaginary part.
+    pub fn im(&self) -> Result<ZymExpr> {
+        let arena = self.ctx.read()?;
+        let id = zym_rules::im_expr(&arena, RegionKind::Base, self.id);
+        Ok(ZymExpr::new(Arc::clone(&self.ctx), id))
+    }
+
+    /// Symbolic complex conjugate.
+    pub fn conjugate(&self) -> Result<ZymExpr> {
+        let arena = self.ctx.read()?;
+        let id = zym_rules::conjugate_expr(&arena, RegionKind::Base, self.id);
+        Ok(ZymExpr::new(Arc::clone(&self.ctx), id))
     }
 
     /// Symbols occurring in this expression.
