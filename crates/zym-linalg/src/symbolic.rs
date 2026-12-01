@@ -12,7 +12,7 @@
 //! entries (for example `sin(x)`) fall back to structural `ExprId`
 //! arithmetic.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use zym_core::{private_arena, Arena, BigArena, Coeff8, ExprId, Op, RegionKind};
 use zym_poly::ctx::{MPolyCtx, Ordering as PolyOrdering};
@@ -107,6 +107,46 @@ fn zero_poly(p: &MPoly) -> MPoly {
     MPoly::zero(&p.ctx)
 }
 
+/// Removes the monomial factor shared by `num` and `den`; `true` when any
+/// factor was removed.
+fn strip_common_monomial(num: &mut MPoly, den: &mut MPoly, big: &BigArena) -> bool {
+    if num.is_empty() || den.is_empty() {
+        return false;
+    }
+    let nvars = num.ctx.nvars;
+    let mut min_num = vec![u64::MAX; nvars];
+    let mut min_den = vec![u64::MAX; nvars];
+    let mut vars = vec![0u64; nvars];
+    for i in 0..num.len() {
+        num.ctx.unpack(num.exps_of(i), &mut vars);
+        for (j, &e) in vars.iter().enumerate() {
+            min_num[j] = min_num[j].min(e);
+        }
+    }
+    for i in 0..den.len() {
+        den.ctx.unpack(den.exps_of(i), &mut vars);
+        for (j, &e) in vars.iter().enumerate() {
+            min_den[j] = min_den[j].min(e);
+        }
+    }
+    let common: Vec<u64> = min_num
+        .iter()
+        .zip(&min_den)
+        .map(|(&a, &b)| a.min(b))
+        .collect();
+    if common.iter().all(|&e| e == 0) {
+        return false;
+    }
+    let mut term = MPoly::new(num.ctx.clone());
+    term.push_term(&num.ctx.pack(&common), Coeff8::ONE);
+    let (Some(n), Some(d)) = (num.divides(&term, big), den.divides(&term, big)) else {
+        return false;
+    };
+    *num = n;
+    *den = d;
+    true
+}
+
 impl RatFun {
     fn zero(ctx: &MPolyCtx) -> Self {
         Self {
@@ -164,11 +204,36 @@ impl RatFun {
                 self.den = one_poly(&self.num);
                 return;
             }
+            // Large multivariate GCDs dominate the tail of a symbolic solve.
+            // A common monomial factor is cheap to remove exactly. Once it is
+            // gone, a single-term numerator or denominator is coprime to the
+            // other side (any common factor would itself be a monomial).
+            // For the remaining pairs a sample-point screen (exact integer
+            // GCDs of integer-primitive evaluations) skips the expensive
+            // Brown/Zippel call when no common factor can exist. The screen
+            // only decides whether to simplify; a false negative leaves an
+            // equivalent uncancelled fraction, never a wrong result.
+            strip_common_monomial(&mut self.num, &mut self.den, big);
+            if self.num.len() == 1 || self.den.len() == 1 {
+                return;
+            }
+            let size = self.num.len() + self.den.len();
+            if size > 192 {
+                // Exact multivariate GCD over 15+ variables is far more
+                // expensive than everything else in the solve. Leaving the
+                // fraction uncancelled is algebraically equivalent; callers
+                // that care about the normal form run their own `cancel`.
+                return;
+            }
+            if zym_factor::zpoly::coprime_at_sample_points(&self.num, &self.den, arena) {
+                return;
+            }
             let g = zym_factor::gcd(&self.num, &self.den, arena);
             if g.is_empty() || is_constant_poly(&g) {
                 return;
             }
-            let (Some(n), Some(d)) = (self.num.divides(&g, big), self.den.divides(&g, big)) else {
+            let (Some(n), Some(d)) = (divides_q(&self.num, &g, big), divides_q(&self.den, &g, big))
+            else {
                 return;
             };
             self.num = n;
@@ -369,10 +434,60 @@ fn ratfun_from_expr_indexed(
     ctx: &MPolyCtx,
     gen_index: &HashMap<u32, usize>,
 ) -> Option<RatFun> {
+    ratfun_from_expr_mapped(
+        arena,
+        root,
+        ctx,
+        gen_index,
+        &HashMap::new(),
+        &std::collections::HashSet::new(),
+    )
+}
+
+fn generator_ratfun(ctx: &MPolyCtx, index: usize) -> RatFun {
+    let mut exp = vec![0u64; ctx.nvars];
+    exp[index] = 1;
+    let mut p = MPoly::new(ctx.clone());
+    p.push_term(&ctx.pack(&exp), Coeff8::ONE);
+    RatFun {
+        num: p,
+        den: MPoly::one(ctx),
+    }
+}
+
+/// Converts an expression into a rational function over the symbols in
+/// `gen_index` plus a set of opaque atoms.
+///
+/// An atom is a maximal non-rational subexpression (`exp`, `sin`, a
+/// non-integer power, ...) that is treated as an independent indeterminate.
+/// Ring operations preserve every algebraic identity, so solving with atoms
+/// is exact; it only misses identities that need the atom's analytic meaning
+/// (`sin^2 + cos^2 = 1`). This is what keeps a phasor right-hand side such as
+/// `exp(i*pi*phi/180)` on the sparse polynomial path instead of falling back
+/// to the generic DAG elimination.
+///
+/// `covered` holds every node inside an atom. Those nodes are skipped: only
+/// the atom root is entered into `memo`, and its descendants are never
+/// looked up.
+fn ratfun_from_expr_mapped(
+    arena: &Arena,
+    root: ExprId,
+    ctx: &MPolyCtx,
+    gen_index: &HashMap<u32, usize>,
+    atoms: &HashMap<ExprId, usize>,
+    covered: &std::collections::HashSet<ExprId>,
+) -> Option<RatFun> {
     let mut memo: HashMap<ExprId, RatFun> = HashMap::new();
     for item in arena.post_order(root) {
         let (id, _) = item.ok()?;
         if memo.contains_key(&id) {
+            continue;
+        }
+        if covered.contains(&id) && !atoms.contains_key(&id) {
+            continue;
+        }
+        if let Some(&index) = atoms.get(&id) {
+            memo.insert(id, generator_ratfun(ctx, index));
             continue;
         }
         let n = arena.node(id);
@@ -381,14 +496,7 @@ fn ratfun_from_expr_indexed(
             Op::Int | Op::Rat => RatFun::constant(ctx, arena.coeff_of(id)?),
             Op::Sym => {
                 let gi = *gen_index.get(&n.payload)?;
-                let mut exp = vec![0u64; ctx.nvars];
-                exp[gi] = 1;
-                let mut p = MPoly::new(ctx.clone());
-                p.push_term(&ctx.pack(&exp), Coeff8::ONE);
-                RatFun {
-                    num: p,
-                    den: MPoly::one(ctx),
-                }
+                generator_ratfun(ctx, gi)
             }
             Op::Add => {
                 let mut acc: Option<RatFun> = None;
@@ -442,6 +550,125 @@ fn ratmat_from_exprs(
         data.push(ratfun_from_expr_indexed(arena, e, ctx, &gen_index)?);
     }
     Some(RatMat { rows, cols, data })
+}
+
+fn ratmat_from_exprs_mapped(
+    arena: &Arena,
+    rows: usize,
+    cols: usize,
+    entries: &[ExprId],
+    ctx: &MPolyCtx,
+    sym_index: &HashMap<u32, usize>,
+    atoms: &HashMap<ExprId, usize>,
+    covered: &std::collections::HashSet<ExprId>,
+) -> Option<RatMat> {
+    let mut data = Vec::with_capacity(entries.len());
+    for &entry in entries {
+        data.push(ratfun_from_expr_mapped(
+            arena, entry, ctx, sym_index, atoms, covered,
+        )?);
+    }
+    Some(RatMat { rows, cols, data })
+}
+
+/// The generators of the conversion: symbols already known from the matrix,
+/// plus opaque atoms for the maximal non-rational subexpressions.
+struct SolveGens {
+    gens: Vec<ExprId>,
+    ctx: MPolyCtx,
+    sym_index: HashMap<u32, usize>,
+    atoms: HashMap<ExprId, usize>,
+    covered: std::collections::HashSet<ExprId>,
+}
+
+/// Collects the maximal non-rational subexpressions reachable from `roots`.
+///
+/// `Add`/`Mul` are always transparent (their rational children stay
+/// generators), while a `Fun`/`Ext` node or a power with a non-integer
+/// exponent becomes a single atom. At most one atom is created per node, so
+/// repeated occurrences share the same indeterminate.
+fn collect_atoms(arena: &Arena, roots: &[ExprId], sym_index: &HashMap<u32, usize>) -> Vec<ExprId> {
+    let mut atoms: Vec<ExprId> = Vec::new();
+    let mut is_atom: std::collections::HashSet<ExprId> = std::collections::HashSet::new();
+    let mut visited: std::collections::HashSet<ExprId> = std::collections::HashSet::new();
+    let mut stack: Vec<ExprId> = roots.to_vec();
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        let n = arena.node(id);
+        match n.op() {
+            Op::Zero | Op::Int | Op::Rat => {}
+            Op::Fun | Op::Ext => {
+                if is_atom.insert(id) {
+                    atoms.push(id);
+                }
+            }
+            Op::Sym => {
+                if !sym_index.contains_key(&n.payload) && is_atom.insert(id) {
+                    atoms.push(id);
+                }
+            }
+            Op::Pow => {
+                let children = arena.children_of(id);
+                let integer_power = children.len() == 2
+                    && children
+                        .get(1)
+                        .is_some_and(|&e| expr_exponent(arena, e).is_some());
+                if integer_power {
+                    stack.extend(children.iter().copied());
+                } else if is_atom.insert(id) {
+                    atoms.push(id);
+                }
+            }
+            Op::Add | Op::Mul => stack.extend(arena.children_of(id).iter().copied()),
+        }
+    }
+    atoms
+}
+
+/// Every node inside one of the atoms (root included).
+fn collect_covered(arena: &Arena, atoms: &[ExprId]) -> std::collections::HashSet<ExprId> {
+    let mut covered = std::collections::HashSet::new();
+    let mut stack: Vec<ExprId> = atoms.to_vec();
+    while let Some(id) = stack.pop() {
+        if !covered.insert(id) {
+            continue;
+        }
+        let n = arena.node(id);
+        if !n.is_leaf() {
+            stack.extend(arena.children_of(id).iter().copied());
+        }
+    }
+    covered
+}
+
+fn setup_solve_gens(arena: &Arena, entries: &[ExprId]) -> SolveGens {
+    let syms = collect_symbols(arena, entries);
+    let mut gens: Vec<ExprId> = syms
+        .iter()
+        .map(|&s| arena.intern_sym(RegionKind::Base, s))
+        .collect();
+    let sym_index = gen_index_of(arena, &gens);
+    let atom_roots = collect_atoms(arena, entries, &sym_index);
+    let mut atoms = HashMap::with_capacity(atom_roots.len());
+    for (i, &atom) in atom_roots.iter().enumerate() {
+        atoms.insert(atom, gens.len() + i);
+    }
+    gens.extend(atom_roots.iter().copied());
+    if gens.is_empty() {
+        let dummy = arena.symbol("__zym_sym_matrix_dummy");
+        gens.push(arena.intern_sym(RegionKind::Base, dummy));
+    }
+    let n = gens.len();
+    let covered = collect_covered(arena, &atom_roots);
+    SolveGens {
+        gens,
+        ctx: MPolyCtx::with_bits(n, PolyOrdering::DegRevLex, 21),
+        sym_index,
+        atoms,
+        covered,
+    }
 }
 
 // ----------------------------------------------------------------------
@@ -973,48 +1200,53 @@ pub fn solve(arena: &Arena, m: &SymMatrix, b: &[ExprId]) -> Option<Vec<ExprId>> 
     let local = copy_in(priv_arena, arena, &inputs);
     let local_a = &local[..m.entries.len()];
     let local_b = &local[m.entries.len()..];
-    let (gens, ctx) = setup_symbolic_ctx(priv_arena, &local);
-    let entries =
-        if let Some(rm) = ratmat_from_exprs(priv_arena, m.rows, m.cols, local_a, &gens, &ctx) {
-            let rhs: Option<Vec<RatFun>> = local_b
-                .iter()
-                .map(|&e| ratfun_from_expr(priv_arena, e, &gens, &ctx))
-                .collect();
-            let rhs = rhs?;
-            let sol = if m.rows == m.cols
-                && rm.data.iter().all(ratfun_is_poly)
-                && rhs.iter().all(ratfun_is_poly)
-            {
-                let a_polys: Vec<MPoly> = rm.data.iter().map(|r| r.num.clone()).collect();
-                let b_polys: Vec<MPoly> = rhs.iter().map(|r| r.num.clone()).collect();
-                match solve_poly_bareiss(&a_polys, &b_polys, m.rows, priv_arena) {
-                    Some(v) => v,
-                    None => solve_rat(&rm, &rhs, priv_arena)?,
-                }
-            } else {
-                solve_rat(&rm, &rhs, priv_arena)?
-            };
-            sol.iter()
-                .map(|v| v.to_expr(priv_arena, RegionKind::Base, &gens))
-                .collect::<Vec<_>>()
+    let SolveGens {
+        gens,
+        ctx,
+        sym_index,
+        atoms,
+        covered,
+    } = setup_solve_gens(priv_arena, &local);
+    let rational = ratmat_from_exprs_mapped(
+        priv_arena, m.rows, m.cols, local_a, &ctx, &sym_index, &atoms, &covered,
+    )
+    .and_then(|rm| {
+        let rhs: Option<Vec<RatFun>> = local_b
+            .iter()
+            .map(|&e| ratfun_from_expr_mapped(priv_arena, e, &ctx, &sym_index, &atoms, &covered))
+            .collect();
+        rhs.map(|rhs| (rm, rhs))
+    });
+    let entries = if let Some((rm, rhs)) = rational {
+        let sol = if m.rows == m.cols {
+            match solve_rat_sparse(&rm, &rhs, priv_arena) {
+                Some(values) => values,
+                None => solve_rat(&rm, &rhs, priv_arena)?,
+            }
         } else {
-            let mut aug = vec![ExprId::ZERO; m.rows * (m.cols + 1)];
-            for i in 0..m.rows {
-                for j in 0..m.cols {
-                    aug[i * (m.cols + 1) + j] = local_a[i * m.cols + j];
-                }
-                aug[i * (m.cols + 1) + m.cols] = local_b[i];
-            }
-            let (r, pivots) = rref_expr(priv_arena, RegionKind::Base, m.rows, m.cols + 1, &aug);
-            if pivots.len() != m.cols || pivots.iter().any(|&c| c == m.cols) {
-                return None;
-            }
-            let mut x = vec![ExprId::ZERO; m.cols];
-            for (row, &col) in pivots.iter().enumerate() {
-                x[col] = r[row * (m.cols + 1) + m.cols];
-            }
-            x
+            solve_rat(&rm, &rhs, priv_arena)?
         };
+        sol.iter()
+            .map(|v| v.to_expr(priv_arena, RegionKind::Base, &gens))
+            .collect::<Vec<_>>()
+    } else {
+        let mut aug = vec![ExprId::ZERO; m.rows * (m.cols + 1)];
+        for i in 0..m.rows {
+            for j in 0..m.cols {
+                aug[i * (m.cols + 1) + j] = local_a[i * m.cols + j];
+            }
+            aug[i * (m.cols + 1) + m.cols] = local_b[i];
+        }
+        let (r, pivots) = rref_expr(priv_arena, RegionKind::Base, m.rows, m.cols + 1, &aug);
+        if pivots.len() != m.cols || pivots.iter().any(|&c| c == m.cols) {
+            return None;
+        }
+        let mut x = vec![ExprId::ZERO; m.cols];
+        for (row, &col) in pivots.iter().enumerate() {
+            x[col] = r[row * (m.cols + 1) + m.cols];
+        }
+        x
+    };
     Some(copy_out(arena, priv_arena, &entries))
 }
 
@@ -1231,6 +1463,30 @@ fn poly_neg(p: &MPoly, big: &BigArena) -> MPoly {
     out
 }
 
+/// Exact polynomial division over `Q`, not only over `Z`.
+///
+/// [`MPoly::divides`] chooses its coefficient ring from the inputs: when both
+/// operands happen to have integer coefficients it insists on an integer
+/// quotient. Bareiss divisions are only guaranteed integral when the working
+/// matrix is integral, and row-wise denominator clearing can leave scalar
+/// denominators behind (`1/(2*R)` cleared by `R`). Scaling both operands by
+/// `1/2` selects the rational path without changing the quotient.
+fn divides_q(numer: &MPoly, divisor: &MPoly, big: &BigArena) -> Option<MPoly> {
+    if let Some(quotient) = numer.divides(divisor, big) {
+        return Some(quotient);
+    }
+    let half = Coeff8::from_rat_i128(1, 2, big)?;
+    let mut scaled_numer = numer.clone();
+    for coeff in scaled_numer.coeffs.iter_mut() {
+        *coeff = coeff.mul(half, big);
+    }
+    let mut scaled_divisor = divisor.clone();
+    for coeff in scaled_divisor.coeffs.iter_mut() {
+        *coeff = coeff.mul(half, big);
+    }
+    scaled_numer.divides(&scaled_divisor, big)
+}
+
 fn poly_scale_rat(p: &MPoly, num: i64, den: i64, arena: &Arena) -> MPoly {
     if p.is_empty() {
         return MPoly::zero(&p.ctx);
@@ -1311,70 +1567,352 @@ fn charpoly_coeffs_poly(a: &[MPoly], n: usize, arena: &Arena) -> Vec<MPoly> {
     coeffs
 }
 
-fn solve_poly_bareiss(a: &[MPoly], b: &[MPoly], n: usize, arena: &Arena) -> Option<Vec<RatFun>> {
-    let ctx = &a[0].ctx;
-    let big = &arena.base_big;
-    let cols = n + 1;
-    let mut aug = vec![MPoly::zero(ctx); n * cols];
-    for i in 0..n {
-        for j in 0..n {
-            aug[i * cols + j] = a[i * n + j].clone();
-        }
-        aug[i * cols + n] = b[i].clone();
+/// A sparse polynomial system: one row map per equation plus the
+/// right-hand-side column.
+struct SparsePolySystem {
+    rows: Vec<BTreeMap<usize, MPoly>>,
+    rhs: Vec<MPoly>,
+}
+
+fn poly_is_pm_one(p: &MPoly, big: &BigArena) -> bool {
+    if p.len() != 1 || p.exps_of(0).iter().any(|&e| e != 0) {
+        return false;
     }
-    let mut prev = MPoly::one(ctx);
-    for k in 0..n.saturating_sub(1) {
-        let pivot = aug[k * cols + k].clone();
-        if pivot.is_empty() {
-            return None;
+    let c = p.coeff_of(0);
+    c.is_one(big) || c.neg(big).is_one(big)
+}
+
+/// Complexity class of a pivot candidate: exact `±1`, other constants,
+/// monomials, then general polynomials. Smaller is cheaper.
+fn poly_pivot_class(p: &MPoly, big: &BigArena) -> u8 {
+    if is_constant_poly(p) {
+        if poly_is_pm_one(p, big) {
+            0
+        } else {
+            1
         }
-        for i in k + 1..n {
-            for j in k + 1..=n {
-                let first = mpoly_mul(&pivot, &aug[i * cols + j], arena);
-                let second = mpoly_mul(&aug[i * cols + k], &aug[k * cols + j], arena);
-                let numer = add_polys(&first, &poly_neg(&second, big), arena);
-                let value = numer.divides(&prev, big)?;
-                aug[i * cols + j] = value;
+    } else if p.len() == 1 {
+        2
+    } else {
+        3
+    }
+}
+
+/// A polynomial multiple of every denominator in `dens`. Monomial
+/// denominators use their exponent-wise least common multiple; the general
+/// case multiplies the distinct denominators. Exact division is all that is
+/// required of the row scale, so no polynomial GCD is needed here.
+fn row_clear_factor(dens: &[&MPoly], ctx: &MPolyCtx, arena: &Arena) -> MPoly {
+    let nonconstant: Vec<&MPoly> = dens
+        .iter()
+        .copied()
+        .filter(|d| !is_constant_poly(d))
+        .collect();
+    if nonconstant.is_empty() {
+        return MPoly::one(ctx);
+    }
+    if nonconstant.iter().all(|d| d.len() == 1) {
+        let nvars = ctx.nvars;
+        let mut max_exp = vec![0u64; nvars];
+        let mut vars = vec![0u64; nvars];
+        for d in &nonconstant {
+            ctx.unpack(d.exps_of(0), &mut vars);
+            for (j, &e) in vars.iter().enumerate() {
+                max_exp[j] = max_exp[j].max(e);
             }
+        }
+        let mut out = MPoly::new(ctx.clone());
+        out.push_term(&ctx.pack(&max_exp), Coeff8::ONE);
+        return out;
+    }
+    let mut unique: Vec<MPoly> = Vec::with_capacity(nonconstant.len());
+    for d in nonconstant {
+        if !unique.iter().any(|u| u == d) {
+            unique.push(d.clone());
+        }
+    }
+    let mut acc = MPoly::one(ctx);
+    for d in &unique {
+        acc = mpoly_mul(&acc, d, arena);
+    }
+    acc
+}
+
+/// Row-wise denominator clearing: every row of `A` and `b` is scaled by a
+/// polynomial that is a multiple of all the row's denominators. This is an
+/// invertible row operation over the rational-function field, so the solution
+/// set is unchanged.
+fn clear_denominators(
+    a: &RatMat,
+    b: &[RatFun],
+    arena: &Arena,
+) -> Option<(SparsePolySystem, MPoly)> {
+    let n = a.rows;
+    debug_assert_eq!(a.cols, n);
+    let ctx = &a.data[0].num.ctx;
+    let big = &arena.base_big;
+    let mut rows = Vec::with_capacity(n);
+    let mut rhs = Vec::with_capacity(n);
+    let mut scale = MPoly::one(ctx);
+    for i in 0..n {
+        let mut dens: Vec<&MPoly> = Vec::with_capacity(n + 1);
+        for j in 0..n {
+            let entry = a.get(i, j);
+            if !entry.is_zero() {
+                dens.push(&entry.den);
+            }
+        }
+        if !b[i].is_zero() {
+            dens.push(&b[i].den);
+        }
+        let factor = row_clear_factor(&dens, ctx, arena);
+        if !(is_constant_poly(&factor) && factor.coeff_of(0).is_one(big)) {
+            scale = mpoly_mul(&scale, &factor, arena);
+        }
+        let mut row = BTreeMap::new();
+        for j in 0..n {
+            let entry = a.get(i, j);
+            if entry.is_zero() {
+                continue;
+            }
+            let quotient = divides_q(&factor, &entry.den, big)?;
+            let value = mpoly_mul(&entry.num, &quotient, arena);
+            if !value.is_empty() {
+                row.insert(j, value);
+            }
+        }
+        let value = if b[i].is_zero() {
+            MPoly::zero(ctx)
+        } else {
+            let quotient = divides_q(&factor, &b[i].den, big)?;
+            mpoly_mul(&b[i].num, &quotient, arena)
+        };
+        rows.push(row);
+        rhs.push(value);
+    }
+    Some((SparsePolySystem { rows, rhs }, scale))
+}
+
+/// Sparse fraction-free (Bareiss) solve over `Q[v_1, ..., v_m]`.
+///
+/// Pivot selection combines Markowitz fill estimates with a polynomial
+/// complexity class, so exact `±1` and monomial pivots (voltage-source and
+/// subcircuit constraint rows in MNA matrices) are eliminated first. Every
+/// update runs in `MPoly`; the single exact division by the previous pivot is
+/// Bareiss' own, with no intermediate polynomial GCDs or DAG round-trips.
+/// The solution is back-substituted in the polynomial domain and cancelled
+/// once per component at the very end.
+fn solve_rat_sparse(a: &RatMat, b: &[RatFun], arena: &Arena) -> Option<Vec<RatFun>> {
+    let n = a.rows;
+    if n == 0 {
+        return Some(Vec::new());
+    }
+    let ctx = &a.data[0].num.ctx;
+    let big = &arena.base_big;
+    let (mut system, row_scale) = clear_denominators(a, b, arena)?;
+    let SparsePolySystem { rows, rhs } = &mut system;
+
+    let mut active_rows: Vec<usize> = (0..n).collect();
+    let mut active_cols: Vec<usize> = (0..n).collect();
+    let mut col_pos: Vec<usize> = (0..n).collect();
+    let mut prev = MPoly::one(ctx);
+
+    for k in 0..n.saturating_sub(1) {
+        // Dynamic row/column non-zero counts over the active submatrix.
+        let mut row_nnz = vec![0usize; n];
+        let mut col_nnz = vec![0usize; n];
+        for p in k..n {
+            let r = active_rows[p];
+            let mut count = 0usize;
+            for &c in rows[r].keys() {
+                let cp = col_pos[c];
+                if cp >= k {
+                    count += 1;
+                    col_nnz[cp] += 1;
+                }
+            }
+            row_nnz[p] = count;
+        }
+        // Best pivot: cheapest complexity class, then Markowitz fill, then
+        // term count, then row/column sparsity, then canonical order.
+        let mut best: Option<(u8, usize, usize, usize, usize, usize)> = None;
+        for p in k..n {
+            let r = active_rows[p];
+            if row_nnz[p] == 0 {
+                continue;
+            }
+            for (c, poly) in &rows[r] {
+                let q = col_pos[*c];
+                if q < k {
+                    continue;
+                }
+                let class = poly_pivot_class(poly, big);
+                let markowitz = (row_nnz[p] - 1).saturating_mul(col_nnz[q].saturating_sub(1));
+                let score = (class, markowitz, poly.len(), row_nnz[p] + col_nnz[q], p, q);
+                if best.as_ref().is_none_or(|&current| score < current) {
+                    best = Some(score);
+                }
+            }
+        }
+        let Some((_, _, _, _, pivot_pos, pivot_col_pos)) = best else {
+            return None;
+        };
+        if pivot_pos != k {
+            active_rows.swap(k, pivot_pos);
+        }
+        if pivot_col_pos != k {
+            // A column permutation only relabels the active column order; the
+            // row maps stay keyed by original column, so no entry moves.
+            let left = active_cols[k];
+            let right = active_cols[pivot_col_pos];
+            active_cols.swap(k, pivot_col_pos);
+            col_pos[left] = pivot_col_pos;
+            col_pos[right] = k;
+        }
+        let pivot_row = active_rows[k];
+        let pivot_col = active_cols[k];
+        let pivot = rows[pivot_row].get(&pivot_col)?.clone();
+        let pivot_rhs = rhs[pivot_row].clone();
+        let pivot_entries: Vec<(usize, MPoly)> = rows[pivot_row]
+            .iter()
+            .filter(|(c, _)| col_pos[**c] > k)
+            .map(|(c, value)| (*c, value.clone()))
+            .collect();
+        let prev_is_one = is_constant_poly(&prev) && prev.coeff_of(0).is_one(big);
+
+        for position in k + 1..n {
+            let r = active_rows[position];
+            // Fraction-free elimination scales *every* row below the pivot by
+            // the pivot (and divides by the previous pivot); a row whose
+            // pivot-column entry is zero is not a no-op. Skipping it would
+            // break Bareiss' exact-division invariant.
+            let aik = rows[r]
+                .remove(&pivot_col)
+                .unwrap_or_else(|| MPoly::zero(ctx));
+            let mut keys: Vec<usize> = rows[r].keys().copied().collect();
+            keys.extend(pivot_entries.iter().map(|(c, _)| *c));
+            keys.sort_unstable();
+            keys.dedup();
+            for c in keys {
+                let aij = rows[r].get(&c).cloned();
+                let pkj = pivot_entries
+                    .iter()
+                    .find(|(column, _)| *column == c)
+                    .map(|(_, value)| value.clone());
+                let mut acc = MPoly::zero(ctx);
+                if let Some(aij) = &aij {
+                    let first = mpoly_mul(&pivot, aij, arena);
+                    acc = add_polys(&acc, &first, arena);
+                }
+                if let Some(pkj) = &pkj {
+                    let second = mpoly_mul(&aik, pkj, arena);
+                    acc = add_polys(&acc, &poly_neg(&second, big), arena);
+                }
+                if !prev_is_one {
+                    acc = divides_q(&acc, &prev, big)?;
+                }
+                if acc.is_empty() {
+                    rows[r].remove(&c);
+                } else {
+                    rows[r].insert(c, acc);
+                }
+            }
+            let mut acc = MPoly::zero(ctx);
+            if !rhs[r].is_empty() {
+                let first = mpoly_mul(&pivot, &rhs[r], arena);
+                acc = add_polys(&acc, &first, arena);
+            }
+            if !pivot_rhs.is_empty() {
+                let second = mpoly_mul(&aik, &pivot_rhs, arena);
+                acc = add_polys(&acc, &poly_neg(&second, big), arena);
+            }
+            if !prev_is_one {
+                acc = divides_q(&acc, &prev, big)?;
+            }
+            rhs[r] = acc;
         }
         prev = pivot;
     }
-    // Bareiss leaves `aug[n-1][n-1]` equal to `det(A)`, and every solution
-    // component shares that denominator (Cramer). Back-substitute in the
-    // polynomial domain, keeping `N_i = x_i * D` with `D = det(A)`:
+
+    // Back-substitute with the last pivot as the common denominator:
     //
-    //   N_{n-1} = aug[n-1][n]
-    //   M_i     = aug[i][n] * D - sum_{j>i} aug[i][j] * N_j
-    //   N_i     = M_i / aug[i][i]        (exact: aug[i][i] is a minor of D)
+    //   N_{n-1} = b'_{n-1}
+    //   M_i     = b'_i * D - sum_{j>i} U_ij * N_j
+    //   N_i     = M_i / U_ii        (exact: U_ii is a minor of D)
     //
-    // This replaces a chain of rational cross-multiplications (each with its
-    // own polynomial-GCD cancellation) with plain `MPoly` products, one exact
-    // division and one cancellation per component.
-    let det = aug[(n - 1) * cols + (n - 1)].clone();
+    // `D` is the final diagonal entry; every `N_i` is polynomial.
+    let last_row = active_rows[n - 1];
+    let det = rows[last_row].get(&active_cols[n - 1])?.clone();
     if det.is_empty() {
         return None;
     }
     let mut nums: Vec<MPoly> = vec![MPoly::zero(ctx); n];
-    nums[n - 1] = aug[(n - 1) * cols + n].clone();
+    nums[n - 1] = rhs[last_row].clone();
     for i in (0..n.saturating_sub(1)).rev() {
-        let mut acc = mpoly_mul(&aug[i * cols + n], &det, arena);
+        let r = active_rows[i];
+        let mut acc = mpoly_mul(&rhs[r], &det, arena);
         for j in i + 1..n {
-            if aug[i * cols + j].is_empty() {
+            let column = active_cols[j];
+            let Some(upper) = rows[r].get(&column) else {
                 continue;
-            }
-            let term = mpoly_mul(&aug[i * cols + j], &nums[j], arena);
+            };
+            let term = mpoly_mul(upper, &nums[j], arena);
             acc = add_polys(&acc, &poly_neg(&term, big), arena);
         }
-        nums[i] = acc.divides(&aug[i * cols + i], big)?;
+        let diagonal = rows[r].get(&active_cols[i])?.clone();
+        if diagonal.is_empty() {
+            return None;
+        }
+        nums[i] = divides_q(&acc, &diagonal, big)?;
     }
-    let mut x: Vec<RatFun> = Vec::with_capacity(n);
+    // The row scaling multiplies the augmented system by
+    // `S = prod_i L_i`: `det(A') = S*det(A)` and `adj(A') b' = S*adj(A) b`.
+    // Both are divisible by `S` as polynomials, so dividing them out recovers
+    // the true determinant and numerators exactly instead of paying a large
+    // multivariate GCD later. `adj(A) b` itself may be a rational function
+    // when `A` had rational entries, so the division is all-or-nothing: a
+    // single non-polynomial quotient means the division is not the true
+    // reduction and must not be applied to the denominator either.
+    let mut det = det;
+    if !row_scale.is_empty() && !(is_constant_poly(&row_scale) && row_scale.coeff_of(0).is_one(big))
+    {
+        if let Some(reduced_det) = det.divides(&row_scale, big) {
+            let mut quotients: Vec<Option<MPoly>> = Vec::with_capacity(n);
+            let mut complete = true;
+            for value in &nums {
+                if value.is_empty() {
+                    quotients.push(Some(MPoly::zero(ctx)));
+                    continue;
+                }
+                match value.divides(&row_scale, big) {
+                    Some(quotient) => quotients.push(Some(quotient)),
+                    None => {
+                        complete = false;
+                        break;
+                    }
+                }
+            }
+            if complete {
+                for (value, quotient) in nums.iter_mut().zip(quotients) {
+                    if let Some(quotient) = quotient {
+                        *value = quotient;
+                    }
+                }
+                det = reduced_det;
+            }
+        }
+    }
+    let mut x: Vec<RatFun> = vec![RatFun::zero(ctx); n];
     for i in 0..n {
-        let mut sol = RatFun {
+        if nums[i].is_empty() {
+            continue;
+        }
+        let mut value = RatFun {
             num: nums[i].clone(),
             den: det.clone(),
         };
-        sol.normalize(arena);
-        x.push(sol);
+        value.normalize(arena);
+        x[active_cols[i]] = value;
     }
     Some(x)
 }
