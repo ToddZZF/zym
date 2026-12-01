@@ -1333,7 +1333,11 @@ fn escaped_extension_round_trips() {
 #[test]
 fn unicode_and_whitespace_errors_have_exact_spans() {
     let arena = Arena::new(4);
-    let err = parse_infix(&arena, "x + é").unwrap_err();
+    // Alphabetic Unicode identifiers are accepted, so the canonical bound
+    // variable of a root object (`ξ`) round-trips through the printer.
+    let xi = parse_infix(&arena, "ξ + 1").unwrap();
+    assert_eq!(xi, arena.add(B, &[sym(&arena, "ξ"), arena.int(B, 1)]));
+    let err = parse_infix(&arena, "x + §").unwrap_err();
     assert_eq!(err.kind, ParseErrorKind::UnexpectedToken);
     assert_eq!(err.span, 4..6);
     let err = parse_infix(&arena, "1..2").unwrap_err();
