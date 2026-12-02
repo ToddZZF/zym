@@ -47,6 +47,11 @@ pub enum ZymError {
     Shape(String),
     /// The request was well-formed but semantically invalid.
     Value(String),
+    /// The arena would run out of capacity for the requested operation.
+    ///
+    /// Returned by long-running entry points instead of panicking inside
+    /// interning when a pathological blow-up exhausts the chunked arena.
+    CapacityExceeded,
     /// `eigenvals()` hit an irreducible characteristic factor of degree >= 5,
     /// which has no general closed form; use `charpoly()` instead.
     UnsupportedDegree5,
@@ -74,6 +79,11 @@ impl fmt::Display for ZymError {
             Self::IntForms(msg) => write!(f, "integer matrix form: {msg}"),
             Self::Shape(msg) => write!(f, "shape mismatch: {msg}"),
             Self::Value(msg) => write!(f, "{msg}"),
+            Self::CapacityExceeded => write!(
+                f,
+                "expression arena capacity exceeded; the operation was aborted \
+                 instead of panicking"
+            ),
             Self::UnsupportedDegree5 => write!(
                 f,
                 "irreducible characteristic factor of degree >= 5; \

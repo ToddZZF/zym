@@ -252,6 +252,17 @@ impl Expr {
             .with_arena(|a| zym_syntax::format_infix_with_config(a, self.id, &cfg))
     }
 
+    /// Compact infix text: no cosmetic spaces around `+`, `-`, `,`.
+    pub fn to_infix_compact(&self) -> String {
+        let cfg = zym_syntax::FormatConfig {
+            pretty_bigfloat: true,
+            compact: true,
+            ..zym_syntax::FormatConfig::default()
+        };
+        self.ctx
+            .with_arena(|a| zym_syntax::format_infix_with_config(a, self.id, &cfg))
+    }
+
     /// Infix text in circuit mode: parallel nodes print as `a || b` and `i` is
     /// a symbol.
     pub fn to_infix_circuit(&self) -> String {
@@ -566,6 +577,158 @@ impl Expr {
         (self.ctx.make_expr(num), self.ctx.make_expr(den))
     }
 
+    /// Exact `(numerator, denominator)` as arbitrary-precision decimal strings.
+    ///
+    /// Returns `None` for non-rational expressions. No `i64`/`i128` narrowing
+    /// happens, so 100-digit rationals round-trip losslessly.
+    pub fn as_rational(&self) -> Option<(String, String)> {
+        let text = self
+            .ctx
+            .with_arena(|a| a.coeff_of(self.id).map(|coeff| a.coeff_to_string(coeff)))?;
+        match text.split_once('/') {
+            Some((num, den)) => Some((num.to_string(), den.to_string())),
+            None => Some((text, "1".to_string())),
+        }
+    }
+
+    /// `true` when the expression is structurally zero *or* becomes zero after
+    /// the exact rational normal form (`(x+1)^2 - x^2 - 2*x - 1`).
+    ///
+    /// This is deliberately stronger than [`Expr::is_zero`], which only
+    /// recognises the canonical zero node (no algebra).
+    pub fn is_zero_symbolic(&self) -> bool {
+        if self.is_zero() {
+            return true;
+        }
+        self.rat_normal().is_zero()
+    }
+
+    /// Idempotent rational normal form: one flattened quotient, positive
+    /// leading denominator and every exact common factor cancelled.
+    pub fn rat_normal(&self) -> Expr {
+        self.rewrite(zym_rules::rat_normal)
+    }
+
+    /// Flattened `(numerator, denominator)` with a positive leading
+    /// denominator coefficient and exact polynomial cancellation.
+    pub fn as_numer_denom_flat(&self) -> (Expr, Expr) {
+        let (num, den) = self
+            .ctx
+            .with_arena(|a| zym_rules::as_numer_denom_flat(a, self.id));
+        (self.ctx.make_expr(num), self.ctx.make_expr(den))
+    }
+
+    /// [`Expr::cancel`] with an observable [`zym_rules::CancelStatus`].
+    pub fn cancel_with_status(&self) -> (Expr, zym_rules::CancelStatus) {
+        let (id, status) = self
+            .ctx
+            .with_arena(|a| zym_rules::cancel_with_status(a, self.id));
+        (self.ctx.make_expr(id), status)
+    }
+
+    /// Exact cancellation that bypasses the operation/term guards.
+    pub fn cancel_exact(&self) -> Expr {
+        self.rewrite(zym_rules::cancel_exact)
+    }
+
+    /// Builds `RootOf(poly, var, index)` in `poly`'s context.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `var` belongs to a different [`Context`].
+    pub fn root_of(poly: &Expr, var: &Expr, index: usize) -> Expr {
+        poly.ctx
+            .ensure_same(var)
+            .unwrap_or_else(|e| panic!("Expr::root_of: {e}"));
+        let id = poly
+            .ctx
+            .with_arena(|a| a.root_of(RegionKind::Base, poly.id, var.id, index));
+        poly.ctx.make_expr(id)
+    }
+
+    /// `(poly, var, index)` for a `RootOf` node (legacy encodings included).
+    pub fn root_of_parts(&self) -> Option<(Expr, Expr, usize)> {
+        let parts = self.ctx.with_arena(|a| a.root_of_parts(self.id));
+        parts.map(|(poly, var, index)| (self.ctx.make_expr(poly), self.ctx.make_expr(var), index))
+    }
+
+    /// Numerically evaluates a `RootOf` node to `dps` decimal digits.
+    pub fn root_approx(&self, dps: u32) -> Result<Expr, ZymError> {
+        let id = self
+            .ctx
+            .with_arena(|a| zym_poly::root_approx(a, RegionKind::Base, self.id, dps))
+            .map_err(|e| ZymError::value(e.to_string()))?;
+        Ok(self.ctx.make_expr(id))
+    }
+
+    /// Exact structural simultaneous replacement (`Basic.xreplace`).
+    pub fn xreplace(&self, pairs: &[(Expr, Expr)]) -> Expr {
+        for (from, to) in pairs {
+            self.ctx.ensure_same(from).unwrap_or_else(|e| panic!("{e}"));
+            self.ctx.ensure_same(to).unwrap_or_else(|e| panic!("{e}"));
+        }
+        let raw: Vec<(ExprId, ExprId)> = pairs.iter().map(|(a, b)| (a.id, b.id)).collect();
+        let id = self
+            .ctx
+            .with_arena(|a| zym_rules::xreplace(a, RegionKind::Base, self.id, &raw));
+        self.ctx.make_expr(id)
+    }
+
+    /// Descending coefficients of this expression as a polynomial in `var`
+    /// (symbolic coefficients included).
+    pub fn poly_coeffs(&self, var: &Expr) -> Result<Vec<Expr>, ZymError> {
+        self.ctx.ensure_same(var)?;
+        let sym = {
+            let arena = self.ctx.read();
+            symbol_id(&self.ctx, &arena, var)
+        };
+        let ids = self
+            .ctx
+            .with_arena(|a| zym_rules::poly_coeffs(a, self.id, sym));
+        ids.map(|ids| ids.into_iter().map(|id| self.ctx.make_expr(id)).collect())
+            .map_err(|e| ZymError::value(format!("poly_coeffs() needs a polynomial: {e:?}")))
+    }
+
+    /// All roots of `self = 0` in `var`, aggregated with multiplicity.
+    pub fn roots_with_multiplicity(&self, var: &Expr) -> Vec<(Expr, u32)> {
+        let sym = {
+            let arena = self.ctx.read();
+            symbol_id(&self.ctx, &arena, var)
+        };
+        let roots = self
+            .ctx
+            .with_arena(|a| zym_rules::roots_with_multiplicity(a, self.id, sym));
+        roots
+            .into_iter()
+            .map(|(id, mult)| (self.ctx.make_expr(id), mult))
+            .collect()
+    }
+
+    /// Exact irreducible factorization `(unit, [(factor, multiplicity)])`.
+    pub fn factor_list(&self) -> (Expr, Vec<(Expr, u32)>) {
+        let (unit, factors) = self.ctx.with_arena(|a| zym_rules::factor_list(a, self.id));
+        (
+            self.ctx.make_expr(unit),
+            factors
+                .into_iter()
+                .map(|(id, mult)| (self.ctx.make_expr(id), mult))
+                .collect(),
+        )
+    }
+
+    /// Expansion through the `(var - point)^degree` term, without `O(...)`.
+    pub fn series_terms(&self, var: &Expr, point: &Expr, degree: u32) -> Expr {
+        self.ctx.ensure_same(var).unwrap_or_else(|e| panic!("{e}"));
+        self.ctx
+            .ensure_same(point)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let id = self.ctx.with_arena(|a| {
+            let sym = symbol_id(&self.ctx, a, var);
+            zym_calculus::series_terms(a, self.id, sym, point.id, degree)
+        });
+        self.ctx.make_expr(id)
+    }
+
     /// Saturated `count_ops` cost of the subtree.
     pub fn n_ops(&self) -> u16 {
         self.ctx.with_arena(|a| a.meta(self.id).n_ops)
@@ -587,9 +750,9 @@ impl Expr {
     /// [`Expr::evalf_mp`] with optional small-imaginary-part chopping.
     pub fn evalf_mp_chop(&self, dps: u32, chop: bool) -> Expr {
         let prec = zym_core::dps_to_prec(dps.max(1));
-        let id = self
-            .ctx
-            .with_arena(|arena| zym_core::evalf_mp(arena, RegionKind::Base, self.id, prec, chop));
+        let id = self.ctx.with_arena(|arena| {
+            zym_poly::evalf_mp_full(arena, RegionKind::Base, self.id, prec, chop)
+        });
         self.ctx.make_expr(id)
     }
 

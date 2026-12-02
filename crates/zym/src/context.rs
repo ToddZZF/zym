@@ -34,6 +34,8 @@ pub(crate) struct CtxState {
     pub(crate) arena: RwLock<Arena>,
     /// Stack of active scoped assumptions (the union is the active set).
     assumptions: Mutex<Vec<Assumptions>>,
+    /// Monotonic counter behind [`Context::fresh_symbol`].
+    fresh: AtomicU64,
 }
 
 impl CtxState {
@@ -43,6 +45,7 @@ impl CtxState {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             arena: RwLock::new(Arena::new(shards.clamp(1, 64))),
             assumptions: Mutex::new(Vec::new()),
+            fresh: AtomicU64::new(0),
         }
     }
 
@@ -294,6 +297,26 @@ impl Context {
                 self.make_expr(arena.intern_sym(RegionKind::Base, sym))
             })
             .collect()
+    }
+
+    /// Returns a fresh symbol named `prefix + n` that cannot collide with any
+    /// symbol already registered in this context.
+    ///
+    /// The counter is monotonic per [`Context`] and shared by every clone, so
+    /// repeated calls are deterministic and thread-safe. Existing names are
+    /// skipped explicitly, which makes the guarantee independent of how the
+    /// context was populated (`t`, `t0`, a parsed dossier, ...).
+    pub fn fresh_symbol(&self, prefix: &str) -> Expr {
+        let arena = self.read();
+        loop {
+            let n = self.state.fresh.fetch_add(1, Ordering::Relaxed) + 1;
+            let name = format!("{prefix}{n}");
+            if arena.symbols.lookup(&name).is_some() {
+                continue;
+            }
+            let sym = arena.symbol(&name);
+            return self.make_expr(arena.intern_sym(RegionKind::Base, sym));
+        }
     }
 
     /// Exacts the integer `v`.
@@ -629,6 +652,9 @@ impl Context {
             self.ensure_same(expr)?;
         }
         let arena = self.read();
+        if !arena.has_headroom(64) {
+            return Err(ZymError::CapacityExceeded);
+        }
         let ids: Vec<ExprId> = polys.iter().map(|e| e.raw_id()).collect();
         let var_ids = self.symbol_expr_ids(&arena, vars)?;
         let basis = match mod_p {
@@ -653,6 +679,9 @@ impl Context {
             self.ensure_same(expr)?;
         }
         let arena = self.read();
+        if !arena.has_headroom(64) {
+            return Err(ZymError::CapacityExceeded);
+        }
         let ids: Vec<ExprId> = polys.iter().map(|e| e.raw_id()).collect();
         let var_ids = self.symbol_expr_ids(&arena, vars)?;
         let status = zym_groebner::solve_poly_system_expr(&arena, &ids, &var_ids)?;
@@ -674,6 +703,54 @@ impl Context {
                 "system is not triangularly solvable by this engine",
             )),
         }
+    }
+
+    /// Solves a parametric (possibly nonlinear) system by triangular
+    /// elimination, without building a Gröbner basis over the free parameters.
+    ///
+    /// Returns one solution list per branch; each list pairs every variable
+    /// with its value (values may contain the remaining free symbols). An
+    /// inconsistent system yields an empty vector, and `Err` means the router
+    /// could not establish a solution.
+    pub fn solve_parametric(
+        &self,
+        eqs: &[Expr],
+        vars: &[Expr],
+    ) -> Result<Vec<Vec<(Expr, Expr)>>, ZymError> {
+        for expr in eqs.iter().chain(vars.iter()) {
+            self.ensure_same(expr)?;
+        }
+        let arena = self.read();
+        if !arena.has_headroom(64) {
+            return Err(ZymError::CapacityExceeded);
+        }
+        let ids: Vec<ExprId> = eqs.iter().map(|e| e.raw_id()).collect();
+        let var_ids = self.symbol_ids(&arena, vars)?;
+        let Some(solutions) = zym_rules::solve_system_parametric(&arena, &ids, &var_ids) else {
+            return Err(ZymError::value(
+                "parametric system is not triangularly solvable by this engine",
+            ));
+        };
+        let solutions = solutions
+            .into_iter()
+            .map(|solution| {
+                solution
+                    .into_iter()
+                    .map(|(sym, value)| {
+                        let var = vars
+                            .iter()
+                            .zip(var_ids.iter())
+                            .find(|(_, sid)| **sid == sym)
+                            .map(|(expr, _)| expr.clone())
+                            .unwrap_or_else(|| {
+                                self.make_expr(arena.intern_sym(RegionKind::Base, sym))
+                            });
+                        (var, self.make_expr(value))
+                    })
+                    .collect()
+            })
+            .collect();
+        Ok(solutions)
     }
 
     /// Compiles `outputs` into one fused, lock-free [`CompiledProgram`].

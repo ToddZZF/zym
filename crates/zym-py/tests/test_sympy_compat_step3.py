@@ -93,7 +93,7 @@ def test_cancel_large_fraction_guards_never_panic_and_stay_value_preserving():
     assert many.cancel() == many
 
 
-def test_numeric_ordering_is_exact_and_rejects_symbolic_relations():
+def test_numeric_ordering_is_exact_and_builds_symbolic_relations():
     assert (sp.Integer(2) <= 0) is False
     assert (sp.Rational(1, 2) > 0) is True
     # 10**-440 is non-zero even though its binary64 projection underflows.
@@ -101,8 +101,11 @@ def test_numeric_ordering_is_exact_and_rejects_symbolic_relations():
     assert float(tiny) == 0.0
     assert (tiny <= 0) is False
     assert (tiny > 0) is True
+    relation = sp.Symbol("x") <= 0
+    assert relation.op_kind == "Relation"
+    assert relation.rel_op == "<="
     with pytest.raises(TypeError):
-        sp.Symbol("x") <= 0
+        bool(relation)
 
 
 def test_to_sympy_is_linear_in_shared_dag_nodes():

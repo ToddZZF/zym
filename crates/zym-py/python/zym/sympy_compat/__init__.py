@@ -426,8 +426,32 @@ def factor(expr: _Any, **kwargs: _Any) -> _Any:
     return _apply(expr, "factor", **kwargs)
 
 
+#: The guarded cancellation limits (same values as the Rust engine).
+CANCEL_MAX_OPS = _core.CANCEL_MAX_OPS
+CANCEL_MAX_TERMS = _core.CANCEL_MAX_TERMS
+
+
+class CancelStatus:
+    """Observable outcomes of :func:`cancel_with_status`."""
+
+    Exact = "Exact"
+    CoprimeScreened = "CoprimeScreened"
+    SkippedOpsLimit = "SkippedOpsLimit"
+    SkippedTermsLimit = "SkippedTermsLimit"
+
+
 def cancel(expr: _Any) -> _Any:
     return _apply(expr, "cancel")
+
+
+def cancel_with_status(expr: _Any):
+    """``(cancelled, status)`` with the exact-path guard status."""
+    return sympify(expr).cancel_with_status()
+
+
+def cancel_exact(expr: _Any) -> _Any:
+    """Exact cancellation that bypasses the operation/term guards."""
+    return _apply(expr, "cancel_exact")
 
 
 def together(expr: _Any) -> _Any:
@@ -848,25 +872,12 @@ def roots(expression: _Any, x: _Any = None, *, multiple: bool = False):
         return [] if multiple else {}
     x = sympify(x)
     try:
-        _unit, factors = _core._factor_list(expression)
-    except ValueError as exc:
+        roots_with_multiplicity = expression.roots_with_multiplicity(x)
+    except (ValueError, TypeError) as exc:
         raise PolynomialError(str(exc)) from exc
     found: dict = {}
-    for factor, multiplicity in factors:
-        try:
-            _coeffs, degree = _core._poly_all_coeffs(factor, x)
-        except ValueError:
-            continue
-        if degree <= 0:
-            continue
-        if degree > 4:
-            continue
-        try:
-            factor_roots = list(factor.solve(x))
-        except Exception:
-            continue
-        for root in factor_roots:
-            found[root] = found.get(root, 0) + multiplicity
+    for root, multiplicity in roots_with_multiplicity:
+        found[root] = found.get(root, 0) + multiplicity
     if multiple:
         out: list = []
         for root, multiplicity in found.items():
@@ -935,46 +946,192 @@ def preorder_traversal(expr: _Any):
 
 
 # ----------------------------------------------------------------------
-# Inert calculus objects (evaluated by ``.doit()``)
+# Relational constructors (native `ExtKind::Relation` nodes)
 # ----------------------------------------------------------------------
 
 
-class Sum:
-    """``sp.Sum(expr, (k, lo, hi)).doit()``."""
-
-    def __init__(self, expr: _Any, *limits: _Any):
-        if len(limits) != 1 or len(limits[0]) != 3:
-            raise ValueError("Sum expects a single (variable, lower, upper) limit")
-        self.expr = expr
-        self.var, self.lower, self.upper = limits[0]
-
-    def doit(self, **hints: _Any) -> Expr:
-        del hints
-        return self.expr.summation(self.var, self.lower, self.upper)
-
-    def __repr__(self) -> str:
-        return f"Sum({self.expr}, ({self.var}, {self.lower}, {self.upper}))"
+def _is_relation(obj: _Any, op: str | None = None) -> bool:
+    if _op_kind(obj) != "Relation":
+        return False
+    return op is None or getattr(obj, "rel_op", None) == op
 
 
-class Integral:
-    """``sp.Integral(expr, (x, lo, hi)).doit()``."""
+def _numeric_eq(lhs: Expr, rhs: Expr) -> bool:
+    """Exact numeric equality for two concrete expressions."""
+    try:
+        return bool(lhs <= rhs) and bool(lhs >= rhs)
+    except TypeError:
+        return lhs == rhs
 
-    def __init__(self, expr: _Any, *limits: _Any):
-        if not limits or not limits[0]:
-            raise ValueError("Integral expects an integration variable")
-        limit = limits[0]
-        self.expr = expr
-        self.var = limit[0]
-        self.bounds = tuple(limit[1:])
 
-    def doit(self, **hints: _Any) -> Expr:
-        del hints
-        if len(self.bounds) == 2:
-            return self.expr.integrate(self.var, self.bounds[0], self.bounds[1])
-        return self.expr.integrate(self.var)
+class Eq(metaclass=_KindMeta):
+    """``Eq(lhs, rhs)`` — ``True``/``False`` for concrete equal/unequal values,
+    otherwise a native equality relation."""
 
-    def __repr__(self) -> str:
-        return f"Integral({self.expr}, ({self.var}, {self.bounds}))"
+    _matches = staticmethod(lambda obj: _is_relation(obj, "=="))
+
+    def __new__(cls, lhs: _Any, rhs: _Any):
+        left, right = sympify(lhs), sympify(rhs)
+        if left == right:
+            return True
+        if isinstance(left, Expr) and isinstance(right, Expr):
+            if left.is_number and right.is_number:
+                return _numeric_eq(left, right)
+            return _core.Eq(left, right)
+        return left == right
+
+
+class Ne(metaclass=_KindMeta):
+    """``Ne(lhs, rhs)`` — ``True``/``False`` for concrete values, otherwise an
+    inequality relation."""
+
+    _matches = staticmethod(lambda obj: _is_relation(obj, "!="))
+
+    def __new__(cls, lhs: _Any, rhs: _Any):
+        left, right = sympify(lhs), sympify(rhs)
+        if left == right:
+            return False
+        if isinstance(left, Expr) and isinstance(right, Expr):
+            if left.is_number and right.is_number:
+                return not _numeric_eq(left, right)
+            return _core._rel(left, right, "ne")
+        return left != right
+
+
+def _ordering(lhs: _Any, rhs: _Any, op: str):
+    left, right = sympify(lhs), sympify(rhs)
+    if not isinstance(left, Expr) or not isinstance(right, Expr):
+        return left < right
+    if left.is_number and right.is_number:
+        return {
+            "lt": lambda: left < right,
+            "le": lambda: left <= right,
+            "gt": lambda: left > right,
+            "ge": lambda: left >= right,
+        }[op]()
+    return _core._rel(left, right, op)
+
+
+class Lt(metaclass=_KindMeta):
+    _matches = staticmethod(lambda obj: _is_relation(obj, "<"))
+
+    def __new__(cls, lhs: _Any, rhs: _Any):
+        return _ordering(lhs, rhs, "lt")
+
+
+class Le(metaclass=_KindMeta):
+    _matches = staticmethod(lambda obj: _is_relation(obj, "<="))
+
+    def __new__(cls, lhs: _Any, rhs: _Any):
+        return _ordering(lhs, rhs, "le")
+
+
+class Gt(metaclass=_KindMeta):
+    _matches = staticmethod(lambda obj: _is_relation(obj, ">"))
+
+    def __new__(cls, lhs: _Any, rhs: _Any):
+        return _ordering(lhs, rhs, "gt")
+
+
+class Ge(metaclass=_KindMeta):
+    _matches = staticmethod(lambda obj: _is_relation(obj, ">="))
+
+    def __new__(cls, lhs: _Any, rhs: _Any):
+        return _ordering(lhs, rhs, "ge")
+
+
+class Relational(metaclass=_KindMeta):
+    """Abstract relational base; constructs an equality like SymPy."""
+
+    _matches = staticmethod(lambda obj: _op_kind(obj) == "Relation")
+
+    def __new__(cls, lhs: _Any, rhs: _Any):
+        return Eq(lhs, rhs)
+
+
+Equality = Eq
+Unequality = Ne
+StrictLessThan = Lt
+LessThan = Le
+StrictGreaterThan = Gt
+GreaterThan = Ge
+
+
+# ----------------------------------------------------------------------
+# First-class inert calculus nodes (real `ExtKind::{Integral,Limit,Sum,Product}`)
+# ----------------------------------------------------------------------
+
+
+def _limit_parts(limit: _Any):
+    if isinstance(limit, (tuple, list)):
+        if len(limit) == 1:
+            return sympify(limit[0]), None, None
+        if len(limit) == 3:
+            return sympify(limit[0]), sympify(limit[1]), sympify(limit[2])
+        raise ValueError("a limit must be `(var,)` or `(var, lower, upper)`")
+    return sympify(limit), None, None
+
+
+class Integral(metaclass=_KindMeta):
+    """``Integral(expr, x)`` / ``Integral(expr, (x, lo, hi))`` — native node."""
+
+    _matches = staticmethod(lambda obj: _op_kind(obj) == "Integral")
+
+    def __new__(cls, expr: _Any, *limits: _Any):
+        if not limits:
+            raise ValueError("Integral expects at least one integration variable")
+        out = sympify(expr)
+        for limit in limits:
+            var, lower, upper = _limit_parts(limit)
+            if lower is None:
+                out = _core.Integral(out, var)
+            else:
+                out = _core.Integral(out, var, lower, upper)
+        return out
+
+
+class Sum(metaclass=_KindMeta):
+    """``Sum(expr, (k, lo, hi))`` — native summation node."""
+
+    _matches = staticmethod(lambda obj: _op_kind(obj) == "Sum")
+
+    def __new__(cls, expr: _Any, *limits: _Any):
+        out = sympify(expr)
+        for limit in limits:
+            var, lower, upper = _limit_parts(limit)
+            if lower is None or upper is None:
+                raise ValueError("Sum expects (variable, lower, upper)")
+            out = _core.Sum(out, var, lower, upper)
+        return out
+
+
+class Product(metaclass=_KindMeta):
+    """``Product(expr, (k, lo, hi))`` — native product node."""
+
+    _matches = staticmethod(lambda obj: _op_kind(obj) == "Product")
+
+    def __new__(cls, expr: _Any, *limits: _Any):
+        out = sympify(expr)
+        for limit in limits:
+            var, lower, upper = _limit_parts(limit)
+            if lower is None or upper is None:
+                raise ValueError("Product expects (variable, lower, upper)")
+            out = _core.Product(out, var, lower, upper)
+        return out
+
+
+class Limit(metaclass=_KindMeta):
+    """``Limit(expr, z, z0, dir='+')`` — native inert limit node."""
+
+    _matches = staticmethod(lambda obj: _op_kind(obj) == "Limit")
+
+    def __new__(
+        cls, expr: _Any, var: _Any, point: _Any, dir: str = "+-"
+    ):
+        direction = {"+/-": "+-", "-/+": "+-"}.get(dir, dir)
+        if direction not in ("+", "-", "+-"):
+            raise ValueError('Limit dir must be "+", "-" or "+-"')
+        return _core.Limit(sympify(expr), sympify(var), sympify(point), direction)
 
 
 class Derivative:
@@ -998,23 +1155,6 @@ class Derivative:
 
     def __repr__(self) -> str:
         return f"Derivative({self.expr}, {self.variables})"
-
-
-class Limit:
-    """``sp.Limit(expr, x, point).doit()``."""
-
-    def __init__(self, expr: _Any, var: _Any, point: _Any, dir: str = "+-"):
-        self.expr = expr
-        self.var = var
-        self.point = point
-        self.dir = dir
-
-    def doit(self, **hints: _Any) -> Expr:
-        del hints
-        return self.expr.limit(self.var, self.point, self.dir)
-
-    def __repr__(self) -> str:
-        return f"Limit({self.expr}, {self.var}, {self.point})"
 
 
 class AccumBounds:
@@ -1246,20 +1386,46 @@ def N(expr: _Any, n: int = 15, chop: bool = False, **kwargs: _Any) -> _Any:
     return expr.evalf(subs=subs, n=n, chop=chop)
 
 
-def latex(expr: _Any) -> str:
-    if isinstance(expr, (Expr, Matrix)):
+def latex(expr: _Any, *, sympy_style: bool = False) -> str:
+    """LaTeX text.
+
+    The default keeps the historical Zym rendering (and all existing tool
+    goldens). ``sympy_style=True`` opts into SymPy's symbol conventions
+    (``C1`` -> ``C_{1}``, ``Rl`` -> ``Rl``).
+    """
+    if isinstance(expr, Matrix):
+        if sympy_style:
+            rows = [
+                " & ".join(latex(expr[r, c], sympy_style=True) for c in range(expr.cols))
+                for r in range(expr.rows)
+            ]
+            return "\\left[\\begin{matrix} " + " \\\\ ".join(rows) + " \\end{matrix}\\right]"
+        return expr.to_latex()
+    if isinstance(expr, Expr):
+        if sympy_style:
+            return expr.to_sympy_latex()
         return expr.to_latex()
     return str(expr)
 
 
-def sstr(expr: _Any) -> str:
+def sstr(expr: _Any, *, sympy_style: bool = False) -> str:
     """SymPy-style plain text: powers use ``**`` and names are unquoted.
 
-    Native ``str`` uses ``^`` and backtick-escapes names that collide with
-    reserved keywords (for lossless re-parsing). SymPy prints the bare name, so
-    compatibility text uses ``**`` and drops the escape quotes.
+    The default is the historical compatibility form (byte-for-byte stable for
+    the existing circuit-tool golden assertions). ``sympy_style=True`` also
+    applies SymPy's deterministic polynomial term ordering.
     """
-    if isinstance(expr, (Expr, Matrix)):
+    if isinstance(expr, Matrix):
+        if sympy_style:
+            rows = [
+                "[" + ", ".join(sstr(expr[r, c], sympy_style=True) for c in range(expr.cols)) + "]"
+                for r in range(expr.rows)
+            ]
+            return "Matrix([" + ", ".join(rows) + "])"
+        return str(expr)
+    if isinstance(expr, Expr):
+        if sympy_style:
+            return expr.to_sympy_str()
         text = str(expr).replace("^", "**")
         if "`" in text:
             text = _re.sub(
@@ -1299,6 +1465,11 @@ from .matrices import (  # noqa: E402  (re-exported after the core surface)
 )
 from .matrices.exceptions import PoleError, PolynomialError  # noqa: E402
 from .poly import Poly  # noqa: E402
+from . import printing  # noqa: E402
+from ..sympy_bridge import from_sympy, to_sympy  # noqa: E402
+
+sympy_str = printing.sympy_str
+sympy_latex = printing.sympy_latex
 
 
 __all__ = [
@@ -1410,4 +1581,28 @@ __all__ = [
     "true",
     "zeros",
     "zoo",
+    # Batch E2 additions
+    "CANCEL_MAX_OPS",
+    "CANCEL_MAX_TERMS",
+    "CancelStatus",
+    "cancel_with_status",
+    "cancel_exact",
+    "Ne",
+    "Lt",
+    "Le",
+    "Gt",
+    "Ge",
+    "Relational",
+    "Equality",
+    "Unequality",
+    "StrictLessThan",
+    "LessThan",
+    "StrictGreaterThan",
+    "GreaterThan",
+    "Product",
+    "sympy_str",
+    "sympy_latex",
+    "printing",
+    "to_sympy",
+    "from_sympy",
 ]

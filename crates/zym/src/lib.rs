@@ -80,7 +80,9 @@ pub mod matrix;
 /// high-precision polynomial root finder.
 pub mod mp {
     pub use zym_core::mp::*;
-    pub use zym_poly::{numerical_roots_mp, numerical_roots_mp_coeffs};
+    pub use zym_poly::{
+        evalf_mp_full, numerical_roots_mp, numerical_roots_mp_coeffs, root_approx, RootOfError,
+    };
 }
 
 use std::borrow::Borrow;

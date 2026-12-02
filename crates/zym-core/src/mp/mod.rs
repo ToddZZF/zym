@@ -11,7 +11,7 @@ pub mod float;
 pub mod transcendental;
 
 pub use complex::BigComplex;
-pub use evalf::evalf_mp;
+pub use evalf::{evalf_mp, evalf_mp_with_root_eval};
 pub use float::{dps_to_prec, prec_to_dps, BigFloat, BigFloatVal, MpError};
 pub use transcendental::{
     asin, atan, atan2, cos, cosh, cot, csc, euler_e, exp, ln, ln2, pi, sec, sin, sin_cos, sinh,

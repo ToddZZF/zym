@@ -26,7 +26,7 @@ mod util;
 pub use error::CalculusError;
 pub use integrate::{definite_integrate, integrate};
 pub use limit::limit;
-pub use series::{leading_term, remove_o, series, series_struct, Series, SeriesKind};
+pub use series::{leading_term, remove_o, series, series_struct, series_terms, Series, SeriesKind};
 pub use sum::{gosper_sum, summation};
 
 /// Direction from which a limit approaches its point.

@@ -51,6 +51,32 @@ pub fn format_infix_with_config(arena: &Arena, id: ExprId, cfg: &FormatConfig) -
 
 /// Appends the infix form of `id` to `out` (the buffer is not cleared).
 pub fn format_infix_into(arena: &Arena, id: ExprId, cfg: &FormatConfig, out: &mut String) {
+    let start = out.len();
+    format_infix_core(arena, id, cfg, out);
+    if cfg.compact {
+        compact_in_place(out, start);
+    }
+}
+
+/// Drops cosmetic spaces in the region `out[start..]`.
+fn compact_in_place(out: &mut String, start: usize) {
+    let tail = &out[start..];
+    if !tail.contains(" + ")
+        && !tail.contains(" - ")
+        && !tail.contains(", ")
+        && !tail.contains(" || ")
+    {
+        return;
+    }
+    let mut compact = tail.to_string();
+    for (from, to) in [(" || ", "||"), (" + ", "+"), (" - ", "-"), (", ", ",")] {
+        compact = compact.replace(from, to);
+    }
+    out.truncate(start);
+    out.push_str(&compact);
+}
+
+fn format_infix_core(arena: &Arena, id: ExprId, cfg: &FormatConfig, out: &mut String) {
     let ctx = Ctx { arena, cfg };
     let mut stack: Vec<Task> = Vec::with_capacity(32);
     let mut scratch: Vec<Task> = Vec::with_capacity(32);
@@ -162,8 +188,22 @@ fn expand_into(ctx: &Ctx<'_>, id: ExprId, stack: &mut Vec<Task>, out: &mut Strin
     }
 }
 
+fn pow_op(cfg: &FormatConfig) -> &'static str {
+    if cfg.sympy_style {
+        "**"
+    } else {
+        "^"
+    }
+}
+
 fn write_symbol(ctx: &Ctx<'_>, id: ExprId, out: &mut String) {
     let name = view::sym_name(ctx.arena, id);
+    if ctx.cfg.sympy_style {
+        // SymPy prints the symbol name verbatim, even when it collides with a
+        // Zym reserved keyword.
+        out.push_str(name);
+        return;
+    }
     if is_plain_ident(name)
         && !infix_reserved_symbol(name, ctx.cfg.e_as_constant, ctx.cfg.i_as_constant)
     {
@@ -184,7 +224,11 @@ fn write_raw_escaped(out: &mut String, text: &str) {
     }
 }
 
-fn write_custom_fun_name(name: &str, out: &mut String) {
+fn write_custom_fun_name(name: &str, out: &mut String, sympy_style: bool) {
+    if sympy_style {
+        out.push_str(name);
+        return;
+    }
     if is_plain_ident(name) && !infix_reserved_call(name) {
         out.push_str(name);
     } else if is_plain_ident(name) {
@@ -203,7 +247,7 @@ fn expand_fun(ctx: &Ctx<'_>, id: ExprId, stack: &mut Vec<Task>, out: &mut String
         out.push_str(fun_name(fun));
     } else if let Some(sym) = ctx.arena.fun_custom_symbol(id) {
         let name = ctx.arena.symbols.name(sym);
-        write_custom_fun_name(name, out);
+        write_custom_fun_name(name, out, ctx.cfg.sympy_style);
     } else {
         out.push_str("fun");
     }
@@ -266,7 +310,7 @@ fn expand_mul(ctx: &Ctx<'_>, id: ExprId, stack: &mut Vec<Task>, out: &mut String
         // form (`x/(a + s)`).
         tasks.push(Task::Lit("/"));
         if let Some(item) = view.den.first() {
-            push_den_item(&mut tasks, item);
+            push_den_item(&mut tasks, item, pow_op(ctx.cfg));
         } else if let Some(den) = &coefficient_den {
             tasks.push(Task::Owned(den.clone()));
         }
@@ -281,7 +325,7 @@ fn expand_mul(ctx: &Ctx<'_>, id: ExprId, stack: &mut Vec<Task>, out: &mut String
                 tasks.push(Task::Lit("*"));
             }
             first = false;
-            push_den_item(&mut tasks, item);
+            push_den_item(&mut tasks, item, pow_op(ctx.cfg));
         }
         if let Some(den) = &coefficient_den {
             if !first {
@@ -294,12 +338,12 @@ fn expand_mul(ctx: &Ctx<'_>, id: ExprId, stack: &mut Vec<Task>, out: &mut String
     push_seq(stack, tasks);
 }
 
-fn push_den_item(tasks: &mut Vec<Task>, item: &DenItem) {
+fn push_den_item(tasks: &mut Vec<Task>, item: &DenItem, pow_op: &'static str) {
     if item.exp == 1 {
         tasks.push(child(item.base, MUL + 1, true));
     } else {
         tasks.push(child(item.base, ATOM, true));
-        tasks.push(Task::Lit("^"));
+        tasks.push(Task::Lit(pow_op));
         tasks.push(Task::Owned(item.exp.to_string()));
     }
 }
@@ -307,6 +351,17 @@ fn push_den_item(tasks: &mut Vec<Task>, item: &DenItem) {
 fn expand_pow(ctx: &Ctx<'_>, id: ExprId, stack: &mut Vec<Task>, out: &mut String) {
     let children = ctx.arena.children_of(id);
     if view::numeric_pow_escape(ctx.arena, id) {
+        if ctx.cfg.sympy_style {
+            push_seq(
+                stack,
+                vec![
+                    child(children[0], ATOM, true),
+                    Task::Lit("**"),
+                    child(children[1], POW, true),
+                ],
+            );
+            return;
+        }
         out.push_str("pow(");
         push_seq(
             stack,
@@ -333,7 +388,7 @@ fn expand_pow(ctx: &Ctx<'_>, id: ExprId, stack: &mut Vec<Task>, out: &mut String
             tasks.push(child(base, MUL + 1, true));
         } else {
             tasks.push(child(base, ATOM, true));
-            tasks.push(Task::Lit("^"));
+            tasks.push(Task::Lit(pow_op(ctx.cfg)));
             tasks.push(Task::Owned(exp.to_string()));
         }
         push_seq(stack, tasks);
@@ -343,7 +398,7 @@ fn expand_pow(ctx: &Ctx<'_>, id: ExprId, stack: &mut Vec<Task>, out: &mut String
     // exponent parenthesized unless it is atomic or a power.
     let mut tasks = Vec::with_capacity(4);
     tasks.push(child(children[0], ATOM, true));
-    tasks.push(Task::Lit("^"));
+    tasks.push(Task::Lit(pow_op(ctx.cfg)));
     tasks.push(child(children[1], POW, true));
     push_seq(stack, tasks);
 }
@@ -363,6 +418,72 @@ fn expand_ext(ctx: &Ctx<'_>, id: ExprId, stack: &mut Vec<Task>, out: &mut String
         return;
     };
     let children = arena.children_of(id);
+    if ctx.cfg.sympy_style {
+        match ext.kind {
+            ExtKind::Integral if children.len() == 2 || children.len() == 4 => {
+                out.push_str("Integral(");
+                let mut tasks = vec![child(children[0], 0, false)];
+                if children.len() == 2 {
+                    tasks.push(Task::Lit(", "));
+                    tasks.push(child(children[1], 0, false));
+                } else {
+                    tasks.push(Task::Lit(", ("));
+                    tasks.push(child(children[1], 0, false));
+                    tasks.push(Task::Lit(", "));
+                    tasks.push(child(children[2], 0, false));
+                    tasks.push(Task::Lit(", "));
+                    tasks.push(child(children[3], 0, false));
+                    tasks.push(Task::Lit(")"));
+                }
+                tasks.push(Task::Lit(")"));
+                push_seq(stack, tasks);
+                return;
+            }
+            ExtKind::Sum | ExtKind::Product if children.len() == 4 => {
+                out.push_str(if ext.kind == ExtKind::Sum {
+                    "Sum("
+                } else {
+                    "Product("
+                });
+                push_seq(
+                    stack,
+                    vec![
+                        child(children[0], 0, false),
+                        Task::Lit(", ("),
+                        child(children[1], 0, false),
+                        Task::Lit(", "),
+                        child(children[2], 0, false),
+                        Task::Lit(", "),
+                        child(children[3], 0, false),
+                        Task::Lit("))"),
+                    ],
+                );
+                return;
+            }
+            ExtKind::Limit if children.len() == 3 => {
+                out.push_str("Limit(");
+                push_seq(
+                    stack,
+                    vec![
+                        child(children[0], 0, false),
+                        Task::Lit(", "),
+                        child(children[1], 0, false),
+                        Task::Lit(", "),
+                        child(children[2], 0, false),
+                        Task::Lit(", dir='"),
+                        Task::Lit(match ext.sub {
+                            1 => "+",
+                            2 => "-",
+                            _ => "+-",
+                        }),
+                        Task::Lit("')"),
+                    ],
+                );
+                return;
+            }
+            _ => {}
+        }
+    }
     match ext.kind {
         ExtKind::Const => {
             if children.is_empty() && ext.aux_lo == 0 && ext.aux_hi == 0 {
@@ -583,6 +704,23 @@ fn expand_ext(ctx: &Ctx<'_>, id: ExprId, stack: &mut Vec<Task>, out: &mut String
             write_generic(ext, children, stack, out);
         }
         ExtKind::RootOf => {
+            // Modern `RootOf(poly, var, index)` encoding: children `[poly,var]`
+            // with the index in the auxiliary field.
+            if ext.sub == 1 && children.len() == 2 {
+                out.push_str("RootOf(");
+                push_seq(
+                    stack,
+                    vec![
+                        child(children[0], 0, false),
+                        Task::Lit(", "),
+                        child(children[1], 0, false),
+                        Task::Lit(", "),
+                        Task::Owned(ext.aux_u64().to_string()),
+                        Task::Lit(")"),
+                    ],
+                );
+                return;
+            }
             if ext.sub == 0 && ext.aux_lo == 0 && ext.aux_hi == 0 && children.len() == 2 {
                 out.push_str("RootOf(");
                 push_seq(

@@ -129,8 +129,11 @@ fn build_js_kernel(program: &FlatProgram, mode: WasmKernelMode, n_pts: usize) ->
     if n_pts < 64 {
         return None;
     }
-    let prefer_simd = cfg!(target_feature = "simd128");
-    for simd in [prefer_simd, false] {
+    // The kernel is compiled by the host JS engine at runtime, so its SIMD
+    // support is independent of how this artifact was built. Try the `f64x2`
+    // kernel first (including from the baseline artifact) and fall back to the
+    // scalar kernel if `WebAssembly.Module` rejects it.
+    for simd in [true, false] {
         let emitted = match emit_wasm_module(
             program,
             WasmEmitConfig {

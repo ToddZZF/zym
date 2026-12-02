@@ -51,6 +51,29 @@ pub fn format_latex_with_config(arena: &Arena, id: ExprId, cfg: &FormatConfig) -
 
 /// Appends the LaTeX form of `id` to `out` (the buffer is not cleared).
 pub fn format_latex_into(arena: &Arena, id: ExprId, cfg: &FormatConfig, out: &mut String) {
+    format_latex_with_hook(arena, id, cfg, out, &mut |_, _| false);
+}
+
+/// [`format_latex_into`] with a pre-order replacement hook.
+///
+/// Before a node is rendered the hook receives `(id, out)`. Returning `true`
+/// means the hook wrote the replacement text itself and the node's normal
+/// rendering is skipped; returning `false` continues normally. A caller can
+/// wrap a targeted subexpression by writing a prefix, rendering
+/// [`format_latex`] for that id, and writing the suffix, then returning
+/// `true` — no need to reimplement the printer.
+///
+/// `format_latex_into` delegates with a zero-sized no-op closure, so LLVM
+/// monomorphizes the hook away (0 runtime overhead, 0 Wasm code bloat).
+pub fn format_latex_with_hook<F>(
+    arena: &Arena,
+    id: ExprId,
+    cfg: &FormatConfig,
+    out: &mut String,
+    hook: &mut F,
+) where
+    F: FnMut(ExprId, &mut String) -> bool,
+{
     let ctx = Ctx { arena, cfg };
     let mut stack: Vec<Task> = Vec::with_capacity(32);
     let mut scratch: Vec<Task> = Vec::with_capacity(32);
@@ -70,6 +93,9 @@ pub fn format_latex_into(arena: &Arena, id: ExprId, cfg: &FormatConfig, out: &mu
                 prec,
                 sens,
             } => {
+                if hook(id, out) {
+                    continue;
+                }
                 let show_neg = view::leading_neg(arena, id) && !abs;
                 let wrap = prec_of(&ctx, id) < prec || (sens && show_neg);
                 if wrap {
@@ -213,8 +239,72 @@ fn write_text_escaped(out: &mut String, text: &str) {
     }
 }
 
+/// Render a symbol base the way SymPy does: Greek commands, bare
+/// multi-letter ASCII identifiers (no `\mathit{...}`), else `\text{...}`.
+fn sympy_simple_name(name: &str, out: &mut String) -> bool {
+    if is_greek(name) {
+        out.push('\\');
+        out.push_str(name);
+        return true;
+    }
+    if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphabetic()) {
+        out.push_str(name);
+        return true;
+    }
+    if let Some(first) = name.chars().next() {
+        if first.is_ascii_alphabetic() && name.chars().all(|c| c.is_ascii_alphanumeric()) {
+            out.push_str(name);
+            return true;
+        }
+    }
+    false
+}
+
+fn write_sympy_symbol(name: &str, out: &mut String) {
+    if let Some((base, sub)) = split_subscript(name) {
+        let mut rendered = String::new();
+        if sympy_simple_name(base, &mut rendered) {
+            out.push_str(&rendered);
+            out.push_str("_{");
+            out.push_str(sub);
+            out.push('}');
+            return;
+        }
+    }
+    // Trailing digits: `C1` -> `C_{1}`, `Vout1` -> `Vout_{1}`.
+    let digit_start = name
+        .char_indices()
+        .rev()
+        .take_while(|(_, ch)| ch.is_ascii_digit())
+        .last()
+        .map(|(i, _)| i);
+    if let Some(start) = digit_start {
+        let (base, digits) = name.split_at(start);
+        let mut rendered = String::new();
+        if !base.is_empty() && sympy_simple_name(base, &mut rendered) {
+            out.push_str(&rendered);
+            out.push_str("_{");
+            out.push_str(digits);
+            out.push('}');
+            return;
+        }
+    }
+    let mut rendered = String::new();
+    if sympy_simple_name(name, &mut rendered) {
+        out.push_str(&rendered);
+        return;
+    }
+    out.push_str("\\text{");
+    write_text_escaped(out, name);
+    out.push('}');
+}
+
 fn write_symbol(ctx: &Ctx<'_>, id: ExprId, out: &mut String) {
     let name = view::sym_name(ctx.arena, id);
+    if ctx.cfg.sympy_latex {
+        write_sympy_symbol(name, out);
+        return;
+    }
     if let Some((base, sub)) = split_subscript(name) {
         let mut rendered = String::new();
         if simple_name(ctx, base, &mut rendered) {
@@ -722,6 +812,21 @@ fn expand_ext(ctx: &Ctx<'_>, id: ExprId, stack: &mut Vec<Task>, out: &mut String
             write_generic(ext, children, stack, out);
         }
         ExtKind::RootOf => {
+            if ext.sub == 1 && children.len() == 2 {
+                out.push_str("\\operatorname{RootOf}\\left(");
+                push_seq(
+                    stack,
+                    vec![
+                        child(children[0], 0, false),
+                        Task::Lit(", "),
+                        child(children[1], 0, false),
+                        Task::Lit(", "),
+                        Task::Owned(ext.aux_u64().to_string()),
+                        Task::Lit("\\right)"),
+                    ],
+                );
+                return;
+            }
             if ext.sub == 0 && ext.aux_lo == 0 && ext.aux_hi == 0 && children.len() == 2 {
                 push_opname_args(stack, "RootOf", children, out);
                 return;

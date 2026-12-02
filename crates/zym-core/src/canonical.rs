@@ -2170,6 +2170,96 @@ impl Arena {
     }
 
     // ------------------------------------------------------------------
+    // RootOf
+    // ------------------------------------------------------------------
+
+    /// Canonical `RootOf(poly, var, index)` node.
+    ///
+    /// The modern encoding stores the children as `[poly, var]` and puts the
+    /// (deterministic, `canonical_root_order`) root index in the extension
+    /// node's 64-bit auxiliary field. `sub == 1` marks this layout, leaving
+    /// the legacy two-child `[poly, index]` encoding from older `zym-poly`
+    /// callers readable through [`Arena::root_of_parts`].
+    pub fn root_of(&self, kind: RegionKind, poly: ExprId, var: ExprId, index: usize) -> ExprId {
+        self.intern_ext(
+            kind,
+            ExtNode::with_aux_u64(ExtKind::RootOf, 1, index as u64),
+            &[poly, var],
+        )
+    }
+
+    /// Decodes a `RootOf` node into `(poly, var, index)`.
+    ///
+    /// Accepts the modern `[poly, var]` + `aux` layout, the legacy
+    /// `[poly, index]` layout (with the variable inferred when the
+    /// polynomial has exactly one free symbol) and an explicit three-child
+    /// `[poly, var, index]` form.
+    pub fn root_of_parts(&self, id: ExprId) -> Option<(ExprId, ExprId, usize)> {
+        let ext = self.ext_of(id)?;
+        if ext.kind != ExtKind::RootOf {
+            return None;
+        }
+        let children = self.children_of(id);
+        if ext.sub == 1 && children.len() == 2 {
+            return Some((children[0], children[1], ext.aux_u64() as usize));
+        }
+        if children.len() == 3 {
+            let index = self.integer_index(children[2])?;
+            return Some((children[0], children[1], index));
+        }
+        if children.len() == 2 {
+            let index = self.integer_index(children[1])?;
+            let var = self.unique_symbol_expr(children[0])?;
+            return Some((children[0], var, index));
+        }
+        None
+    }
+
+    /// Non-negative integer leaf value as `usize`.
+    pub(crate) fn integer_index(&self, id: ExprId) -> Option<usize> {
+        let coeff = self.coeff_of(id)?;
+        let kind = if id.is_scratch() {
+            RegionKind::Scratch
+        } else {
+            RegionKind::Base
+        };
+        let value = self.coeff_to_i64(kind, coeff)?;
+        usize::try_from(value).ok()
+    }
+
+    /// The unique free symbol of `expr` re-interned as a symbol node.
+    ///
+    /// Returns `None` when the subtree contains zero or two-or-more distinct
+    /// symbols. Used only by the legacy `RootOf` decoder.
+    fn unique_symbol_expr(&self, expr: ExprId) -> Option<ExprId> {
+        let mut seen: hashbrown::hash_set::HashSet<ExprId> = hashbrown::hash_set::HashSet::new();
+        let mut stack = vec![expr];
+        let mut found: Option<SymbolId> = None;
+        while let Some(cur) = stack.pop() {
+            if !seen.insert(cur) {
+                continue;
+            }
+            let node = self.node(cur);
+            if node.op() == Op::Sym {
+                let sym = SymbolId(node.payload);
+                match found {
+                    None => found = Some(sym),
+                    Some(have) if have.0 == sym.0 => {}
+                    Some(_) => return None,
+                }
+            }
+            stack.extend_from_slice(self.children_of(cur));
+        }
+        let sym = found?;
+        let kind = if expr.is_scratch() {
+            RegionKind::Scratch
+        } else {
+            RegionKind::Base
+        };
+        Some(self.intern_sym(kind, sym))
+    }
+
+    // ------------------------------------------------------------------
     // Relations and sets
     // ------------------------------------------------------------------
 

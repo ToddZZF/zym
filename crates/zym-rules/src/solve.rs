@@ -24,14 +24,15 @@ use zym_factor::factor_univariate_z;
 use zym_poly::mpoly::MPoly;
 use zym_poly::roots::{
     canonical_root_order, closed_form_roots, dense_coeffs_in, isolate_real_roots, numerical_roots,
-    root_of_node,
+    root_of_node_with_var,
 };
 use zym_poly::Ordering;
 
 use crate::ac_matcher::{expr_eq, free_of};
-use crate::algebra::{cancel, expand};
+use crate::algebra::{cancel, expand, rat_normal};
 use crate::diff::{depends_on, diff, subs};
 use crate::engine::{expr_rational, is_closed, simplify_fast};
+use crate::trig::trigsimp::simplify;
 
 const MAX_SOLVE_DEPTH: u8 = 8;
 
@@ -392,7 +393,7 @@ fn root_of_exprs(arena: &Arena, f: &MPoly, x_expr: ExprId) -> Vec<ExprId> {
     let order = canonical_root_order(&numeric);
     let mut out = Vec::with_capacity(order.len());
     for (rank, _) in order.iter().enumerate() {
-        out.push(root_of_node(arena, poly_expr, rank as u32));
+        out.push(root_of_node_with_var(arena, poly_expr, x_expr, rank as u32));
     }
     out
 }
@@ -895,23 +896,44 @@ fn det_expr(arena: &Arena, m: &[Vec<ExprId>]) -> ExprId {
 
 fn solve_square_symbolic(arena: &Arena, a: &[Vec<ExprId>], b: &[ExprId]) -> Option<Vec<ExprId>> {
     let n = a.len();
-    if n > 3 || a.iter().any(|r| r.len() != n) || b.len() != n {
+    if a.iter().any(|r| r.len() != n) || b.len() != n {
         return None;
     }
-    let det = det_expr(arena, a);
-    if det == ExprId::ZERO {
-        return None;
-    }
-    let mut out = Vec::with_capacity(n);
-    for col in 0..n {
-        let mut m = a.to_vec();
-        for (i, row) in m.iter_mut().enumerate() {
-            row[col] = b[i];
+    // Small systems keep the Cramer form: it produces the compact rational
+    // expressions the rest of the engine already canonicalises best.
+    if n <= 3 {
+        let det = det_expr(arena, a);
+        if det == ExprId::ZERO {
+            return None;
         }
-        let num = det_expr(arena, &m);
-        out.push(mk_div(arena, num, det));
+        let mut out = Vec::with_capacity(n);
+        for col in 0..n {
+            let mut m = a.to_vec();
+            for (i, row) in m.iter_mut().enumerate() {
+                row[col] = b[i];
+            }
+            let num = det_expr(arena, &m);
+            out.push(mk_div(arena, num, det));
+        }
+        return Some(out);
     }
-    Some(out)
+    // Arbitrary dimension: hand the symbolic system to the sparse
+    // Markowitz + fraction-free Bareiss solver in `zym-linalg` (the same
+    // engine the circuit MNA path uses).
+    #[cfg(feature = "linalg")]
+    {
+        let mut entries = Vec::with_capacity(n * n);
+        for row in a {
+            entries.extend_from_slice(row);
+        }
+        let matrix = zym_linalg::SymMatrix::new(n, n, entries);
+        return zym_linalg::sym_solve(arena, &matrix, b);
+    }
+    #[cfg(not(feature = "linalg"))]
+    {
+        let _ = (a, b);
+        None
+    }
 }
 
 fn solve_square_numeric(arena: &Arena, a: &[Vec<ExprId>], b: &[ExprId]) -> Option<Vec<ExprId>> {
@@ -1064,6 +1086,217 @@ pub fn solve_linear_system(
 /// Whether `expr` is free of every variable in `vars`.
 pub fn free_of_all(arena: &Arena, expr: ExprId, vars: &[SymbolId]) -> bool {
     vars.iter().all(|&s| free_of(arena, expr, s))
+}
+
+// ----------------------------------------------------------------------
+// Parametric triangular systems
+// ----------------------------------------------------------------------
+
+const MAX_PARAM_DEPTH: usize = 32;
+
+fn param_is_zero(arena: &Arena, expr: ExprId, zeros: &[(SymbolId, ExprId)]) -> bool {
+    let value = if zeros.is_empty() {
+        expr
+    } else {
+        subs(arena, expr, zeros)
+    };
+    if value == ExprId::ZERO {
+        return true;
+    }
+    let simplified = simplify(arena, value);
+    if simplified == ExprId::ZERO {
+        return true;
+    }
+    rat_normal(arena, simplified) == ExprId::ZERO
+}
+
+/// Alias for [`solve_system_parametric`] using the triangular-solver name.
+pub fn solve_triangular_system(
+    arena: &Arena,
+    eqs: &[ExprId],
+    vars: &[SymbolId],
+) -> Option<Vec<Vec<(SymbolId, ExprId)>>> {
+    solve_system_parametric(arena, eqs, vars)
+}
+
+/// Solves a possibly-parametric system by triangular elimination.
+///
+/// It repeatedly
+///
+/// 1. detects an equation that is affine in one remaining unknown
+///    (`coeff * v + constant` with `coeff` free of every remaining unknown),
+///    solves it and substitutes the result into every other equation;
+/// 2. otherwise tries an exact linear solve over the remaining unknowns
+///    (sparse Markowitz/Bareiss);
+/// 3. otherwise solves a univariate polynomial equation in one remaining
+///    unknown, branching over its roots (`RootOf` above degree 4).
+///
+/// This handles MOSFET/JFET-style operating-point systems over `Q(params)`
+/// without invoking a Gröbner basis over all free parameters. `None` means the
+/// router could not establish a solution; `Some(vec![])` means the system is
+/// inconsistent.
+pub fn solve_system_parametric(
+    arena: &Arena,
+    eqs: &[ExprId],
+    vars: &[SymbolId],
+) -> Option<Vec<Vec<(SymbolId, ExprId)>>> {
+    let mut equations: Vec<ExprId> = Vec::with_capacity(eqs.len());
+    for &eq in eqs {
+        let simplified = simplify(arena, eq);
+        if simplified != ExprId::ZERO {
+            equations.push(simplified);
+        }
+    }
+    solve_param_rec(arena, equations, vars.to_vec(), Vec::new(), 0)
+}
+
+fn solve_param_rec(
+    arena: &Arena,
+    equations: Vec<ExprId>,
+    remaining: Vec<SymbolId>,
+    assignment: Vec<(SymbolId, ExprId)>,
+    depth: usize,
+) -> Option<Vec<Vec<(SymbolId, ExprId)>>> {
+    if depth > MAX_PARAM_DEPTH {
+        return None;
+    }
+    // Equations independent of every remaining unknown must vanish.
+    for &eq in &equations {
+        if free_of_all(arena, eq, &remaining) && simplify(arena, eq) != ExprId::ZERO {
+            return Some(Vec::new());
+        }
+    }
+    if remaining.is_empty() {
+        return Some(vec![assignment]);
+    }
+
+    // 1. Affine elimination of a single unknown.
+    for (vi, &var) in remaining.iter().enumerate() {
+        let var_expr = arena.intern_sym(base_region(), var);
+        for &eq in &equations {
+            if !depends_on(arena, eq, var) {
+                continue;
+            }
+            let derivative = diff(arena, eq, var);
+            let coeff = subs(arena, derivative, &[(var, ExprId::ZERO)]);
+            if coeff == ExprId::ZERO || remaining.iter().any(|&s| depends_on(arena, coeff, s)) {
+                continue;
+            }
+            let constant = subs(arena, eq, &[(var, ExprId::ZERO)]);
+            // The derivative being free of the unknowns is necessary but not
+            // sufficient: `k*(v - Vth)^2` has a constant derivative sign but
+            // is quadratic. Rebuild and compare exactly.
+            let linear = simplify(
+                arena,
+                mk_add(arena, &[mk_mul(arena, &[coeff, var_expr]), constant]),
+            );
+            if linear != eq {
+                continue;
+            }
+            let solution = simplify(arena, mk_div(arena, mk_neg(arena, constant), coeff));
+            let mut next_eqs = Vec::with_capacity(equations.len() - 1);
+            let mut inconsistent = false;
+            for &other in &equations {
+                if other == eq {
+                    continue;
+                }
+                let replaced = simplify(arena, subs(arena, other, &[(var, solution)]));
+                if replaced == ExprId::ZERO {
+                    continue;
+                }
+                if free_of_all(arena, replaced, &remaining) {
+                    // A nonzero parameter-independent residual is a contradiction.
+                    inconsistent = true;
+                    break;
+                }
+                next_eqs.push(replaced);
+            }
+            if inconsistent {
+                return Some(Vec::new());
+            }
+            let mut next_remaining = remaining.clone();
+            next_remaining.remove(vi);
+            let mut next_assignment = assignment.clone();
+            next_assignment.push((var, solution));
+            return solve_param_rec(arena, next_eqs, next_remaining, next_assignment, depth + 1);
+        }
+    }
+
+    // 2. A purely linear subset over the remaining unknowns.
+    if let Some(values) = solve_linear_system(arena, &equations, &remaining) {
+        let pairs: Vec<(SymbolId, ExprId)> = remaining
+            .iter()
+            .copied()
+            .zip(values.iter().copied())
+            .collect();
+        let mut complete = assignment.clone();
+        complete.extend(pairs.iter().copied());
+        let zeros = pairs;
+        if equations.iter().all(|&eq| param_is_zero(arena, eq, &zeros)) {
+            return Some(vec![complete]);
+        }
+    }
+
+    // 3. A univariate equation in one remaining unknown: branch over roots.
+    for (vi, &var) in remaining.iter().enumerate() {
+        let univariate: Vec<ExprId> = equations
+            .iter()
+            .copied()
+            .filter(|&eq| {
+                depends_on(arena, eq, var)
+                    && remaining
+                        .iter()
+                        .all(|&other| other == var || !depends_on(arena, eq, other))
+            })
+            .collect();
+        if univariate.is_empty() {
+            continue;
+        }
+        let roots = solve_expr(arena, univariate[0], var);
+        let mut results: Vec<Vec<(SymbolId, ExprId)>> = Vec::new();
+        let mut feasible = false;
+        for root in roots {
+            if !univariate[1..]
+                .iter()
+                .all(|&other| param_is_zero(arena, subs(arena, other, &[(var, root)]), &[]))
+            {
+                continue;
+            }
+            feasible = true;
+            let mut next_eqs = Vec::with_capacity(equations.len() - 1);
+            let mut inconsistent = false;
+            for &other in &equations {
+                if other == univariate[0] {
+                    continue;
+                }
+                let replaced = simplify(arena, subs(arena, other, &[(var, root)]));
+                if replaced == ExprId::ZERO {
+                    continue;
+                }
+                if free_of_all(arena, replaced, &remaining) {
+                    inconsistent = true;
+                    break;
+                }
+                next_eqs.push(replaced);
+            }
+            if inconsistent {
+                continue;
+            }
+            let mut next_remaining = remaining.clone();
+            next_remaining.remove(vi);
+            let mut next_assignment = assignment.clone();
+            next_assignment.push((var, root));
+            match solve_param_rec(arena, next_eqs, next_remaining, next_assignment, depth + 1) {
+                Some(mut solutions) => results.append(&mut solutions),
+                None => return None,
+            }
+        }
+        if feasible {
+            return Some(results);
+        }
+        return Some(Vec::new());
+    }
+    None
 }
 
 #[cfg(test)]
@@ -2162,7 +2395,7 @@ fn push_rootof_reals(
         let tol = 1e-7 * z[0].abs().max(1.0);
         if z[1].abs() <= tol {
             out.push(GeneralRoot {
-                expr: root_of_node(arena, poly_expr, rank as u32),
+                expr: root_of_node_with_var(arena, poly_expr, var_expr, rank as u32),
                 value: z[0],
                 flips,
             });

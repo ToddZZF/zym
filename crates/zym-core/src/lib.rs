@@ -43,9 +43,10 @@ pub use coeff::Coeff8;
 pub use intern::{Shard, ShardedIndex, Slot8};
 pub use mp::{
     asin as bf_asin, atan as bf_atan, atan2 as bf_atan2, cos as bf_cos, cosh as bf_cosh,
-    cot as bf_cot, csc as bf_csc, dps_to_prec, euler_e, evalf_mp, exp as bf_exp, ln as bf_ln, ln2,
-    pi, prec_to_dps, sec as bf_sec, sin as bf_sin, sin_cos as bf_sin_cos, sinh as bf_sinh,
-    tan as bf_tan, tanh as bf_tanh, BigComplex, BigFloat, BigFloatVal, MpError,
+    cot as bf_cot, csc as bf_csc, dps_to_prec, euler_e, evalf_mp, evalf_mp_with_root_eval,
+    exp as bf_exp, ln as bf_ln, ln2, pi, prec_to_dps, sec as bf_sec, sin as bf_sin,
+    sin_cos as bf_sin_cos, sinh as bf_sinh, tan as bf_tan, tanh as bf_tanh, BigComplex, BigFloat,
+    BigFloatVal, MpError,
 };
 pub use node::{
     ConstId, ExprId, ExtKind, ExtNode, FeatFlags, FunKind, LogicOp, Node8, NodeFlags, NodeMeta, Op,

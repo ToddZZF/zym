@@ -20,7 +20,7 @@ use pyo3::types::{
     PyAny, PyBool, PyComplex, PyComplexMethods, PyDict, PyFloat, PyInt, PyString, PyTuple,
 };
 use zym_core::{
-    Arena, BigVal, Coeff8, ConstId, ExprId, ExtKind, FunKind, Op, RegionKind, SymbolId,
+    Arena, BigVal, Coeff8, ConstId, ExprId, ExtKind, FunKind, Op, RegionKind, RelOp, SymbolId,
 };
 
 use crate::context::{Context, CtxState};
@@ -102,37 +102,6 @@ impl PyExpr {
         foreign_sympy_id(py, &self.ctx, other)
     }
 
-    /// Numeric value of the right-hand operand, coercing numbers and SymPy.
-    fn other_numeric(
-        &self,
-        py: Python<'_>,
-        other: &Bound<'_, PyAny>,
-    ) -> PyResult<Option<(f64, f64)>> {
-        if let Ok(expr) = other.cast::<PyExpr>() {
-            let expr = expr.get();
-            if !Arc::ptr_eq(&self.ctx, &expr.ctx) {
-                return Err(value(
-                    "cannot compare expressions from different zym.Context instances",
-                ));
-            }
-            return Self::numeric_pair(&expr.ctx, expr.id);
-        }
-        if let Ok(pending) = prepare(&self.ctx, other) {
-            let id = {
-                let arena = self.ctx.read()?;
-                match pending.mount(&arena) {
-                    Ok(id) => id,
-                    Err(_) => return Ok(None),
-                }
-            };
-            return Self::numeric_pair(&self.ctx, id);
-        }
-        if let Some(id) = foreign_sympy_id(py, &self.ctx, other)? {
-            return Self::numeric_pair(&self.ctx, id);
-        }
-        Ok(None)
-    }
-
     fn compare_numeric(
         &self,
         py: Python<'_>,
@@ -141,50 +110,67 @@ impl PyExpr {
     ) -> PyResult<Py<PyAny>> {
         // Exact arbitrary-precision comparison first: a BigFloat magnitude
         // such as `1e-616` must not underflow through binary64 before `<= 0`.
-        if let Some(rhs_id) = self.other_id(py, other)? {
-            if let (Some(left), Some(right)) = (
-                Self::exact_bigfloat(&self.ctx, self.id),
-                Self::exact_bigfloat(&self.ctx, rhs_id),
-            ) {
-                let ordering = if left.is_nan() || right.is_nan() {
-                    None
-                } else {
-                    Some(left.cmp(&right))
-                };
-                let result = match ordering {
-                    None => matches!(op, CompareOp::Ne),
-                    Some(ordering) => match op {
-                        CompareOp::Lt => ordering.is_lt(),
-                        CompareOp::Le => ordering.is_le(),
-                        CompareOp::Gt => ordering.is_gt(),
-                        CompareOp::Ge => ordering.is_ge(),
-                        CompareOp::Eq => ordering.is_eq(),
-                        CompareOp::Ne => ordering.is_ne(),
-                    },
-                };
-                return Ok(PyBool::new(py, result).to_owned().into_any().unbind());
+        let Some(rhs_id) = self.other_id(py, other)? else {
+            return Ok(py.NotImplemented());
+        };
+        if let (Some(left), Some(right)) = (
+            Self::exact_bigfloat(&self.ctx, self.id),
+            Self::exact_bigfloat(&self.ctx, rhs_id),
+        ) {
+            let ordering = if left.is_nan() || right.is_nan() {
+                None
+            } else {
+                Some(left.cmp(&right))
+            };
+            let result = match ordering {
+                None => matches!(op, CompareOp::Ne),
+                Some(ordering) => match op {
+                    CompareOp::Lt => ordering.is_lt(),
+                    CompareOp::Le => ordering.is_le(),
+                    CompareOp::Gt => ordering.is_gt(),
+                    CompareOp::Ge => ordering.is_ge(),
+                    CompareOp::Eq => ordering.is_eq(),
+                    CompareOp::Ne => ordering.is_ne(),
+                },
+            };
+            return Ok(PyBool::new(py, result).to_owned().into_any().unbind());
+        }
+        let left_numeric = Self::numeric_pair(&self.ctx, self.id)?;
+        let right_numeric = Self::numeric_pair(&self.ctx, rhs_id)?;
+        if let (Some((left_re, left_im)), Some((right_re, right_im))) =
+            (left_numeric, right_numeric)
+        {
+            if left_im != 0.0 || right_im != 0.0 {
+                return Err(type_err(
+                    "ordering comparisons require real numeric expressions",
+                ));
             }
+            let result = match op {
+                CompareOp::Lt => left_re < right_re,
+                CompareOp::Le => left_re <= right_re,
+                CompareOp::Gt => left_re > right_re,
+                CompareOp::Ge => left_re >= right_re,
+                CompareOp::Eq => left_re == right_re,
+                CompareOp::Ne => left_re != right_re,
+            };
+            return Ok(PyBool::new(py, result).to_owned().into_any().unbind());
         }
-        let Some((left_re, left_im)) = Self::numeric_pair(&self.ctx, self.id)? else {
-            return Ok(py.NotImplemented());
+        // A symbolic (or not-yet-decidable) comparison becomes a genuine
+        // `ExtKind::Relation` expression instead of raising `TypeError`.
+        let rel = match op {
+            CompareOp::Lt => RelOp::Lt,
+            CompareOp::Le => RelOp::Le,
+            CompareOp::Gt => RelOp::Gt,
+            CompareOp::Ge => RelOp::Ge,
+            CompareOp::Eq => RelOp::Eq,
+            CompareOp::Ne => RelOp::Ne,
         };
-        let Some((right_re, right_im)) = self.other_numeric(py, other)? else {
-            return Ok(py.NotImplemented());
-        };
-        if left_im != 0.0 || right_im != 0.0 {
-            return Err(type_err(
-                "ordering comparisons require real numeric expressions",
-            ));
-        }
-        let result = match op {
-            CompareOp::Lt => left_re < right_re,
-            CompareOp::Le => left_re <= right_re,
-            CompareOp::Gt => left_re > right_re,
-            CompareOp::Ge => left_re >= right_re,
-            CompareOp::Eq => left_re == right_re,
-            CompareOp::Ne => left_re != right_re,
-        };
-        Ok(PyBool::new(py, result).to_owned().into_any().unbind())
+        let arena = self.ctx.read()?;
+        let id = arena.relation(RegionKind::Base, rel, self.id, rhs_id);
+        drop(arena);
+        Ok(Bound::new(py, PyExpr::new(Arc::clone(&self.ctx), id))?
+            .into_any()
+            .unbind())
     }
 }
 
@@ -388,53 +374,25 @@ pub(crate) fn expr_symbol(arena: &Arena, id: ExprId) -> PyResult<SymbolId> {
 
 /// `a / b` in canonical form (`a * b^-1`).
 fn div_expr(arena: &Arena, a: ExprId, b: ExprId) -> ExprId {
+    // SymPy distinguishes `0/0 = nan` from `c/0 = zoo`; the core canonical
+    // form maps both to NaN, so the Python surface fixes the non-zero case.
+    if arena.op(b) == Op::Zero {
+        return if arena.op(a) == Op::Zero {
+            arena.nan()
+        } else {
+            arena.zoo()
+        };
+    }
     let inv = arena.pow(RegionKind::Base, b, arena.int(RegionKind::Base, -1));
     arena.mul(RegionKind::Base, &[a, inv])
 }
 
 /// Exact structural replacement over a DAG, applied bottom-up once per node.
+///
+/// Thin wrapper over the shared `zym-rules` engine helper so Rust, Python and
+/// Wasm all run the same traversal.
 pub(crate) fn xreplace_dag(arena: &Arena, root: ExprId, pairs: &[(ExprId, ExprId)]) -> ExprId {
-    let mut map: std::collections::HashMap<ExprId, ExprId> = std::collections::HashMap::new();
-    for &(from, to) in pairs {
-        map.insert(from, to);
-    }
-    let mut memo: std::collections::HashMap<ExprId, ExprId> = std::collections::HashMap::new();
-    let mut stack: Vec<(ExprId, usize)> = vec![(root, 0)];
-    while let Some(&(id, next)) = stack.last() {
-        if let Some(&replacement) = map.get(&id) {
-            memo.insert(id, replacement);
-            stack.pop();
-            continue;
-        }
-        let children = arena.children_of(id);
-        if next < children.len() {
-            let child = children[next];
-            stack.last_mut().expect("non-empty").1 += 1;
-            if child != id && !memo.contains_key(&child) {
-                stack.push((child, 0));
-            }
-            continue;
-        }
-        stack.pop();
-        if arena.node(id).is_leaf() {
-            memo.insert(id, id);
-            continue;
-        }
-        let mut changed = false;
-        let mut updated = Vec::with_capacity(children.len());
-        for &child in children {
-            let replacement = memo.get(&child).copied().unwrap_or(child);
-            changed |= replacement != child;
-            updated.push(replacement);
-        }
-        let out = if changed {
-            zym_rules::rebuild_node(arena, RegionKind::Base, id, &updated)
-        } else {
-            id
-        };
-        memo.insert(id, out);
-    }
-    memo.get(&root).copied().unwrap_or(root)
+    zym_rules::xreplace(arena, RegionKind::Base, root, pairs)
 }
 
 /// Node-kind test used by `Expr.has(TypeName)`.
@@ -458,6 +416,17 @@ fn node_matches_kind(arena: &Arena, id: ExprId, kind: &str) -> bool {
                     .unwrap_or(false)
         }
         "Function" => arena.op(id) == Op::Fun,
+        "Relation" => arena
+            .ext_of(id)
+            .map(|ext| ext.kind == ExtKind::Relation)
+            .unwrap_or(false),
+        "Eq" | "Ne" | "Lt" | "Le" | "Gt" | "Ge" => arena
+            .ext_of(id)
+            .map(|ext| {
+                ext.kind == ExtKind::Relation
+                    && RelOp::from_u16(ext.sub) == Some(relation_kind(kind))
+            })
+            .unwrap_or(false),
         "Limit" | "Integral" | "Sum" | "Product" | "Order" => arena
             .ext_of(id)
             .map(|ext| {
@@ -475,6 +444,17 @@ fn node_matches_kind(arena: &Arena, id: ExprId, kind: &str) -> bool {
             .fun_kind(id)
             .map(|k| fun_kind_name(k) == name)
             .unwrap_or(false),
+    }
+}
+
+fn relation_kind(name: &str) -> RelOp {
+    match name {
+        "Ne" => RelOp::Ne,
+        "Lt" => RelOp::Lt,
+        "Le" => RelOp::Le,
+        "Gt" => RelOp::Gt,
+        "Ge" => RelOp::Ge,
+        _ => RelOp::Eq,
     }
 }
 
@@ -496,11 +476,11 @@ fn infer_real(arena: &Arena, id: ExprId) -> Option<bool> {
             | zym_core::ConstId::Catalan
             | zym_core::ConstId::GoldenRatio,
         ) => Some(true),
+        Some(zym_core::ConstId::NaN) => None,
         Some(
             zym_core::ConstId::I
             | zym_core::ConstId::Infinity
             | zym_core::ConstId::NegInfinity
-            | zym_core::ConstId::NaN
             | zym_core::ConstId::Zoo,
         ) => Some(false),
         None => match arena.op(id) {
@@ -623,12 +603,239 @@ fn exprs_equal(arena: &Arena, a: ExprId, b: ExprId) -> bool {
     }
 }
 
+/// SymPy's sign predicates for the non-finite / non-real constants.
+///
+/// `I`, `oo`, `-oo` and `zoo` answer `False` for every sign predicate;
+/// `nan` answers `None`. `None` here means "use the normal engine path".
+fn sympy_special_sign(arena: &Arena, id: ExprId) -> Option<Option<bool>> {
+    match arena.const_id(id) {
+        Some(zym_core::ConstId::NaN) => Some(None),
+        Some(
+            zym_core::ConstId::I
+            | zym_core::ConstId::Infinity
+            | zym_core::ConstId::NegInfinity
+            | zym_core::ConstId::Zoo,
+        ) => Some(Some(false)),
+        _ => None,
+    }
+}
+
 fn tri_pred(arena: &Arena, id: ExprId, pred: zym_core::Predicate) -> Option<bool> {
     match arena.ask(id, pred) {
         zym_core::Tri::True => Some(true),
         zym_core::Tri::False => Some(false),
         zym_core::Tri::Unknown => None,
     }
+}
+
+/// Free symbols with SymPy's binding rules.
+///
+/// `Sum` / `Product` / `Limit` exclude their bound variable; `Integral`
+/// deliberately keeps it (SymPy 1.14 `Integral(x, x).free_symbols == {x}`).
+fn scoped_free_symbols(arena: &Arena, root: ExprId) -> Vec<SymbolId> {
+    fn bound_key(bound: &[SymbolId]) -> u64 {
+        let mut ids: Vec<u32> = bound.iter().map(|s| s.0).collect();
+        ids.sort_unstable();
+        ids.iter().fold(0xcbf29ce484222325u64, |h, &v| {
+            (h ^ u64::from(v)).wrapping_mul(0x100000001b3)
+        })
+    }
+    fn walk(
+        arena: &Arena,
+        id: ExprId,
+        bound: &mut Vec<SymbolId>,
+        memo: &mut std::collections::HashMap<(ExprId, u64), Vec<SymbolId>>,
+    ) -> Vec<SymbolId> {
+        let key = (id, bound_key(bound));
+        if let Some(hit) = memo.get(&key) {
+            return hit.clone();
+        }
+        let mut out: Vec<SymbolId> = Vec::new();
+        fn push(bound: &[SymbolId], out: &mut Vec<SymbolId>, sym: SymbolId) {
+            if !bound.contains(&sym) && !out.contains(&sym) {
+                out.push(sym);
+            }
+        }
+        let node = arena.node(id);
+        match node.op() {
+            Op::Sym => push(bound, &mut out, SymbolId(node.payload)),
+            Op::Ext => match arena.ext_of(id).map(|e| e.kind) {
+                Some(ExtKind::Sum | ExtKind::Product) => {
+                    let ch = arena.children_of(id);
+                    if ch.len() == 4 {
+                        let var = SymbolId(arena.node(ch[1]).payload);
+                        bound.push(var);
+                        for ns in walk(arena, ch[0], bound, memo) {
+                            push(bound, &mut out, ns);
+                        }
+                        bound.pop();
+                        for &side in &ch[2..] {
+                            for ns in walk(arena, side, bound, memo) {
+                                push(bound, &mut out, ns);
+                            }
+                        }
+                    }
+                }
+                Some(ExtKind::Limit) => {
+                    let ch = arena.children_of(id);
+                    if ch.len() == 3 {
+                        let var = SymbolId(arena.node(ch[1]).payload);
+                        bound.push(var);
+                        for ns in walk(arena, ch[0], bound, memo) {
+                            push(bound, &mut out, ns);
+                        }
+                        bound.pop();
+                        for ns in walk(arena, ch[2], bound, memo) {
+                            push(bound, &mut out, ns);
+                        }
+                    }
+                }
+                Some(ExtKind::Integral) => {
+                    let ch = arena.children_of(id);
+                    if ch.len() == 4 {
+                        // A definite integral binds its variable in SymPy;
+                        // the indefinite form keeps it in `free_symbols`.
+                        let var = SymbolId(arena.node(ch[1]).payload);
+                        bound.push(var);
+                        for ns in walk(arena, ch[0], bound, memo) {
+                            push(bound, &mut out, ns);
+                        }
+                        bound.pop();
+                        for &side in &ch[2..] {
+                            for ns in walk(arena, side, bound, memo) {
+                                push(bound, &mut out, ns);
+                            }
+                        }
+                    } else {
+                        for &child in arena.children_of(id) {
+                            for ns in walk(arena, child, bound, memo) {
+                                push(bound, &mut out, ns);
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    for &child in arena.children_of(id) {
+                        for ns in walk(arena, child, bound, memo) {
+                            push(bound, &mut out, ns);
+                        }
+                    }
+                }
+            },
+            _ => {
+                for &child in arena.children_of(id) {
+                    for ns in walk(arena, child, bound, memo) {
+                        push(bound, &mut out, ns);
+                    }
+                }
+            }
+        }
+        memo.insert(key, out.clone());
+        out
+    }
+    let mut bound = Vec::new();
+    let mut memo = std::collections::HashMap::new();
+    let mut out = walk(arena, root, &mut bound, &mut memo);
+    out.sort_by_key(|s| arena.symbols.name(*s).to_string());
+    out
+}
+
+/// `(name, assumption_bits)` for every free symbol used by pickle.
+pub(crate) fn free_symbol_assumptions(arena: &Arena, root: ExprId) -> Vec<(String, u32)> {
+    scoped_free_symbols(arena, root)
+        .into_iter()
+        .map(|sym| {
+            (
+                arena.symbols.name(sym).to_string(),
+                arena.symbols.assumptions(sym).0,
+            )
+        })
+        .collect()
+}
+
+/// Evaluates one inert calculus node, recursively evaluating nested inert
+/// bodies first (SymPy's `doit()` is deep).
+fn eval_inert(arena: &Arena, id: ExprId) -> Option<ExprId> {
+    let (kind, children, sub) = {
+        let ext = arena.ext_of(id)?;
+        if !matches!(
+            ext.kind,
+            ExtKind::Integral | ExtKind::Limit | ExtKind::Sum | ExtKind::Product
+        ) {
+            return None;
+        }
+        (ext.kind, arena.children_of(id).to_vec(), ext.sub)
+    };
+    let body = eval_inert(arena, children[0]).unwrap_or(children[0]);
+    let out = match kind {
+        ExtKind::Integral => {
+            let var = SymbolId(arena.node(children[1]).payload);
+            if children.len() == 4 {
+                zym_calculus::definite_integrate(arena, body, var, children[2], children[3])
+            } else {
+                zym_calculus::integrate(arena, body, var)
+            }
+        }
+        ExtKind::Limit => {
+            let var = SymbolId(arena.node(children[1]).payload);
+            let direction = match sub {
+                1 => zym_calculus::Direction::Right,
+                2 => zym_calculus::Direction::Left,
+                _ => zym_calculus::Direction::Both,
+            };
+            zym_calculus::limit(arena, body, var, children[2], direction)
+        }
+        ExtKind::Sum => {
+            let var = SymbolId(arena.node(children[1]).payload);
+            zym_calculus::summation(arena, body, var, children[2], children[3])
+        }
+        ExtKind::Product => {
+            let var = SymbolId(arena.node(children[1]).payload);
+            finite_product(arena, body, var, children[2], children[3]).unwrap_or(id)
+        }
+        _ => unreachable!(),
+    };
+    Some(out)
+}
+
+/// Expands a `Product(body, var, lo, hi)` with concrete integer bounds.
+fn finite_product(
+    arena: &Arena,
+    body: ExprId,
+    var: SymbolId,
+    lo: ExprId,
+    hi: ExprId,
+) -> Option<ExprId> {
+    let bound = |id: ExprId| -> Option<i64> {
+        let coeff = arena.coeff_of(id)?;
+        let kind = if id.is_scratch() {
+            RegionKind::Scratch
+        } else {
+            RegionKind::Base
+        };
+        arena.coeff_to_i64(kind, coeff)
+    };
+    let lo = bound(lo)?;
+    let hi = bound(hi)?;
+    if hi < lo {
+        return Some(ExprId::ONE);
+    }
+    let count = (hi - lo).checked_add(1)?;
+    if count > 10_000 {
+        return None;
+    }
+    let mut factors = Vec::with_capacity(count as usize);
+    for k in lo..=hi {
+        let value = arena.int(RegionKind::Base, k);
+        factors.push(zym_rules::simplify(
+            arena,
+            zym_rules::subs(arena, body, &[(var, value)]),
+        ));
+    }
+    Some(zym_rules::simplify(
+        arena,
+        arena.mul(RegionKind::Base, &factors),
+    ))
 }
 
 /// Conservative tri-state `is_positive`.
@@ -891,14 +1098,9 @@ impl PyExpr {
         Ok(!self.__eq__(py, other)?)
     }
 
-    /// Ordering comparisons for real numeric expressions.
-    ///
-    /// SymPy evaluates `Integer(2) <= 0` to a Python bool; it evaluates
-    /// `Symbol("x") <= 0` to a relational. Zym has no relational object, so a
-    /// symbolic operand returns ``NotImplemented`` (Python then raises
-    /// ``TypeError``) instead of silently inventing a truth value. Numeric
-    /// validation code that compares a substituted expression against a bound
-    /// gets the SymPy behaviour.
+    /// Ordering comparisons: concrete real numbers return a Python `bool`;
+    /// symbolic operands return an `ExtKind::Relation` expression, matching
+    /// SymPy's `StrictLessThan` / `LessThan` / ... objects.
     fn __lt__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         self.compare_numeric(py, other, CompareOp::Lt)
     }
@@ -915,6 +1117,189 @@ impl PyExpr {
         self.compare_numeric(py, other, CompareOp::Ge)
     }
 
+    /// Truth value of a relation.
+    ///
+    /// Decidable relations return a `bool`; undecidable ones raise the same
+    /// `TypeError("cannot determine truth value of Relational")` as SymPy.
+    /// Non-relational symbolic expressions keep Python's default truthiness
+    /// (SymPy also treats `Symbol("x")` as truthy only in `bool()` context,
+    /// while a plain number follows numeric zero-ness).
+    fn __bool__(&self, _py: Python<'_>) -> PyResult<bool> {
+        let rel = {
+            let arena = self.ctx.read()?;
+            match arena.ext_of(self.id) {
+                Some(ext) if ext.kind == ExtKind::Relation => {
+                    let children = arena.children_of(self.id);
+                    if children.len() != 2 {
+                        None
+                    } else {
+                        RelOp::from_u16(ext.sub).map(|op| (children[0], children[1], op))
+                    }
+                }
+                _ => None,
+            }
+        };
+        let Some((lhs, rhs, op)) = rel else {
+            if self.is_zero()? == Some(true) {
+                return Ok(false);
+            }
+            let numeric = Self::numeric_pair(&self.ctx, self.id)?;
+            return Ok(match numeric {
+                Some((re, im)) => re != 0.0 || im != 0.0,
+                None => true,
+            });
+        };
+        if op == RelOp::Eq && lhs == rhs {
+            return Ok(true);
+        }
+        if op == RelOp::Ne && lhs == rhs {
+            return Ok(false);
+        }
+        if let (Some(left), Some(right)) = (
+            Self::exact_bigfloat(&self.ctx, lhs),
+            Self::exact_bigfloat(&self.ctx, rhs),
+        ) {
+            if left.is_nan() || right.is_nan() {
+                return Ok(matches!(op, RelOp::Ne));
+            }
+            let ordering = left.cmp(&right);
+            return Ok(match op {
+                RelOp::Eq => ordering.is_eq(),
+                RelOp::Ne => ordering.is_ne(),
+                RelOp::Lt => ordering.is_lt(),
+                RelOp::Le => ordering.is_le(),
+                RelOp::Gt => ordering.is_gt(),
+                RelOp::Ge => ordering.is_ge(),
+            });
+        }
+        if let (Some((lr, li)), Some((rr, ri))) = (
+            Self::numeric_pair(&self.ctx, lhs)?,
+            Self::numeric_pair(&self.ctx, rhs)?,
+        ) {
+            return Ok(match op {
+                RelOp::Eq => lr == rr && li == ri,
+                RelOp::Ne => lr != rr || li != ri,
+                RelOp::Lt => lr < rr && li == 0.0 && ri == 0.0,
+                RelOp::Le => lr <= rr && li == 0.0 && ri == 0.0,
+                RelOp::Gt => lr > rr && li == 0.0 && ri == 0.0,
+                RelOp::Ge => lr >= rr && li == 0.0 && ri == 0.0,
+            });
+        }
+        let tri = {
+            let arena = self.ctx.read()?;
+            let diff = arena.sub(RegionKind::Base, lhs, rhs);
+            match op {
+                RelOp::Lt => arena.ask(diff, zym_core::Predicate::Negative),
+                RelOp::Le => arena.ask(diff, zym_core::Predicate::NonPositive),
+                RelOp::Gt => arena.ask(diff, zym_core::Predicate::Positive),
+                RelOp::Ge => arena.ask(diff, zym_core::Predicate::NonNegative),
+                RelOp::Eq => match arena.ask(diff, zym_core::Predicate::NonZero) {
+                    zym_core::Tri::True => zym_core::Tri::False,
+                    zym_core::Tri::False => zym_core::Tri::True,
+                    zym_core::Tri::Unknown => zym_core::Tri::Unknown,
+                },
+                RelOp::Ne => arena.ask(diff, zym_core::Predicate::NonZero),
+            }
+        };
+        match tri {
+            zym_core::Tri::True => Ok(true),
+            zym_core::Tri::False => Ok(false),
+            zym_core::Tri::Unknown => Err(type_err("cannot determine truth value of Relational")),
+        }
+    }
+
+    /// Relation operator (`"=="`, `"!="`, `"<"`, `"<="`, `">"`, `">="`).
+    #[getter]
+    fn rel_op(&self) -> PyResult<Option<&'static str>> {
+        let arena = self.ctx.read()?;
+        Ok(arena.ext_of(self.id).and_then(|ext| {
+            (ext.kind == ExtKind::Relation)
+                .then(|| RelOp::from_u16(ext.sub))
+                .flatten()
+                .map(|op| match op {
+                    RelOp::Eq => "==",
+                    RelOp::Ne => "!=",
+                    RelOp::Lt => "<",
+                    RelOp::Le => "<=",
+                    RelOp::Gt => ">",
+                    RelOp::Ge => ">=",
+                })
+        }))
+    }
+
+    fn relation_side(&self, py: Python<'_>, left: bool) -> PyResult<Py<PyAny>> {
+        let id = {
+            let arena = self.ctx.read()?;
+            match arena.ext_of(self.id) {
+                Some(ext) if ext.kind == ExtKind::Relation => {
+                    let children = arena.children_of(self.id);
+                    if children.len() == 2 {
+                        Some(children[if left { 0 } else { 1 }])
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        };
+        let Some(id) = id else {
+            return Err(pyo3::exceptions::PyAttributeError::new_err(
+                "only a relational expression has `.lhs` / `.rhs`",
+            ));
+        };
+        Ok(Bound::new(py, PyExpr::new(Arc::clone(&self.ctx), id))?
+            .into_any()
+            .unbind())
+    }
+
+    /// Left-hand side of a relational expression.
+    #[getter]
+    fn lhs(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.relation_side(py, true)
+    }
+
+    /// Right-hand side of a relational expression.
+    #[getter]
+    fn rhs(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.relation_side(py, false)
+    }
+
+    /// Whether this leaf is an `ExtKind::Relation` (SymPy `is_Relational`).
+    #[getter(is_Relational)]
+    fn is_relational_expr(&self) -> PyResult<bool> {
+        let arena = self.ctx.read()?;
+        Ok(arena.ext_of(self.id).map(|e| e.kind) == Some(ExtKind::Relation))
+    }
+
+    /// Assumption bit flags of a symbol leaf (consumed by the SymPy bridge).
+    #[getter]
+    fn assumption_bits(&self) -> PyResult<Option<u32>> {
+        let arena = self.ctx.read()?;
+        if arena.op(self.id) != Op::Sym {
+            return Ok(None);
+        }
+        Ok(Some(
+            arena
+                .symbols
+                .assumptions(SymbolId(arena.node(self.id).payload))
+                .0,
+        ))
+    }
+
+    /// Evaluates an inert `Integral` / `Limit` / `Sum` / `Product` node.
+    ///
+    /// Non-inert nodes return themselves, matching SymPy's `doit()` contract.
+    fn doit(&self, py: Python<'_>) -> PyResult<PyExpr> {
+        let state = Arc::clone(&self.ctx);
+        let worker = Arc::clone(&state);
+        let original = self.id;
+        let out = py.detach(move || -> PyResult<ExprId> {
+            let arena = worker.read()?;
+            Ok(eval_inert(&arena, original).unwrap_or(original))
+        })?;
+        Ok(PyExpr::new(state, out))
+    }
+
     /// The documented SymPy conversion protocol: ``sympy.sympify(zym_expr)``.
     fn _sympy_(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let bridge = py.import("zym.sympy_bridge")?;
@@ -926,16 +1311,24 @@ impl PyExpr {
     /// The payload is the lossless default infix form (no ``pretty_bigfloat``),
     /// rebuilt through ``zym._rebuild_expr`` in the target process.
     fn __reduce__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let text = {
+        let (text, assumptions) = {
             let arena = self.ctx.read()?;
-            zym_syntax::format_infix_with_config(
-                &arena,
-                self.id,
-                &zym_syntax::FormatConfig::default(),
+            (
+                zym_syntax::format_infix_with_config(
+                    &arena,
+                    self.id,
+                    &zym_syntax::FormatConfig::default(),
+                ),
+                free_symbol_assumptions(&arena, self.id),
             )
         };
         let rebuild = py.import("zym")?.getattr("_rebuild_expr")?;
-        let args = pyo3::types::PyTuple::new(py, [text])?;
+        let list = pyo3::types::PyList::empty(py);
+        for (name, bits) in assumptions {
+            list.append((name, bits))?;
+        }
+        let args =
+            pyo3::types::PyTuple::new(py, [PyString::new(py, &text).into_any(), list.into_any()])?;
         Ok(pyo3::types::PyTuple::new(py, [rebuild, args.into_any()])?
             .into_any()
             .unbind())
@@ -1023,6 +1416,32 @@ impl PyExpr {
         Ok(zym_syntax::format_latex_with_config(&arena, self.id, &cfg))
     }
 
+    /// Opt-in SymPy-style `sstr`: `**`, unquoted names and SymPy term order.
+    #[pyo3(name = "to_sympy_str")]
+    fn to_sympy_str(&self) -> PyResult<String> {
+        let arena = self.ctx.read()?;
+        let cfg = zym_syntax::FormatConfig {
+            order: zym_syntax::DisplayOrder::Sympy,
+            sympy_style: true,
+            pretty_bigfloat: true,
+            ..zym_syntax::FormatConfig::default()
+        };
+        Ok(zym_syntax::format_infix_with_config(&arena, self.id, &cfg))
+    }
+
+    /// Opt-in SymPy-style `latex` (subscripted circuit identifiers).
+    #[pyo3(name = "to_sympy_latex")]
+    fn to_sympy_latex(&self) -> PyResult<String> {
+        let arena = self.ctx.read()?;
+        let cfg = zym_syntax::FormatConfig {
+            order: zym_syntax::DisplayOrder::Sympy,
+            sympy_latex: true,
+            pretty_bigfloat: true,
+            ..zym_syntax::FormatConfig::default()
+        };
+        Ok(zym_syntax::format_latex_with_config(&arena, self.id, &cfg))
+    }
+
     /// `parallel(self, other, ...)`: `a || b = 1 / (1/a + 1/b)`.
     #[pyo3(signature = (*others))]
     fn parallel(&self, others: &Bound<'_, pyo3::types::PyTuple>) -> PyResult<PyExpr> {
@@ -1044,7 +1463,7 @@ impl PyExpr {
     #[getter]
     fn free_symbols(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let arena = self.ctx.read()?;
-        let syms = zym_rules::free_symbols(&arena, self.id);
+        let syms = scoped_free_symbols(&arena, self.id);
         let ids: Vec<ExprId> = syms
             .iter()
             .map(|&s| arena.intern_sym(RegionKind::Base, s))
@@ -1114,6 +1533,13 @@ impl PyExpr {
                 "Sum" => "Sum",
                 "Product" => "Product",
                 "Order" => "Order",
+                "Eq" | "Equality" => "Eq",
+                "Ne" | "Unequality" => "Ne",
+                "Lt" | "StrictLessThan" => "Lt",
+                "Le" | "LessThan" => "Le",
+                "Gt" | "StrictGreaterThan" => "Gt",
+                "Ge" | "GreaterThan" => "Ge",
+                "Relational" => "Relation",
                 "sin" => "sin",
                 "cos" => "cos",
                 "tan" => "tan",
@@ -1230,6 +1656,30 @@ impl PyExpr {
         if let Some(value) = arena.float_value(self.id) {
             return Ok(Some(value == 0.0));
         }
+        if arena.ask(self.id, zym_core::Predicate::Zero) == zym_core::Tri::True {
+            return Ok(Some(true));
+        }
+        // A reciprocal is never structurally zero (`1/x.is_zero is False` in
+        // SymPy); the expression is undefined only at the pole.
+        if arena.op(self.id) == Op::Pow {
+            let children = arena.children_of(self.id);
+            if children.len() == 2 {
+                if let Some(coeff) = arena.coeff_of(children[1]) {
+                    let kind = if children[1].is_scratch() {
+                        RegionKind::Scratch
+                    } else {
+                        RegionKind::Base
+                    };
+                    if arena
+                        .coeff_to_i64(kind, coeff)
+                        .map(|k| k < 0)
+                        .unwrap_or(false)
+                    {
+                        return Ok(Some(false));
+                    }
+                }
+            }
+        }
         if arena.ask(self.id, zym_core::Predicate::NonZero) == zym_core::Tri::True {
             return Ok(Some(false));
         }
@@ -1259,11 +1709,12 @@ impl PyExpr {
     fn is_finite(&self) -> PyResult<Option<bool>> {
         let arena = self.ctx.read()?;
         match arena.const_id(self.id) {
+            // SymPy 1.14: `nan.is_finite is None`, not False.
+            Some(zym_core::ConstId::NaN) => return Ok(None),
             Some(
                 zym_core::ConstId::Infinity
                 | zym_core::ConstId::NegInfinity
-                | zym_core::ConstId::Zoo
-                | zym_core::ConstId::NaN,
+                | zym_core::ConstId::Zoo,
             ) => return Ok(Some(false)),
             _ => {}
         }
@@ -1302,6 +1753,9 @@ impl PyExpr {
     #[getter]
     fn is_positive(&self) -> PyResult<Option<bool>> {
         let arena = self.ctx.read()?;
+        if let Some(special) = sympy_special_sign(&arena, self.id) {
+            return Ok(special);
+        }
         Ok(infer_positive(&arena, self.id))
     }
 
@@ -1309,6 +1763,18 @@ impl PyExpr {
     #[getter]
     fn is_nonzero(&self) -> PyResult<Option<bool>> {
         let arena = self.ctx.read()?;
+        // SymPy reports False for `I`, `oo`, `-oo` and `zoo`, and None for
+        // `nan`; only finite non-zero complexes satisfy SymPy's `is_nonzero`.
+        match arena.const_id(self.id) {
+            Some(zym_core::ConstId::NaN) => return Ok(None),
+            Some(
+                zym_core::ConstId::I
+                | zym_core::ConstId::Infinity
+                | zym_core::ConstId::NegInfinity
+                | zym_core::ConstId::Zoo,
+            ) => return Ok(Some(false)),
+            _ => {}
+        }
         Ok(tri_pred(&arena, self.id, zym_core::Predicate::NonZero))
     }
 
@@ -1316,6 +1782,9 @@ impl PyExpr {
     #[getter]
     fn is_negative(&self) -> PyResult<Option<bool>> {
         let arena = self.ctx.read()?;
+        if let Some(special) = sympy_special_sign(&arena, self.id) {
+            return Ok(special);
+        }
         Ok(tri_pred(&arena, self.id, zym_core::Predicate::Negative))
     }
 
@@ -1323,6 +1792,9 @@ impl PyExpr {
     #[getter]
     fn is_nonnegative(&self) -> PyResult<Option<bool>> {
         let arena = self.ctx.read()?;
+        if let Some(special) = sympy_special_sign(&arena, self.id) {
+            return Ok(special);
+        }
         Ok(tri_pred(&arena, self.id, zym_core::Predicate::NonNegative))
     }
 
@@ -1330,6 +1802,9 @@ impl PyExpr {
     #[getter]
     fn is_nonpositive(&self) -> PyResult<Option<bool>> {
         let arena = self.ctx.read()?;
+        if let Some(special) = sympy_special_sign(&arena, self.id) {
+            return Ok(special);
+        }
         Ok(tri_pred(&arena, self.id, zym_core::Predicate::NonPositive))
     }
 
@@ -1368,6 +1843,177 @@ impl PyExpr {
 
     fn together(&self, py: Python<'_>) -> PyResult<PyExpr> {
         self.rewrite(py, zym_rules::together)
+    }
+
+    /// Idempotent rational normal form: one flattened quotient with a
+    /// positive leading denominator and exact common factors cancelled.
+    fn rat_normal(&self, py: Python<'_>) -> PyResult<PyExpr> {
+        self.rewrite(py, zym_rules::rat_normal)
+    }
+
+    /// Flattened `(numerator, denominator)` with exact cancellation.
+    fn as_numer_denom_flat(&self) -> PyResult<(PyExpr, PyExpr)> {
+        let arena = self.ctx.read()?;
+        let (num, den) = zym_rules::as_numer_denom_flat(&arena, self.id);
+        drop(arena);
+        Ok((
+            PyExpr::new(Arc::clone(&self.ctx), num),
+            PyExpr::new(Arc::clone(&self.ctx), den),
+        ))
+    }
+
+    /// `cancel()` with the observable guard status
+    /// (`"Exact"`, `"CoprimeScreened"`, `"SkippedOpsLimit"`,
+    /// `"SkippedTermsLimit"`).
+    fn cancel_with_status(&self) -> PyResult<(PyExpr, &'static str)> {
+        let arena = self.ctx.read()?;
+        let (id, status) = zym_rules::cancel_with_status(&arena, self.id);
+        let name = match status {
+            zym_rules::CancelStatus::Exact => "Exact",
+            zym_rules::CancelStatus::CoprimeScreened => "CoprimeScreened",
+            zym_rules::CancelStatus::SkippedOpsLimit => "SkippedOpsLimit",
+            zym_rules::CancelStatus::SkippedTermsLimit => "SkippedTermsLimit",
+        };
+        drop(arena);
+        Ok((PyExpr::new(Arc::clone(&self.ctx), id), name))
+    }
+
+    /// Exact cancellation that bypasses the operation/term guards.
+    fn cancel_exact(&self, py: Python<'_>) -> PyResult<PyExpr> {
+        self.rewrite(py, zym_rules::cancel_exact)
+    }
+
+    /// `True` when structurally zero or zero after `rat_normal()`.
+    fn is_zero_symbolic(&self) -> PyResult<bool> {
+        let arena = self.ctx.read()?;
+        if arena.op(self.id) == Op::Zero {
+            return Ok(true);
+        }
+        let normal = zym_rules::rat_normal(&arena, self.id);
+        Ok(arena.op(normal) == Op::Zero)
+    }
+
+    /// Exact `(numerator, denominator)` decimal strings for rationals.
+    fn as_rational(&self) -> PyResult<Option<(String, String)>> {
+        let arena = self.ctx.read()?;
+        let Some(coeff) = arena.coeff_of(self.id) else {
+            return Ok(None);
+        };
+        let text = arena.coeff_to_string(coeff);
+        Ok(Some(match text.split_once('/') {
+            Some((num, den)) => (num.to_string(), den.to_string()),
+            None => (text, "1".to_string()),
+        }))
+    }
+
+    /// Builds `RootOf(poly, var, index)`.
+    #[staticmethod]
+    fn root_of(poly: &PyExpr, var: &PyExpr, index: usize) -> PyResult<PyExpr> {
+        if !Arc::ptr_eq(&poly.ctx, &var.ctx) {
+            return Err(value(
+                "RootOf(poly, var, index) needs expressions from one context",
+            ));
+        }
+        let arena = poly.ctx.read()?;
+        let id = arena.root_of(RegionKind::Base, poly.id, var.id, index);
+        drop(arena);
+        Ok(PyExpr::new(Arc::clone(&poly.ctx), id))
+    }
+
+    /// `(poly, var, index)` for a `RootOf` node.
+    fn root_of_parts(&self) -> PyResult<Option<(PyExpr, PyExpr, usize)>> {
+        let arena = self.ctx.read()?;
+        Ok(arena.root_of_parts(self.id).map(|(poly, var, index)| {
+            (
+                PyExpr::new(Arc::clone(&self.ctx), poly),
+                PyExpr::new(Arc::clone(&self.ctx), var),
+                index,
+            )
+        }))
+    }
+
+    /// Numerically evaluates a `RootOf` node at `dps` decimal digits.
+    fn root_approx(&self, dps: u32) -> PyResult<PyExpr> {
+        let arena = self.ctx.read()?;
+        let id = zym_poly::root_approx(&arena, RegionKind::Base, self.id, dps)
+            .map_err(|e| value(e.to_string()))?;
+        drop(arena);
+        Ok(PyExpr::new(Arc::clone(&self.ctx), id))
+    }
+
+    /// Descending polynomial coefficients in `var` (symbolic coefficients
+    /// included).
+    fn poly_coeffs(&self, var: &Bound<'_, PyAny>) -> PyResult<Vec<PyExpr>> {
+        let coeffs = {
+            let arena = self.ctx.read()?;
+            let sym = coerce_symbol(&arena, &self.ctx, var)?;
+            zym_rules::poly_coeffs(&arena, self.id, sym)
+                .map_err(|e| value(format!("poly_coeffs() needs a polynomial: {e:?}")))?
+        };
+        Ok(coeffs
+            .into_iter()
+            .map(|id| PyExpr::new(Arc::clone(&self.ctx), id))
+            .collect())
+    }
+
+    /// All roots in `var` aggregated with multiplicity.
+    fn roots_with_multiplicity(&self, var: &Bound<'_, PyAny>) -> PyResult<Vec<(PyExpr, u32)>> {
+        let roots = {
+            let arena = self.ctx.read()?;
+            let sym = coerce_symbol(&arena, &self.ctx, var)?;
+            zym_rules::roots_with_multiplicity(&arena, self.id, sym)
+        };
+        Ok(roots
+            .into_iter()
+            .map(|(id, mult)| (PyExpr::new(Arc::clone(&self.ctx), id), mult))
+            .collect())
+    }
+
+    /// Exact irreducible factorization `(unit, [(factor, multiplicity)])`.
+    fn factor_list(&self) -> PyResult<(PyExpr, Vec<(PyExpr, u32)>)> {
+        let (unit, factors) = {
+            let arena = self.ctx.read()?;
+            zym_rules::factor_list(&arena, self.id)
+        };
+        Ok((
+            PyExpr::new(Arc::clone(&self.ctx), unit),
+            factors
+                .into_iter()
+                .map(|(id, mult)| (PyExpr::new(Arc::clone(&self.ctx), id), mult))
+                .collect(),
+        ))
+    }
+
+    /// Expansion through the `(var - point)^degree` term, without `O(...)`.
+    #[pyo3(signature = (var, x0=None, degree=6))]
+    fn series_terms(
+        &self,
+        py: Python<'_>,
+        var: &Bound<'_, PyAny>,
+        x0: Option<&Bound<'_, PyAny>>,
+        degree: u32,
+    ) -> PyResult<PyExpr> {
+        let state = Arc::clone(&self.ctx);
+        let worker = Arc::clone(&state);
+        let id = self.id;
+        let point_pending = match x0 {
+            Some(o) => Some(prepare(&self.ctx, o)?),
+            None => None,
+        };
+        let (var, point) = {
+            let arena = self.ctx.read()?;
+            let var = coerce_symbol(&arena, &self.ctx, var)?;
+            let point = match &point_pending {
+                Some(p) => p.mount(&arena)?,
+                None => arena.int(RegionKind::Base, 0),
+            };
+            (var, point)
+        };
+        let out = py.detach(move || -> PyResult<ExprId> {
+            let arena = worker.read()?;
+            Ok(zym_calculus::series_terms(&arena, id, var, point, degree))
+        })?;
+        Ok(PyExpr::new(state, out))
     }
 
     fn trigsimp(&self, py: Python<'_>) -> PyResult<PyExpr> {
@@ -1736,11 +2382,21 @@ impl PyExpr {
             Op::Zero | Op::Int => Some("Integer"),
             Op::Rat => Some("Rational"),
             Op::Fun => arena.fun_kind(self.id).map(fun_kind_name),
-            Op::Ext => match arena.ext_of(self.id).map(|e| e.kind) {
-                Some(ExtKind::Parallel) => Some("Parallel"),
-                Some(ExtKind::Relation) => Some("Eq"),
-                Some(ExtKind::Float) => Some("Float"),
-                _ => None,
+            Op::Ext => match arena.ext_of(self.id) {
+                Some(ext) => match ext.kind {
+                    ExtKind::Parallel => Some("Parallel"),
+                    ExtKind::Relation => RelOp::from_u16(ext.sub).map(|op| match op {
+                        RelOp::Eq => "Eq",
+                        RelOp::Ne => "Ne",
+                        RelOp::Lt => "Lt",
+                        RelOp::Le => "Le",
+                        RelOp::Gt => "Gt",
+                        RelOp::Ge => "Ge",
+                    }),
+                    ExtKind::Float => Some("Float"),
+                    _ => None,
+                },
+                None => None,
             },
         };
         if let Some(name) = simple {
@@ -2007,13 +2663,6 @@ impl PyExpr {
         Ok(arena.ext_of(self.id).map(|e| e.kind) == Some(ExtKind::Const))
     }
 
-    /// `True` for any relation node.
-    #[getter(is_Relational)]
-    fn is_relational(&self) -> PyResult<bool> {
-        let arena = self.ctx.read()?;
-        Ok(arena.ext_of(self.id).map(|e| e.kind) == Some(ExtKind::Relation))
-    }
-
     /// `True` for an equality (`Eq`) relation.
     #[getter(is_Equality)]
     fn is_equality(&self) -> PyResult<bool> {
@@ -2116,7 +2765,7 @@ impl PyExpr {
             let dps = n.unwrap_or(15).max(15);
             let prec = zym_core::dps_to_prec(dps);
             let arena = self.ctx.read()?;
-            let id = zym_core::evalf_mp(
+            let id = zym_poly::evalf_mp_full(
                 &arena,
                 RegionKind::Base,
                 target.id,
@@ -2140,7 +2789,7 @@ impl PyExpr {
     fn evalf_mp(&self, dps: u32, chop: bool) -> PyResult<PyExpr> {
         let prec = zym_core::dps_to_prec(dps.max(1));
         let arena = self.ctx.read()?;
-        let id = zym_core::evalf_mp(&arena, RegionKind::Base, self.id, prec, chop);
+        let id = zym_poly::evalf_mp_full(&arena, RegionKind::Base, self.id, prec, chop);
         drop(arena);
         Ok(PyExpr::new(Arc::clone(&self.ctx), id))
     }

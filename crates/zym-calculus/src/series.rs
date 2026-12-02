@@ -1346,6 +1346,26 @@ pub fn series(arena: &Arena, expr: ExprId, var: SymbolId, point: ExprId, order: 
     }
 }
 
+/// Taylor/Laurent expansion through the `(var - point)^degree` term, with the
+/// trailing `O(...)` stripped.
+///
+/// Unlike [`series`], `degree` is inclusive: `degree = 0` returns the clean
+/// constant term (`series_terms(exp(x), x, 0, 0) == 1`). Returns `expr`
+/// unchanged when no exact series could be computed.
+pub fn series_terms(
+    arena: &Arena,
+    expr: ExprId,
+    var: SymbolId,
+    point: ExprId,
+    degree: u32,
+) -> ExprId {
+    let order = degree.saturating_add(1);
+    match series_struct(arena, expr, var, point, order) {
+        Ok(s) => remove_o(arena, s.to_expr(arena)),
+        Err(_) => expr,
+    }
+}
+
 impl Series {
     /// Canonical expression for the series, including an order term.
     pub fn to_expr(&self, arena: &Arena) -> ExprId {

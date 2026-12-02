@@ -2154,12 +2154,39 @@ impl<'a, 'c, 's> Parser<'a, 'c, 's> {
                 }
                 Ok(build::ext_expr(self.arena, ExtKind::Order, 0, 0, 0, &args))
             }
-            Structural::RootOf => {
-                if args.len() != 2 {
-                    return Err(arity_error(args.len()));
+            Structural::RootOf => match args.len() {
+                2 => Ok(build::ext_expr(self.arena, ExtKind::RootOf, 0, 0, 0, &args)),
+                3 => {
+                    let index = self
+                        .arena
+                        .coeff_of(args[2])
+                        .and_then(|c| {
+                            self.arena.coeff_to_i64(
+                                if args[2].is_scratch() {
+                                    zym_core::RegionKind::Scratch
+                                } else {
+                                    zym_core::RegionKind::Base
+                                },
+                                c,
+                            )
+                        })
+                        .filter(|k| *k >= 0)
+                        .ok_or_else(|| {
+                            ParseError::new(
+                                ParseErrorKind::UnexpectedToken,
+                                0..0,
+                                "RootOf index must be a non-negative integer",
+                            )
+                        })?;
+                    Ok(build::root_of_expr(
+                        self.arena,
+                        args[0],
+                        args[1],
+                        index as usize,
+                    ))
                 }
-                Ok(build::ext_expr(self.arena, ExtKind::RootOf, 0, 0, 0, &args))
-            }
+                other => Err(arity_error(other)),
+            },
             Structural::Complex => {
                 if args.len() != 2 {
                     return Err(arity_error(args.len()));

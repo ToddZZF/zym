@@ -56,6 +56,7 @@ pub(crate) fn from_parse(e: zym_syntax::ParseError) -> JsError {
 }
 
 /// Maps a Gröbner failure.
+#[cfg(feature = "groebner")]
 pub(crate) fn from_groebner(e: zym_groebner::GroebnerError) -> JsError {
     JsError::new(&format!("invalid argument: groebner: {e:?}"))
 }
