@@ -85,6 +85,8 @@ fn simplifiers_and_calculus() {
     let x = &v[0];
     let one = ok(x.int_val(1));
     let zero = ok(x.int_val(0));
+    #[cfg(not(feature = "calculus"))]
+    let _ = &zero;
     let parse = |t: &str| ok(ctx.parse(t, None, None));
 
     assert_eq!(infix(&ok(parse("x**2 - 1").factor())), "(x - 1)*(x + 1)");
@@ -114,19 +116,22 @@ fn simplifiers_and_calculus() {
     assert_eq!(infix(&ok(parse("x**2").powdenest(Some(true)))), "x^2");
 
     // Calculus: series, limit, integral, definite integral, summation, solve.
-    let series = ok(parse("sin(x)").series_native(x, Some(&zero), 5));
-    assert_eq!(infix(&series), "x + O(x^5) - x^3/6");
-    let lim = ok(parse("sin(x)/x").limit_native(x, &zero, None));
-    assert_eq!(infix(&lim), "1");
-    let anti = ok(parse("x**2").integrate_native(x, None));
-    assert_eq!(infix(&anti), "x^3/3");
-    let one_expr = ok(x.int_val(1));
-    let def = ok(parse("x**2").integrate_native(x, Some((&zero, &one_expr))));
-    assert_eq!(infix(&def), "1/3");
-    let k = ok(ctx.symbol("k"));
-    let ten = ok(x.int_val(10));
-    let sum = ok(parse("k").summation_native(&k, &one_expr, &ten));
-    assert_eq!(infix(&sum), "55");
+    #[cfg(feature = "calculus")]
+    {
+        let series = ok(parse("sin(x)").series_native(x, Some(&zero), 5));
+        assert_eq!(infix(&series), "x + O(x^5) - x^3/6");
+        let lim = ok(parse("sin(x)/x").limit_native(x, &zero, None));
+        assert_eq!(infix(&lim), "1");
+        let anti = ok(parse("x**2").integrate_native(x, None));
+        assert_eq!(infix(&anti), "x^3/3");
+        let one_expr = ok(x.int_val(1));
+        let def = ok(parse("x**2").integrate_native(x, Some((&zero, &one_expr))));
+        assert_eq!(infix(&def), "1/3");
+        let k = ok(ctx.symbol("k"));
+        let ten = ok(x.int_val(10));
+        let sum = ok(parse("k").summation_native(&k, &one_expr, &ten));
+        assert_eq!(infix(&sum), "55");
+    }
     let roots = ok(parse("x**2 - 1").solve(x));
     let mut roots_infix: Vec<String> = roots.iter().map(infix).collect();
     roots_infix.sort();
@@ -464,6 +469,7 @@ fn batch_simplify_and_zero_leak() {
         let e = ok(ctx.parse("x**2 + y*z", None, None));
         let e = ok(e.simplify());
         let e = ok(e.fold_parallel());
+        #[cfg(feature = "calculus")]
         let e = ok(e.integrate_native(x, None));
         let _ = ok(e.to_latex(None));
     }
@@ -473,6 +479,7 @@ fn batch_simplify_and_zero_leak() {
         let e = ok(ctx.parse("x**2 + y*z", None, None));
         let e = ok(e.simplify());
         let e = ok(e.fold_parallel());
+        #[cfg(feature = "calculus")]
         let e = ok(e.integrate_native(x, None));
         let _ = ok(e.to_latex(None));
         let _ = z;

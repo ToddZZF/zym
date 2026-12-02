@@ -382,6 +382,31 @@ pub fn py_eq(lhs: &Bound<'_, PyAny>, rhs: &Bound<'_, PyAny>) -> PyResult<PyExpr>
     Ok(PyExpr::new(Arc::clone(&ctx), id))
 }
 
+/// `_rel(lhs, rhs, "lt")` — build an `ExtKind::Relation` without evaluation.
+///
+/// Used by the `sympy_compat` relational constructors (`Ne`, `Lt`, ...).
+#[pyfunction]
+#[pyo3(name = "_rel")]
+pub fn py_rel(lhs: &Bound<'_, PyAny>, rhs: &Bound<'_, PyAny>, op: &str) -> PyResult<PyExpr> {
+    let rel = match op {
+        "eq" | "==" => RelOp::Eq,
+        "ne" | "!=" => RelOp::Ne,
+        "lt" | "<" => RelOp::Lt,
+        "le" | "<=" => RelOp::Le,
+        "gt" | ">" => RelOp::Gt,
+        "ge" | ">=" => RelOp::Ge,
+        other => return Err(value(format!("unknown relation operator {other:?}"))),
+    };
+    let ctx = operand_ctx(&[lhs, rhs]);
+    let l = expr::prepare(&ctx, lhs)?;
+    let r = expr::prepare(&ctx, rhs)?;
+    let arena = ctx.read()?;
+    let l = l.mount(&arena)?;
+    let r = r.mount(&arena)?;
+    let id = arena.relation(RegionKind::Base, rel, l, r);
+    Ok(PyExpr::new(Arc::clone(&ctx), id))
+}
+
 /// `custom_fun("f", [x, y])` — an uninterpreted symbolic function call.
 #[pyfunction]
 #[pyo3(name = "custom_fun", signature = (name, args))]
@@ -635,6 +660,9 @@ fn _zym(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_product, m)?)?;
     m.add_function(wrap_pyfunction!(py_limit, m)?)?;
     m.add_function(wrap_pyfunction!(py_order, m)?)?;
+    m.add_function(wrap_pyfunction!(py_rel, m)?)?;
+    m.add("CANCEL_MAX_OPS", zym_rules::CANCEL_MAX_OPS)?;
+    m.add("CANCEL_MAX_TERMS", zym_rules::CANCEL_MAX_TERMS)?;
 
     // Common constants as expressions in the default context.
     let py = m.py();

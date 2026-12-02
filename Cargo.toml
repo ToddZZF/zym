@@ -119,6 +119,16 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 
+# Wasm-only release profile. Kept separate from `[profile.release]` so native
+# Rust/Python tests keep unwinding (panic = "abort" would break
+# #[should_panic]) and the shared native optimisation level is unchanged.
+[profile.wasm-release]
+inherits = "release"
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
 # The syntax parsers are recursive-descent over delimiters; release-sized
 # frames let the default `max_depth = 512` fit comfortably in small thread
 # stacks. Optimising this crate alone keeps the rest of the workspace fully

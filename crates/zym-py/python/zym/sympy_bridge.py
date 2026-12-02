@@ -123,6 +123,52 @@ def _has_parallel(node) -> bool:
     return False
 
 
+_ASSUMPTION_NAMES = (
+    "real",
+    "positive",
+    "negative",
+    "nonnegative",
+    "nonpositive",
+    "integer",
+    "zero",
+    "nonzero",
+    "finite",
+)
+
+
+def _symbol_assumptions(node) -> dict:
+    """SymPy constructor keywords for a Zym symbol's assumption bits."""
+    bits = getattr(node, "assumption_bits", None)
+    if not bits:
+        return {}
+    mapping = (
+        (1 << 0, "real"),
+        (1 << 2, "integer"),
+        (1 << 4, "positive"),
+        (1 << 5, "nonnegative"),
+        (1 << 6, "negative"),
+        (1 << 7, "nonpositive"),
+        (1 << 8, "nonzero"),
+        (1 << 9, "finite"),
+        (1 << 12, "zero"),
+    )
+    kwargs = {name: True for bit, name in mapping if bits & bit}
+    if kwargs.get("zero"):
+        kwargs.pop("nonzero", None)
+    return kwargs
+
+
+def _relation_to_sympy(sympy, op, lhs, rhs):
+    return {
+        "==": sympy.Eq,
+        "!=": sympy.Ne,
+        "<": sympy.StrictLessThan,
+        "<=": sympy.LessThan,
+        ">": sympy.StrictGreaterThan,
+        ">=": sympy.GreaterThan,
+    }.get(op, sympy.Eq)(lhs, rhs)
+
+
 def _build_sympy(sympy, node, children, expand_parallel):
     kind = node.op_kind
     if kind == "Zero":
@@ -137,7 +183,7 @@ def _build_sympy(sympy, node, children, expand_parallel):
     if kind == "Float":
         return sympy.Float(node.as_float())
     if kind == "Sym":
-        return sympy.Symbol(node.sym_name())
+        return sympy.Symbol(node.sym_name(), **_symbol_assumptions(node))
     if kind == "Add":
         return sympy.Add(*children)
     if kind == "Mul":
@@ -160,7 +206,7 @@ def _build_sympy(sympy, node, children, expand_parallel):
             return terms[0]
         return sympy.Pow(sympy.Add(*[sympy.Pow(t, -1) for t in terms]), -1)
     if kind == "Relation":
-        return sympy.Eq(children[0], children[1])
+        return _relation_to_sympy(sympy, node.rel_op, children[0], children[1])
     if kind == "Complex":
         return children[0] + sympy.I * children[1]
     if kind == "Integral":
@@ -302,18 +348,39 @@ def _leaf_from_sympy(sympy, core, node, ctx):
             return ctx.import_expr(core.Float(value, dps))
         return ctx.import_expr(core.Float(float(node)))
     if isinstance(node, sympy.Symbol):
-        return ctx.symbol(node.name)
+        kwargs = {
+            name: True
+            for name in _ASSUMPTION_NAMES
+            if getattr(node, f"is_{name}", None) is True
+        }
+        if kwargs.get("zero"):
+            kwargs.pop("nonzero", None)
+        try:
+            return ctx.symbol(node.name, **kwargs)
+        except ValueError:
+            # The default context may already hold this name with different
+            # (immutable) assumptions. Conversion must never fail because of
+            # that; keep the existing symbol rather than refusing the bridge.
+            return ctx.symbol(node.name)
     raise TypeError(f"from_sympy() cannot convert {type(node).__name__}")
 
 
 def _inert_from_sympy(sympy, node):
     """Returns ``(kind, child_nodes, extra)`` for inert SymPy calculus nodes."""
-    if isinstance(node, sympy.Integral):
-        return "Integral", (node.function,) + tuple(node.limits[0]), None
-    if isinstance(node, sympy.Sum):
-        return "Sum", (node.function,) + tuple(node.limits[0]), None
-    if isinstance(node, sympy.Product):
-        return "Product", (node.function,) + tuple(node.limits[0]), None
+    if isinstance(node, (sympy.Integral, sympy.Sum, sympy.Product)):
+        kind = (
+            "Integral"
+            if isinstance(node, sympy.Integral)
+            else "Sum"
+            if isinstance(node, sympy.Sum)
+            else "Product"
+        )
+        pieces = [node.function]
+        sizes = []
+        for limit in node.limits:
+            pieces.extend(limit)
+            sizes.append(len(limit))
+        return kind, tuple(pieces), tuple(sizes)
     if isinstance(node, sympy.Limit):
         args = node.args
         direction = str(args[3]) if len(args) > 3 else "+-"
@@ -325,11 +392,22 @@ def _inert_from_sympy(sympy, node):
 
 def _build_core(sympy, core, node, plan, children, ctx):
     kind = plan[0]
-    if kind == "Integral":
-        return core.Integral(*children)
-    if kind in ("Sum", "Product"):
-        cls = core.Sum if kind == "Sum" else core.Product
-        return cls(*children)
+    if kind in ("Integral", "Sum", "Product"):
+        ctor = {
+            "Integral": core.Integral,
+            "Sum": core.Sum,
+            "Product": core.Product,
+        }[kind]
+        out = children[0]
+        index = 1
+        for size in plan[1] or ():
+            if size == 1:
+                out = ctor(out, children[index])
+                index += 1
+            else:
+                out = ctor(out, children[index], children[index + 1], children[index + 2])
+                index += 3
+        return out
     if kind == "Limit":
         body, var, point = children
         return core.Limit(body, var, point, plan[1] or "+-")
@@ -337,6 +415,8 @@ def _build_core(sympy, core, node, plan, children, ctx):
         return core.Order(children[0])
     if kind == "Max":
         return core.custom_fun("Max", children)
+    if plan[0] == "Relation":
+        return core._rel(children[0], children[1], plan[1])
     if isinstance(node, sympy.Eq):
         return core.Eq(children[0], children[1])
     if isinstance(node, sympy.Add):
@@ -379,8 +459,31 @@ def _from_sympy_expr(sympy, core, root, ctx):
         if plan_kind is not None:
             plans[key] = (plan_kind, extra)
             children = list(pieces)
-        elif isinstance(node, sympy.Eq):
-            plans[key] = ("Eq", ())
+        elif isinstance(
+            node,
+            (
+                sympy.Eq,
+                sympy.Ne,
+                sympy.StrictLessThan,
+                sympy.LessThan,
+                sympy.StrictGreaterThan,
+                sympy.GreaterThan,
+            ),
+        ):
+            op = (
+                "eq"
+                if isinstance(node, sympy.Eq)
+                else "ne"
+                if isinstance(node, sympy.Ne)
+                else "lt"
+                if isinstance(node, sympy.StrictLessThan)
+                else "le"
+                if isinstance(node, sympy.LessThan)
+                else "gt"
+                if isinstance(node, sympy.StrictGreaterThan)
+                else "ge"
+            )
+            plans[key] = ("Relation", op)
             children = [node.lhs, node.rhs]
         elif isinstance(node, (sympy.Add, sympy.Mul, sympy.Pow)):
             plans[key] = (type(node).__name__, ())
@@ -429,6 +532,8 @@ def from_sympy(obj: Any, ctx: Any = None) -> Any:
     if isinstance(obj, complex):
         value = core.Float(obj.real) + core.I * core.Float(obj.imag)
         return context.import_expr(value)
+    if isinstance(obj, sympy.logic.boolalg.BooleanAtom):
+        return bool(obj)
     if not isinstance(obj, sympy.Basic):
         raise TypeError(f"from_sympy() cannot convert {type(obj).__name__}")
     return _from_sympy_expr(sympy, core, obj, context)

@@ -72,7 +72,9 @@ mod view;
 pub use error::{ParseError, ParseErrorKind};
 pub use infix_fmt::{format_infix, format_infix_into, format_infix_with_config};
 pub use infix_parse::{parse_infix, parse_infix_with_config};
-pub use latex_fmt::{format_latex, format_latex_into, format_latex_with_config};
+pub use latex_fmt::{
+    format_latex, format_latex_into, format_latex_with_config, format_latex_with_hook,
+};
 pub use latex_parse::{parse_latex, parse_latex_with_config};
 
 /// Order in which commutative children are emitted.
@@ -84,6 +86,9 @@ pub enum DisplayOrder {
     Pretty,
     /// Exact internal arena child order (zero sorting overhead).
     Canonical,
+    /// SymPy-compatible ordering: descending total degree, then descending
+    /// lexicographic exponent vectors over alphabetically sorted symbols.
+    Sympy,
 }
 
 /// Configuration for [`parse_infix_with_config`].
@@ -187,6 +192,18 @@ pub struct FormatConfig {
     /// Default `false`: the default output stays losslessly parseable. Facades
     /// that target human/SymPy-compatible display enable this flag.
     pub pretty_bigfloat: bool,
+    /// Omit cosmetic spaces around `+`, `-`, `,` (and `||`): `a+b-c`,
+    /// `f(x,y)` instead of `a + b - c`, `f(x, y)`.
+    ///
+    /// Default `false`. Parsing does not depend on whitespace, so compact
+    /// output remains losslessly parseable.
+    pub compact: bool,
+    /// SymPy-style infix conventions: `**` instead of `^` and bare symbol
+    /// names even when they collide with reserved keywords. Default `false`.
+    pub sympy_style: bool,
+    /// SymPy-style LaTeX symbol rendering (`C1` -> `C_{1}`, `Rl` -> `Rl`).
+    /// Default `false`; the native LaTeX printer is unchanged.
+    pub sympy_latex: bool,
 }
 
 impl Default for FormatConfig {
@@ -198,6 +215,9 @@ impl Default for FormatConfig {
             i_as_constant: true,
             circuit_parallel_op: false,
             pretty_bigfloat: false,
+            compact: false,
+            sympy_style: false,
+            sympy_latex: false,
         }
     }
 }

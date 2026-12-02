@@ -28,6 +28,72 @@ pub struct ZymExpr {
     pub(crate) id: ExprId,
 }
 
+/// `(expression, status)` returned by `cancelWithStatus()`.
+#[wasm_bindgen]
+pub struct ZymCancelResult {
+    expr: ZymExpr,
+    status: String,
+}
+
+#[wasm_bindgen]
+impl ZymCancelResult {
+    #[wasm_bindgen(getter)]
+    pub fn expr(&self) -> ZymExpr {
+        ZymExpr::new(Arc::clone(&self.expr.ctx), self.expr.id)
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn status(&self) -> String {
+        self.status.clone()
+    }
+}
+
+/// `(poly, var, index)` returned by `rootOfParts()`.
+#[wasm_bindgen]
+pub struct ZymRootOfParts {
+    poly: ZymExpr,
+    var: ZymExpr,
+    index: u32,
+}
+
+#[wasm_bindgen]
+impl ZymRootOfParts {
+    #[wasm_bindgen(getter)]
+    pub fn poly(&self) -> ZymExpr {
+        ZymExpr::new(Arc::clone(&self.poly.ctx), self.poly.id)
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn var(&self) -> ZymExpr {
+        ZymExpr::new(Arc::clone(&self.var.ctx), self.var.id)
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn index(&self) -> u32 {
+        self.index
+    }
+}
+
+/// One `(factor/root, multiplicity)` pair.
+#[wasm_bindgen]
+pub struct ZymFactor {
+    factor: ZymExpr,
+    multiplicity: u32,
+}
+
+#[wasm_bindgen]
+impl ZymFactor {
+    #[wasm_bindgen(getter)]
+    pub fn factor(&self) -> ZymExpr {
+        ZymExpr::new(Arc::clone(&self.factor.ctx), self.factor.id)
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn multiplicity(&self) -> u32 {
+        self.multiplicity
+    }
+}
+
 impl ZymExpr {
     pub(crate) fn new(ctx: Arc<CtxState>, id: ExprId) -> Self {
         Self { ctx, id }
@@ -471,6 +537,18 @@ impl ZymExpr {
         Ok(zym_syntax::format_infix_with_config(&arena, self.id, &cfg))
     }
 
+    /// Compact infix text (no cosmetic spaces around `+`, `-`, `,`).
+    #[wasm_bindgen(js_name = toInfixCompact)]
+    pub fn to_infix_compact(&self) -> Result<String> {
+        let arena = self.ctx.read()?;
+        let cfg = zym_syntax::FormatConfig {
+            pretty_bigfloat: true,
+            compact: true,
+            ..zym_syntax::FormatConfig::default()
+        };
+        Ok(zym_syntax::format_infix_with_config(&arena, self.id, &cfg))
+    }
+
     /// LaTeX text (always `\parallel` for parallel nodes).
     #[wasm_bindgen(js_name = toLatex)]
     pub fn to_latex(&self, canonical: Option<bool>) -> Result<String> {
@@ -500,7 +578,7 @@ impl ZymExpr {
     pub fn evalf_mp(&self, dps: u32, chop: Option<bool>) -> Result<ZymExpr> {
         let prec = zym_core::dps_to_prec(dps.max(1));
         let arena = self.ctx.read()?;
-        let id = zym_core::evalf_mp(
+        let id = zym_poly::evalf_mp_full(
             &arena,
             RegionKind::Base,
             self.id,
@@ -573,6 +651,170 @@ impl ZymExpr {
     /// Cancel common factors in a rational expression.
     pub fn cancel(&self) -> Result<ZymExpr> {
         self.rewrite(zym_rules::cancel)
+    }
+
+    /// Idempotent rational normal form.
+    #[wasm_bindgen(js_name = ratNormal)]
+    pub fn rat_normal(&self) -> Result<ZymExpr> {
+        self.rewrite(zym_rules::rat_normal)
+    }
+
+    /// Flattened `[numerator, denominator]` with exact cancellation.
+    #[wasm_bindgen(js_name = asNumerDenomFlat)]
+    pub fn as_numer_denom_flat(&self) -> Result<Vec<ZymExpr>> {
+        let arena = self.ctx.read()?;
+        let (num, den) = zym_rules::as_numer_denom_flat(&arena, self.id);
+        Ok(vec![
+            ZymExpr::new(Arc::clone(&self.ctx), num),
+            ZymExpr::new(Arc::clone(&self.ctx), den),
+        ])
+    }
+
+    /// `cancel()` plus the observable guard status.
+    #[wasm_bindgen(js_name = cancelWithStatus)]
+    pub fn cancel_with_status(&self) -> Result<ZymCancelResult> {
+        let arena = self.ctx.read()?;
+        let (id, status) = zym_rules::cancel_with_status(&arena, self.id);
+        let status = match status {
+            zym_rules::CancelStatus::Exact => "Exact",
+            zym_rules::CancelStatus::CoprimeScreened => "CoprimeScreened",
+            zym_rules::CancelStatus::SkippedOpsLimit => "SkippedOpsLimit",
+            zym_rules::CancelStatus::SkippedTermsLimit => "SkippedTermsLimit",
+        };
+        Ok(ZymCancelResult {
+            expr: ZymExpr::new(Arc::clone(&self.ctx), id),
+            status: status.to_string(),
+        })
+    }
+
+    /// Exact cancellation that bypasses the guards.
+    #[wasm_bindgen(js_name = cancelExact)]
+    pub fn cancel_exact(&self) -> Result<ZymExpr> {
+        self.rewrite(zym_rules::cancel_exact)
+    }
+
+    /// `true` when structurally zero or zero after `ratNormal()`.
+    #[wasm_bindgen(js_name = isZeroSymbolic)]
+    pub fn is_zero_symbolic(&self) -> Result<bool> {
+        let arena = self.ctx.read()?;
+        if arena.op(self.id) == Op::Zero {
+            return Ok(true);
+        }
+        let normal = zym_rules::rat_normal(&arena, self.id);
+        Ok(arena.op(normal) == Op::Zero)
+    }
+
+    /// Exact `[numerator, denominator]` decimal strings for rationals.
+    #[wasm_bindgen(js_name = asRational)]
+    pub fn as_rational(&self) -> Result<Option<Vec<String>>> {
+        let arena = self.ctx.read()?;
+        let Some(coeff) = arena.coeff_of(self.id) else {
+            return Ok(None);
+        };
+        let text = arena.coeff_to_string(coeff);
+        Ok(Some(match text.split_once('/') {
+            Some((num, den)) => vec![num.to_string(), den.to_string()],
+            None => vec![text, "1".to_string()],
+        }))
+    }
+
+    /// Builds `RootOf(poly, var, index)`.
+    #[wasm_bindgen(js_name = rootOf)]
+    pub fn root_of(poly: &ZymExpr, var: &ZymExpr, index: u32) -> Result<ZymExpr> {
+        if !Arc::ptr_eq(&poly.ctx, &var.ctx) {
+            return Err(invalid(
+                "rootOf(poly, var, index) needs expressions from one context",
+            ));
+        }
+        let arena = poly.ctx.read()?;
+        let id = arena.root_of(RegionKind::Base, poly.id, var.id, index as usize);
+        Ok(ZymExpr::new(Arc::clone(&poly.ctx), id))
+    }
+
+    /// `[poly, var, index]` for a `RootOf` node.
+    #[wasm_bindgen(js_name = rootOfParts)]
+    pub fn root_of_parts(&self) -> Result<Option<ZymRootOfParts>> {
+        let arena = self.ctx.read()?;
+        Ok(arena
+            .root_of_parts(self.id)
+            .map(|(poly, var, index)| ZymRootOfParts {
+                poly: ZymExpr::new(Arc::clone(&self.ctx), poly),
+                var: ZymExpr::new(Arc::clone(&self.ctx), var),
+                index: index as u32,
+            }))
+    }
+
+    /// Numerically evaluates a `RootOf` node.
+    #[wasm_bindgen(js_name = rootApprox)]
+    pub fn root_approx(&self, dps: u32) -> Result<ZymExpr> {
+        let arena = self.ctx.read()?;
+        let id = zym_poly::root_approx(&arena, RegionKind::Base, self.id, dps)
+            .map_err(|e| invalid(e.to_string()))?;
+        Ok(ZymExpr::new(Arc::clone(&self.ctx), id))
+    }
+
+    /// Descending polynomial coefficients in `var`.
+    #[wasm_bindgen(js_name = polyCoeffs)]
+    pub fn poly_coeffs(&self, var: &ZymExpr) -> Result<Vec<ZymExpr>> {
+        let arena = self.ctx.read()?;
+        let sym = self.symbol_of(&arena, var, "polyCoeffs() variable")?;
+        let coeffs = zym_rules::poly_coeffs(&arena, self.id, sym)
+            .map_err(|e| invalid(format!("polyCoeffs() needs a polynomial: {e:?}")))?;
+        Ok(coeffs
+            .into_iter()
+            .map(|id| ZymExpr::new(Arc::clone(&self.ctx), id))
+            .collect())
+    }
+
+    /// All roots in `var`, aggregated with multiplicity.
+    #[wasm_bindgen(js_name = rootsWithMultiplicity)]
+    pub fn roots_with_multiplicity(&self, var: &ZymExpr) -> Result<Vec<ZymFactor>> {
+        let roots = {
+            let arena = self.ctx.read()?;
+            let sym = self.symbol_of(&arena, var, "rootsWithMultiplicity() variable")?;
+            zym_rules::roots_with_multiplicity(&arena, self.id, sym)
+        };
+        Ok(roots
+            .into_iter()
+            .map(|(id, multiplicity)| ZymFactor {
+                factor: ZymExpr::new(Arc::clone(&self.ctx), id),
+                multiplicity,
+            })
+            .collect())
+    }
+
+    /// Exact irreducible factorization `(unit, factors)`.
+    #[wasm_bindgen(js_name = factorList)]
+    pub fn factor_list(&self) -> Result<Vec<ZymFactor>> {
+        let (unit, factors) = {
+            let arena = self.ctx.read()?;
+            zym_rules::factor_list(&arena, self.id)
+        };
+        let mut out = Vec::with_capacity(factors.len() + 1);
+        out.push(ZymFactor {
+            factor: ZymExpr::new(Arc::clone(&self.ctx), unit),
+            multiplicity: 0,
+        });
+        out.extend(factors.into_iter().map(|(id, multiplicity)| ZymFactor {
+            factor: ZymExpr::new(Arc::clone(&self.ctx), id),
+            multiplicity,
+        }));
+        Ok(out)
+    }
+
+    /// Expansion through `(var - point)^degree`, without `O(...)`.
+    #[cfg(feature = "calculus")]
+    #[wasm_bindgen(js_name = seriesTerms)]
+    pub fn series_terms(&self, var: &ZymExpr, x0: JsValue, degree: Option<u32>) -> Result<ZymExpr> {
+        let arena = self.ctx.read()?;
+        let sym = self.symbol_of(&arena, var, "seriesTerms() variable")?;
+        let point = if x0.is_undefined() || x0.is_null() {
+            arena.int(RegionKind::Base, 0)
+        } else {
+            coerce(&arena, &self.ctx, &x0, "seriesTerms() point")?
+        };
+        let id = zym_calculus::series_terms(&arena, self.id, sym, point, degree.unwrap_or(6));
+        Ok(ZymExpr::new(Arc::clone(&self.ctx), id))
     }
 
     /// Factor a polynomial expression.
@@ -685,6 +927,16 @@ impl ZymExpr {
         ))
     }
 
+    /// Exact structural replacement (`Basic.xreplace`) of `from` by `to`.
+    #[wasm_bindgen(js_name = xreplace)]
+    pub fn xreplace(&self, from: &ZymExpr, to: &ZymExpr) -> Result<ZymExpr> {
+        self.ensure_same_ctx(from)?;
+        self.ensure_same_ctx(to)?;
+        let arena = self.ctx.read()?;
+        let id = zym_rules::xreplace(&arena, RegionKind::Base, self.id, &[(from.id, to.id)]);
+        Ok(ZymExpr::new(Arc::clone(&self.ctx), id))
+    }
+
     // ---------------- Circuit ----------------
 
     /// Folds nested `parallel(a, b || c)` into one native `Parallel` node.
@@ -714,6 +966,7 @@ impl ZymExpr {
     }
 
     /// Taylor expansion around `x0` (default `0`) up to `order` (default 6).
+    #[cfg(feature = "calculus")]
     pub fn series(&self, var: &ZymExpr, x0: JsValue, order: Option<u32>) -> Result<ZymExpr> {
         let point = if x0.is_undefined() || x0.is_null() {
             None
@@ -728,6 +981,7 @@ impl ZymExpr {
     }
 
     /// One-sided (`"+"` / `"-"`) or two-sided (`"+-"`, default) limit.
+    #[cfg(feature = "calculus")]
     pub fn limit(&self, var: &ZymExpr, x0: JsValue, dir: Option<String>) -> Result<ZymExpr> {
         let point = {
             let arena = self.ctx.read()?;
@@ -740,6 +994,7 @@ impl ZymExpr {
     }
 
     /// Antiderivative, or the definite integral when both bounds are given.
+    #[cfg(feature = "calculus")]
     pub fn integrate(&self, var: &ZymExpr, lo: JsValue, hi: JsValue) -> Result<ZymExpr> {
         let has_lo = !(lo.is_undefined() || lo.is_null());
         let has_hi = !(hi.is_undefined() || hi.is_null());
@@ -766,6 +1021,7 @@ impl ZymExpr {
     }
 
     /// Closed form of `sum(self, var = lo..hi)`.
+    #[cfg(feature = "calculus")]
     pub fn summation(&self, var: &ZymExpr, lo: JsValue, hi: JsValue) -> Result<ZymExpr> {
         let (lo, hi) = {
             let arena = self.ctx.read()?;
@@ -848,6 +1104,7 @@ impl ZymExpr {
     }
 
     /// Taylor expansion (native core); `None` expands around 0.
+    #[cfg(feature = "calculus")]
     #[doc(hidden)]
     pub fn series_native(
         &self,
@@ -875,6 +1132,7 @@ impl ZymExpr {
     }
 
     /// Limit (native core).
+    #[cfg(feature = "calculus")]
     #[doc(hidden)]
     pub fn limit_native(
         &self,
@@ -902,6 +1160,7 @@ impl ZymExpr {
     }
 
     /// Antiderivative / definite integral (native core).
+    #[cfg(feature = "calculus")]
     #[doc(hidden)]
     pub fn integrate_native(
         &self,
@@ -926,6 +1185,7 @@ impl ZymExpr {
     }
 
     /// Closed-form summation (native core).
+    #[cfg(feature = "calculus")]
     #[doc(hidden)]
     pub fn summation_native(&self, var: &ZymExpr, lo: &ZymExpr, hi: &ZymExpr) -> Result<ZymExpr> {
         let var = self.symbol_id_of(var, "summation() variable")?;

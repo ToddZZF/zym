@@ -725,6 +725,19 @@ impl Arena {
         arena
     }
 
+    /// Whether both regions can still accept at least `min_nodes` new nodes.
+    ///
+    /// Long-running entry points (`expand`, `groebner`, symbolic solves) use
+    /// this to fail gracefully with an exhausted-capacity error instead of
+    /// hitting the `chunked arena exhausted` panic deep inside interning. The
+    /// hot `intern_raw` path itself is untouched.
+    #[inline]
+    pub fn has_headroom(&self, min_nodes: usize) -> bool {
+        let cap = ChunkedVec::<Node8, NODE_CHUNK_SHIFT>::CAPACITY;
+        self.base.nodes.len().saturating_add(min_nodes) <= cap
+            && self.scratch.nodes.len().saturating_add(min_nodes) <= cap
+    }
+
     #[inline(always)]
     pub fn region(&self, kind: RegionKind) -> &RegionStorage {
         match kind {

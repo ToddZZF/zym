@@ -1521,10 +1521,17 @@ pub enum PolyRoot {
     Numeric([f64; 2]),
 }
 
-/// Builds a canonical `RootOf(poly, index)` node.
+/// Builds a canonical `RootOf(poly, index)` node in the legacy two-child
+/// encoding (the variable is inferred from the polynomial).
 pub fn root_of_node(arena: &Arena, poly: ExprId, index: u32) -> ExprId {
     let idx = arena.int(base(), index as i64);
     arena.intern_ext(base(), ExtNode::new(ExtKind::RootOf, 0, 0, 0), &[poly, idx])
+}
+
+/// Builds the modern `RootOf(poly, var, index)` node (children `[poly, var]`,
+/// index in the extension auxiliary field).
+pub fn root_of_node_with_var(arena: &Arena, poly: ExprId, var: ExprId, index: u32) -> ExprId {
+    arena.root_of(base(), poly, var, index as usize)
 }
 
 /// Canonical `RootOf` ordering: real roots ascending first, then non-real

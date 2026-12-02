@@ -50,11 +50,40 @@ pub fn evalf_mp(
     prec_bits: u32,
     chop: bool,
 ) -> ExprId {
+    evalf_mp_with_root_eval(
+        arena,
+        region,
+        root,
+        prec_bits,
+        chop,
+        &mut |_, _, _, _, _| None,
+    )
+}
+
+/// [`evalf_mp`] with a hook for evaluating `ExtKind::RootOf` nodes.
+///
+/// `zym-core` deliberately knows nothing about polynomial root finding, so the
+/// closure is supplied by `zym-poly` / `zym-rules` where both the arena and
+/// the high-precision root finder are available. The closure receives
+/// `(poly, var, index, work_prec)` and returns `None` when the polynomial
+/// still has free parameters, in which case the `RootOf` node is preserved
+/// symbolically.
+pub fn evalf_mp_with_root_eval<F>(
+    arena: &Arena,
+    region: RegionKind,
+    root: ExprId,
+    prec_bits: u32,
+    chop: bool,
+    root_eval: &mut F,
+) -> ExprId
+where
+    F: FnMut(&Arena, ExprId, ExprId, usize, u32) -> Option<BigComplex>,
+{
     let prec = prec_bits.max(53);
     let mut work = prec.saturating_add(32);
     let cap = prec.saturating_mul(8).saturating_add(256).max(work);
     loop {
-        let (out, max_loss) = eval_pass(arena, region, root, prec, work, chop);
+        let (out, max_loss) = eval_pass(arena, region, root, prec, work, chop, root_eval);
         let too_much = max_loss > work.saturating_sub(prec.saturating_add(8));
         if too_much && work < cap {
             let next = work.saturating_mul(2).min(cap);
@@ -218,14 +247,18 @@ fn eval_custom(name: &str, args: &[ConstVal], work: u32) -> Option<BigComplex> {
     }
 }
 
-fn eval_pass(
+fn eval_pass<F>(
     arena: &Arena,
     region: RegionKind,
     root: ExprId,
     prec: u32,
     work: u32,
     chop: bool,
-) -> (ExprId, u32) {
+    root_eval: &mut F,
+) -> (ExprId, u32)
+where
+    F: FnMut(&Arena, ExprId, ExprId, usize, u32) -> Option<BigComplex>,
+{
     let mut memo: HashMap<ExprId, Eval> = HashMap::new();
     let mut stack: Vec<Task> = Vec::new();
     stack.push(Task::Visit(root));
@@ -256,6 +289,24 @@ fn eval_pass(
                     continue;
                 }
                 let n = arena.node(id);
+                // A `RootOf` node is not evaluated from its children: the
+                // polynomial still contains its own variable. Delegate to the
+                // supplied numerical root hook instead (no-op in `zym-core`).
+                if n.op() == Op::Ext && arena.ext_of(id).map(|e| e.kind) == Some(ExtKind::RootOf) {
+                    if let Some((poly, var, index)) = arena.root_of_parts(id) {
+                        if let Some(z) = root_eval(arena, poly, var, index, work) {
+                            let node = emit_complex(arena, region, &z, prec, chop);
+                            memo.insert(
+                                id,
+                                Eval {
+                                    node,
+                                    val: Some(ConstVal::exact(z)),
+                                },
+                            );
+                            continue;
+                        }
+                    }
+                }
                 let children = arena.children_of(id);
                 let mut evals: Vec<Eval> = Vec::with_capacity(children.len());
                 let mut all_const = true;

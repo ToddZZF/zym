@@ -336,7 +336,8 @@ fn symbol_assumptions_drive_ask() {
     assert_eq!(arena.ask(xs, Predicate::Positive), Tri::True);
     assert_eq!(arena.ask(xs, Predicate::Real), Tri::True);
     assert_eq!(arena.ask(xs, Predicate::NonZero), Tri::True);
-    assert_eq!(arena.ask(xs, Predicate::Negative), Tri::Unknown);
+    // SymPy: `Symbol("x", positive=True).is_negative is False`.
+    assert_eq!(arena.ask(xs, Predicate::Negative), Tri::False);
 
     let plain = arena.intern_sym(b, arena.symbol("y"));
     assert_eq!(arena.ask(plain, Predicate::Positive), Tri::Unknown);
@@ -441,7 +442,8 @@ fn float_leaf_facts() {
     assert_eq!(arena.ask(f, Predicate::Real), Tri::True);
     assert_eq!(arena.ask(f, Predicate::Positive), Tri::True);
     assert_eq!(arena.ask(f, Predicate::Finite), Tri::True);
-    assert_eq!(arena.ask(f, Predicate::Integer), Tri::Unknown);
+    // SymPy: `Float(2.5).is_integer is False`.
+    assert_eq!(arena.ask(f, Predicate::Integer), Tri::False);
     let z = arena.float(b, 0.0);
     assert_eq!(arena.ask(z, Predicate::NonZero), Tri::False);
 }

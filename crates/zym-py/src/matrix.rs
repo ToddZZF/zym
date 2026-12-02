@@ -521,6 +521,41 @@ impl PyMatrix {
             ));
         }
         let ctx = first_expr_ctx(data).unwrap_or_else(crate::context::global_state);
+        // A foreign 2-D container (notably `sympy.Matrix`) exposes `rows`,
+        // `cols` and `tolist()`. Preserve its exact shape instead of
+        // flattening it into a column vector.
+        if !data.is_instance_of::<PyList>() && !data.is_instance_of::<PyTuple>() {
+            if let (Ok(rows_attr), Ok(cols_attr), Ok(tolist)) = (
+                data.getattr("rows"),
+                data.getattr("cols"),
+                data.getattr("tolist"),
+            ) {
+                let n_rows: usize = rows_attr
+                    .extract()
+                    .map_err(|_| type_err("matrix `.rows` must be an integer"))?;
+                let n_cols: usize = cols_attr
+                    .extract()
+                    .map_err(|_| type_err("matrix `.cols` must be an integer"))?;
+                let nested = tolist.call0()?;
+                let pending = prepare_rows(&ctx, &nested)?;
+                if pending.len() != n_rows || pending.iter().any(|row| row.len() != n_cols) {
+                    return Err(value(
+                        "foreign matrix tolist() shape does not match rows/cols",
+                    ));
+                }
+                let entries = {
+                    let arena = ctx.read()?;
+                    mount_rows(&pending, &arena)?
+                        .into_iter()
+                        .flatten()
+                        .collect()
+                };
+                return Ok(Self::from_matrix(
+                    ctx,
+                    SymMatrix::new(n_rows, n_cols, entries),
+                ));
+            }
+        }
         // Empty literal -> 0x0 matrix (eigenvals() then returns {}).
         if (data.is_instance_of::<PyList>() || data.is_instance_of::<PyTuple>())
             && data.len().unwrap_or(1) == 0
@@ -614,11 +649,45 @@ impl PyMatrix {
             .unbind())
     }
 
-    /// Pickle support for multiprocessing payloads (row-major entry lists).
+    /// Pickle support for multiprocessing payloads.
+    ///
+    /// The payload is `(lossless row text, [(symbol, assumption_bits)])` so a
+    /// worker restores both the exact entries and the symbol assumptions.
     fn __reduce__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let rows = self.tolist(py)?;
+        let (rows, assumptions) = {
+            let arena = self.ctx.read()?;
+            let mut rows: Vec<Vec<String>> = Vec::with_capacity(self.m.rows);
+            let mut assumptions: Vec<(String, u32)> = Vec::new();
+            for r in 0..self.m.rows {
+                let mut row = Vec::with_capacity(self.m.cols);
+                for c in 0..self.m.cols {
+                    let id = self.m.get(r, c);
+                    row.push(zym_syntax::format_infix_with_config(
+                        &arena,
+                        id,
+                        &zym_syntax::FormatConfig::default(),
+                    ));
+                    for (name, bits) in crate::expr::free_symbol_assumptions(&arena, id) {
+                        match assumptions.iter_mut().find(|(n, _)| *n == name) {
+                            Some(slot) => slot.1 |= bits,
+                            None => assumptions.push((name, bits)),
+                        }
+                    }
+                }
+                rows.push(row);
+            }
+            (rows, assumptions)
+        };
         let rebuild = py.import("zym")?.getattr("_rebuild_matrix")?;
-        let args = PyTuple::new(py, [rows])?;
+        let list = pyo3::types::PyList::empty(py);
+        for (name, bits) in assumptions {
+            list.append((name, bits))?;
+        }
+        let pyrows = pyo3::types::PyList::empty(py);
+        for row in rows {
+            pyrows.append(pyo3::types::PyList::new(py, row)?)?;
+        }
+        let args = PyTuple::new(py, [pyrows.into_any(), list.into_any()])?;
         Ok(PyTuple::new(py, [rebuild, args.into_any()])?
             .into_any()
             .unbind())
@@ -1014,6 +1083,85 @@ impl PyMatrix {
         self.transpose_prop()
     }
 
+    /// Elementwise complex conjugate.
+    fn conjugate(&self, py: Python<'_>) -> PyResult<PyMatrix> {
+        let ctx = Arc::clone(&self.ctx);
+        let worker = Arc::clone(&ctx);
+        let m = self.m.clone();
+        let entries = py.detach(move || -> PyResult<Vec<ExprId>> {
+            let arena = worker.read()?;
+            Ok(m.entries
+                .iter()
+                .map(|&e| zym_rules::conjugate_expr(&arena, RegionKind::Base, e))
+                .collect())
+        })?;
+        Ok(PyMatrix::from_matrix(
+            ctx,
+            SymMatrix::new(self.m.rows, self.m.cols, entries),
+        ))
+    }
+
+    /// Conjugate transpose (`M.H`).
+    #[getter(H)]
+    fn conjugate_transpose(&self, py: Python<'_>) -> PyResult<PyMatrix> {
+        let ctx = Arc::clone(&self.ctx);
+        let worker = Arc::clone(&ctx);
+        let m = self.m.clone();
+        let entries = py.detach(move || -> PyResult<Vec<ExprId>> {
+            let arena = worker.read()?;
+            let mut entries = Vec::with_capacity(m.entries.len());
+            for c in 0..m.cols {
+                for r in 0..m.rows {
+                    entries.push(zym_rules::conjugate_expr(
+                        &arena,
+                        RegionKind::Base,
+                        m.get(r, c),
+                    ));
+                }
+            }
+            Ok(entries)
+        })?;
+        Ok(PyMatrix::from_matrix(
+            ctx,
+            SymMatrix::new(self.m.cols, self.m.rows, entries),
+        ))
+    }
+
+    /// Frobenius norm (`sqrt(sum |a_ij|^2)`), matching `sympy.Matrix.norm()`.
+    fn norm(&self, py: Python<'_>) -> PyResult<PyExpr> {
+        let ctx = Arc::clone(&self.ctx);
+        let worker = Arc::clone(&ctx);
+        let m = self.m.clone();
+        let id = py.detach(move || -> PyResult<ExprId> {
+            let arena = worker.read()?;
+            let mut terms = Vec::with_capacity(m.entries.len());
+            for &entry in &m.entries {
+                let magnitude = arena.fun(RegionKind::Base, zym_core::FunKind::Abs, &[entry]);
+                terms.push(arena.pow(RegionKind::Base, magnitude, arena.int(RegionKind::Base, 2)));
+            }
+            let sum = arena.add(RegionKind::Base, &terms);
+            Ok(arena.fun(RegionKind::Base, zym_core::FunKind::Sqrt, &[sum]))
+        })?;
+        Ok(PyExpr::new(ctx, id))
+    }
+
+    /// Nullspace basis, one column vector per basis element.
+    fn nullspace(&self, py: Python<'_>) -> PyResult<Vec<PyMatrix>> {
+        let ctx = Arc::clone(&self.ctx);
+        let worker = Arc::clone(&ctx);
+        let m = self.m.clone();
+        let vectors = py.detach(move || -> PyResult<Vec<Vec<ExprId>>> {
+            let arena = worker.read()?;
+            Ok(zym_linalg::nullspace(&arena, &m))
+        })?;
+        Ok(vectors
+            .into_iter()
+            .map(|entries| {
+                PyMatrix::from_matrix(Arc::clone(&ctx), SymMatrix::new(entries.len(), 1, entries))
+            })
+            .collect())
+    }
+
     /// Matrix inverse.
     fn inv(&self, py: Python<'_>) -> PyResult<PyMatrix> {
         let ctx = Arc::clone(&self.ctx);
@@ -1199,7 +1347,7 @@ impl PyMatrix {
             .m
             .entries
             .iter()
-            .map(|&e| zym_core::evalf_mp(&arena, RegionKind::Base, e, prec, chop))
+            .map(|&e| zym_poly::evalf_mp_full(&arena, RegionKind::Base, e, prec, chop))
             .collect();
         drop(arena);
         Ok(PyMatrix::from_matrix(

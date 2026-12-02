@@ -180,7 +180,7 @@ pub(crate) fn mul_view(arena: &Arena, id: ExprId, order: DisplayOrder) -> MulVie
             _ => num.push(child),
         }
     }
-    if order == DisplayOrder::Pretty {
+    if order != DisplayOrder::Canonical {
         sort_factors(arena, &mut num);
         den.zym_stable_by(|a, b| compare_by_name(arena, a.base, b.base));
     }
@@ -268,38 +268,115 @@ pub(crate) fn add_terms(arena: &Arena, id: ExprId, order: DisplayOrder) -> Vec<A
             neg: leading_neg(arena, child),
         })
         .collect();
-    if order == DisplayOrder::Pretty {
-        // Precompute the keys once per term: the comparator would otherwise
-        // rescan the subtree O(n log n) times.
-        let mut keyed: Vec<(bool, bool, u32, Option<&str>, AddTerm)> = terms
-            .iter()
-            .map(|t| {
-                (
-                    is_constant_term(arena, t.id),
-                    t.neg,
-                    term_degree(arena, t.id),
-                    primary_name(arena, t.id),
-                    *t,
-                )
-            })
-            .collect();
-        keyed.zym_stable_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then_with(|| a.1.cmp(&b.1))
-                .then_with(|| b.2.cmp(&a.2))
-                .then_with(|| match (a.3, b.3) {
-                    (Some(x), Some(y)) => x.cmp(y),
-                    (Some(_), None) => std::cmp::Ordering::Less,
-                    (None, Some(_)) => std::cmp::Ordering::Greater,
-                    (None, None) => std::cmp::Ordering::Equal,
+    match order {
+        DisplayOrder::Pretty => {
+            // Precompute the keys once per term: the comparator would
+            // otherwise rescan the subtree O(n log n) times.
+            let mut keyed: Vec<(bool, bool, u32, Option<&str>, AddTerm)> = terms
+                .iter()
+                .map(|t| {
+                    (
+                        is_constant_term(arena, t.id),
+                        t.neg,
+                        term_degree(arena, t.id),
+                        primary_name(arena, t.id),
+                        *t,
+                    )
                 })
-                .then_with(|| arena.cmp_canonical(a.4.id, b.4.id))
-        });
-        for (slot, (_, _, _, _, term)) in terms.iter_mut().zip(keyed) {
-            *slot = term;
+                .collect();
+            keyed.zym_stable_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| b.2.cmp(&a.2))
+                    .then_with(|| match (a.3, b.3) {
+                        (Some(x), Some(y)) => x.cmp(y),
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (None, None) => std::cmp::Ordering::Equal,
+                    })
+                    .then_with(|| arena.cmp_canonical(a.4.id, b.4.id))
+            });
+            for (slot, (_, _, _, _, term)) in terms.iter_mut().zip(keyed) {
+                *slot = term;
+            }
         }
+        DisplayOrder::Sympy => sort_sympy_terms(arena, &mut terms),
+        DisplayOrder::Canonical => {}
     }
     terms
+}
+
+/// SymPy `Add` ordering: descending total degree, then descending
+/// lexicographic exponent vector over alphabetically sorted symbols.
+fn sort_sympy_terms(arena: &Arena, terms: &mut [AddTerm]) {
+    // Collect the union of symbol names in deterministic alphabetical order.
+    let mut names: Vec<&str> = Vec::new();
+    let mut stack: Vec<ExprId> = terms.iter().map(|t| t.id).collect();
+    let mut seen: Vec<ExprId> = Vec::new();
+    while let Some(id) = stack.pop() {
+        if seen.contains(&id) {
+            continue;
+        }
+        seen.push(id);
+        if arena.op(id) == Op::Sym {
+            let name = sym_name(arena, id);
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        stack.extend_from_slice(arena.children_of(id));
+    }
+    names.sort_unstable();
+    let mut vectors: Vec<Vec<u32>> = Vec::with_capacity(terms.len());
+    for term in terms.iter() {
+        let mut exps = vec![0u32; names.len()];
+        collect_exponents(arena, term.id, &names, &mut exps, 1);
+        vectors.push(exps);
+    }
+    let mut order: Vec<usize> = (0..terms.len()).collect();
+    order.zym_stable_by(|&a, &b| {
+        let da: u32 = vectors[a].iter().sum();
+        let db: u32 = vectors[b].iter().sum();
+        db.cmp(&da)
+            .then_with(|| vectors[b].cmp(&vectors[a]))
+            .then_with(|| arena.cmp_canonical(terms[a].id, terms[b].id))
+    });
+    let sorted: Vec<AddTerm> = order.iter().map(|&i| terms[i]).collect();
+    terms.copy_from_slice(&sorted);
+}
+
+fn collect_exponents(arena: &Arena, id: ExprId, names: &[&str], out: &mut [u32], scale: u32) {
+    match arena.op(id) {
+        Op::Sym => {
+            if let Some(index) = names.iter().position(|&name| name == sym_name(arena, id)) {
+                out[index] = out[index].saturating_add(scale);
+            }
+        }
+        Op::Mul => {
+            for &child in arena.children_of(id) {
+                collect_exponents(arena, child, names, out, scale);
+            }
+        }
+        Op::Pow => {
+            let children = arena.children_of(id);
+            if children.len() == 2 {
+                if let Some(coeff) = arena.coeff_of(children[1]) {
+                    if let Some(k) = arena.coeff_to_i64(coeff_region(coeff), coeff) {
+                        if k > 0 {
+                            collect_exponents(
+                                arena,
+                                children[0],
+                                names,
+                                out,
+                                scale.saturating_mul(k.min(u32::MAX as i64) as u32),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Whether a term is a bare constant leaf (numbers, `pi`, floats, ...).

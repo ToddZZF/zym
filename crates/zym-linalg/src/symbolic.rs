@@ -1189,6 +1189,11 @@ pub fn solve(arena: &Arena, m: &SymMatrix, b: &[ExprId]) -> Option<Vec<ExprId>> 
     if m.rows != m.cols {
         return None;
     }
+    // Bail out cleanly before a fill-in-heavy symbolic elimination exhausts
+    // the arena (the intern path itself stays untouched).
+    if !arena.has_headroom(1024) {
+        return None;
+    }
     if m.rows == 0 {
         return Some(vec![ExprId::ZERO; m.cols]);
     }

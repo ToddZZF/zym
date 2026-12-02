@@ -68,3 +68,5 @@ Thumbs.db
 # wasm-bindgen / wasm-pack output packages
 crates/zym-wasm/pkg/
 crates/zym-wasm/pkg-simd/
+crates/zym-wasm/pkg-lite/
+crates/zym-wasm/pkg-lite-simd/

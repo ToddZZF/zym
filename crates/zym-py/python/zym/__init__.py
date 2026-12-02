@@ -15,18 +15,97 @@ from ._zym import __version__  # noqa: F401
 from ._zym import _const_from_id  # noqa: F401  (used by Expr.func for constants)
 
 
-def _rebuild_expr(text: str):
-    """Unpickle hook: rebuild an expression from its lossless infix form."""
-    from ._zym import parse
+_ASSUMPTION_BITS = (
+    (1 << 0, "real"),
+    (1 << 1, "complex"),
+    (1 << 2, "integer"),
+    (1 << 3, "rational"),
+    (1 << 4, "positive"),
+    (1 << 5, "nonnegative"),
+    (1 << 6, "negative"),
+    (1 << 7, "nonpositive"),
+    (1 << 8, "nonzero"),
+    (1 << 9, "finite"),
+    (1 << 10, "even"),
+    (1 << 11, "odd"),
+    (1 << 12, "zero"),
+)
 
-    return parse(text)
+_pickle_contexts: dict = {}
 
 
-def _rebuild_matrix(rows):
-    """Unpickle hook: rebuild a matrix from its row-major entry lists."""
+def _bits_to_kwargs(bits: int) -> dict:
+    return {name: True for bit, name in _ASSUMPTION_BITS if bits & bit}
+
+
+def _context_for_assumptions(assumptions):
+    """Returns a context whose symbols carry exactly these assumptions.
+
+    The default context is reused when it can accept the symbols; a conflicting
+    pre-existing symbol silently falls back to a private, cached context, so
+    unpickling never raises an assumption-conflict error.
+    """
+    from ._zym import Context, default_context
+
+    key = tuple(sorted((name, int(bits)) for name, bits in assumptions))
+    if not key:
+        return default_context()
+    cached = _pickle_contexts.get(key)
+    if cached is not None:
+        return cached
+    kwargs = [(name, _bits_to_kwargs(bits)) for name, bits in key]
+    ctx = default_context()
+    try:
+        for name, opts in kwargs:
+            ctx.symbol(name, **opts)
+    except ValueError:
+        ctx = Context()
+        for name, opts in kwargs:
+            ctx.symbol(name, **opts)
+    _pickle_contexts[key] = ctx
+    return ctx
+
+
+class CancelStatus:
+    """Observable outcomes of :func:`cancel_with_status`."""
+
+    Exact = "Exact"
+    CoprimeScreened = "CoprimeScreened"
+    SkippedOpsLimit = "SkippedOpsLimit"
+    SkippedTermsLimit = "SkippedTermsLimit"
+
+
+def cancel_with_status(expr):
+    """``(cancelled, status)`` with the exact-path guard status."""
+    return expr.cancel_with_status()
+
+
+def cancel_exact(expr):
+    """Exact cancellation that bypasses the operation/term guards."""
+    return expr.cancel_exact()
+
+
+def _rebuild_expr(text: str, assumptions=()):
+    """Unpickle hook: rebuild an expression and its symbol assumptions."""
+    ctx = _context_for_assumptions(assumptions)
+    return ctx.parse(text)
+
+
+def _rebuild_matrix(rows, assumptions=()):
+    """Unpickle hook: rebuild a matrix from lossless entry text.
+
+    Also accepts already-materialised ``Expr`` entries so payloads produced by
+    older Zym releases keep unpickling.
+    """
     from ._zym import Matrix
 
-    return Matrix(rows)
+    ctx = _context_for_assumptions(assumptions)
+    return Matrix(
+        [
+            [entry if isinstance(entry, Expr) else ctx.parse(entry) for entry in row]
+            for row in rows
+        ]
+    )
 
 from .sympy_bridge import from_sympy, to_sympy  # noqa: F401
 from .compare import (  # noqa: F401

@@ -34,9 +34,12 @@ impl Assumptions {
     pub const FINITE: Self = Self(1 << 9);
     pub const EVEN: Self = Self(1 << 10);
     pub const ODD: Self = Self(1 << 11);
+    /// Explicit `zero=True` (SymPy distinguishes it from merely `nonnegative`
+    /// and `nonpositive`).
+    pub const ZERO: Self = Self(1 << 12);
 
     /// Union of every representable assumption bit.
-    pub const ALL: Self = Self((1 << 12) - 1);
+    pub const ALL: Self = Self((1 << 13) - 1);
 
     #[inline(always)]
     pub const fn contains(self, other: Self) -> bool {
@@ -64,6 +67,15 @@ impl Assumptions {
             }
             if a & Self::NEGATIVE.0 != 0 {
                 a |= Self::NONPOSITIVE.0 | Self::NONZERO.0 | Self::REAL.0 | Self::FINITE.0;
+            }
+            if a & Self::ZERO.0 != 0 {
+                a |= Self::NONNEGATIVE.0
+                    | Self::NONPOSITIVE.0
+                    | Self::INTEGER.0
+                    | Self::RATIONAL.0
+                    | Self::REAL.0
+                    | Self::FINITE.0
+                    | Self::EVEN.0;
             }
             if a & (Self::EVEN.0 | Self::ODD.0) != 0 {
                 a |= Self::INTEGER.0;
@@ -97,6 +109,9 @@ impl Assumptions {
         if negative && nonneg {
             return Err(AssumptionError::NegativeAndNonNegative);
         }
+        if closed.contains(Self::ZERO) && nonzero {
+            return Err(AssumptionError::ZeroAndNonZero);
+        }
         if nonzero && nonneg && nonpos {
             return Err(AssumptionError::NonZeroAndBothNonSigns);
         }
@@ -124,7 +139,7 @@ impl std::ops::BitOrAssign for Assumptions {
 
 impl std::fmt::Debug for Assumptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        const NAMES: [(&str, u32); 12] = [
+        const NAMES: [(&str, u32); 13] = [
             ("real", Assumptions::REAL.0),
             ("complex", Assumptions::COMPLEX.0),
             ("integer", Assumptions::INTEGER.0),
@@ -137,6 +152,7 @@ impl std::fmt::Debug for Assumptions {
             ("finite", Assumptions::FINITE.0),
             ("even", Assumptions::EVEN.0),
             ("odd", Assumptions::ODD.0),
+            ("zero", Assumptions::ZERO.0),
         ];
         let mut first = true;
         for (name, bit) in NAMES {
@@ -163,6 +179,7 @@ pub enum AssumptionError {
     NegativeAndNonNegative,
     NonZeroAndBothNonSigns,
     EvenAndOdd,
+    ZeroAndNonZero,
 }
 
 impl std::fmt::Display for AssumptionError {
@@ -175,6 +192,7 @@ impl std::fmt::Display for AssumptionError {
                 "nonzero with both nonnegative and nonpositive implies zero"
             }
             Self::EvenAndOdd => "even and odd are contradictory",
+            Self::ZeroAndNonZero => "zero and nonzero are contradictory",
         };
         f.write_str(msg)
     }
@@ -198,10 +216,11 @@ pub enum Predicate {
     Finite = 9,
     Even = 10,
     Odd = 11,
+    Zero = 12,
 }
 
 impl Predicate {
-    pub const ALL: [Predicate; 12] = [
+    pub const ALL: [Predicate; 13] = [
         Self::Real,
         Self::Complex,
         Self::Integer,
@@ -214,6 +233,7 @@ impl Predicate {
         Self::Finite,
         Self::Even,
         Self::Odd,
+        Self::Zero,
     ];
 
     #[inline(always)]
@@ -236,6 +256,7 @@ impl Predicate {
             Self::Finite => "finite",
             Self::Even => "even",
             Self::Odd => "odd",
+            Self::Zero => "zero",
         }
     }
 }
@@ -333,16 +354,52 @@ impl Facts {
     }
 
     fn from_assumptions(a: Assumptions) -> Self {
-        // Assumption and predicate bits share the same numbering.
-        Self {
+        // Assumption and predicate bits share the same numbering (including
+        // the new `ZERO` bit).
+        let mut f = Self {
             yes: (a.0 & Assumptions::ALL.0) as u16,
             no: 0,
+        };
+        if a.contains(Assumptions::ZERO) {
+            f.set_false(Predicate::NonZero);
+            f.set_false(Predicate::Positive);
+            f.set_false(Predicate::Negative);
+            f.set_false(Predicate::Odd);
         }
+        // SymPy exposes the complementary negations directly on assumptions
+        // (`Symbol("x", positive=True).is_negative is False`), so record them.
+        if a.contains(Assumptions::POSITIVE) {
+            f.set_false(Predicate::Negative);
+            f.set_false(Predicate::NonPositive);
+            f.set_false(Predicate::Zero);
+        }
+        if a.contains(Assumptions::NEGATIVE) {
+            f.set_false(Predicate::Positive);
+            f.set_false(Predicate::NonNegative);
+            f.set_false(Predicate::Zero);
+        }
+        if a.contains(Assumptions::NONNEGATIVE) {
+            f.set_false(Predicate::Negative);
+        }
+        if a.contains(Assumptions::NONPOSITIVE) {
+            f.set_false(Predicate::Positive);
+        }
+        if a.contains(Assumptions::NONZERO) {
+            f.set_false(Predicate::Zero);
+        }
+        if a.contains(Assumptions::EVEN) {
+            f.set_false(Predicate::Odd);
+        }
+        if a.contains(Assumptions::ODD) {
+            f.set_false(Predicate::Even);
+        }
+        f
     }
 }
 
 fn facts_zero() -> Facts {
     let mut f = Facts::number_atom();
+    f.set_true(Predicate::Zero);
     f.set_true(Predicate::Integer);
     f.set_true(Predicate::Rational);
     f.set_true(Predicate::NonNegative);
@@ -449,6 +506,11 @@ fn facts_const(id: ConstId) -> Facts {
             f.set_true(Predicate::NonZero);
             f.set_false(Predicate::Negative);
             f.set_false(Predicate::NonPositive);
+            // SymPy: `pi.is_integer is False and pi.is_rational is False`.
+            f.set_false(Predicate::Integer);
+            f.set_false(Predicate::Rational);
+            f.set_false(Predicate::Even);
+            f.set_false(Predicate::Odd);
             f
         }
         ConstId::I => {
@@ -542,6 +604,13 @@ fn facts_float(v: f64) -> Facts {
         f.set_true(Predicate::NonNegative);
         f.set_true(Predicate::NonPositive);
         f.set_false(Predicate::NonZero);
+        f.set_false(Predicate::Positive);
+        f.set_false(Predicate::Negative);
+        // SymPy: `Float(0.0).is_integer is True`.
+        f.set_true(Predicate::Integer);
+        f.set_true(Predicate::Rational);
+        f.set_true(Predicate::Even);
+        f.set_false(Predicate::Odd);
     } else {
         f.set_true(Predicate::NonZero);
         if v > 0.0 {
@@ -554,6 +623,15 @@ fn facts_float(v: f64) -> Facts {
             f.set_true(Predicate::NonPositive);
             f.set_false(Predicate::Positive);
             f.set_false(Predicate::NonNegative);
+        }
+        // SymPy: `Float(1.5).is_integer is False`, while an integral
+        // non-zero float (`Float(3.0)`) is deliberately Unknown because the
+        // binary representation is not an exact integer statement.
+        if v.fract() != 0.0 {
+            f.set_false(Predicate::Integer);
+            f.set_false(Predicate::Rational);
+            f.set_false(Predicate::Even);
+            f.set_false(Predicate::Odd);
         }
     }
     f
@@ -569,13 +647,20 @@ fn facts_bigfloat(bf: &crate::mp::BigFloat) -> Facts {
             f.set_false(Predicate::NonZero);
             f.set_false(Predicate::Positive);
             f.set_false(Predicate::Negative);
+            // SymPy: `Float(0, 50).is_integer is True`.
+            f.set_true(Predicate::Integer);
+            f.set_true(Predicate::Rational);
+            f.set_true(Predicate::Even);
+            f.set_false(Predicate::Odd);
         }
         BigFloatVal::Finite { neg: false, .. } => {
             if bf.is_integer() {
-                f.set_true(Predicate::Integer);
-                f.set_true(Predicate::Rational);
+                // SymPy leaves integral non-zero floats Unknown.
             } else {
                 f.set_false(Predicate::Integer);
+                f.set_false(Predicate::Rational);
+                f.set_false(Predicate::Even);
+                f.set_false(Predicate::Odd);
             }
             f.set_true(Predicate::NonZero);
             f.set_true(Predicate::Positive);
@@ -585,10 +670,12 @@ fn facts_bigfloat(bf: &crate::mp::BigFloat) -> Facts {
         }
         BigFloatVal::Finite { neg: true, .. } => {
             if bf.is_integer() {
-                f.set_true(Predicate::Integer);
-                f.set_true(Predicate::Rational);
+                // SymPy leaves integral non-zero floats Unknown.
             } else {
                 f.set_false(Predicate::Integer);
+                f.set_false(Predicate::Rational);
+                f.set_false(Predicate::Even);
+                f.set_false(Predicate::Odd);
             }
             f.set_true(Predicate::NonZero);
             f.set_true(Predicate::Negative);
@@ -632,12 +719,14 @@ fn facts_add(children: &[Facts]) -> Facts {
     if all(Predicate::Integer) {
         f.set_true(Predicate::Integer);
         f.set_true(Predicate::Rational);
-    } else if any_false(Predicate::Integer) {
+    } else if any_false(Predicate::Integer) && all(Predicate::Real) {
+        // A non-real term makes integrality merely unknown in SymPy
+        // (`R1 + I*w`), while a sum of real non-integers is non-integral.
         f.set_false(Predicate::Integer);
     }
     if all(Predicate::Rational) {
         f.set_true(Predicate::Rational);
-    } else if any_false(Predicate::Rational) {
+    } else if any_false(Predicate::Rational) && all(Predicate::Real) {
         f.set_false(Predicate::Rational);
     }
     if all(Predicate::Finite) {
@@ -720,7 +809,7 @@ fn facts_mul(children: &[Facts]) -> Facts {
     if all(Predicate::Integer) {
         f.set_true(Predicate::Integer);
         f.set_true(Predicate::Rational);
-    } else if any_false(Predicate::Integer) {
+    } else if any_false(Predicate::Integer) && all(Predicate::Real) {
         f.set_false(Predicate::Integer);
     }
     if all(Predicate::Rational) {
@@ -1159,6 +1248,7 @@ fn facts_fun(arena: &Arena, id: ExprId, arg: Facts) -> Facts {
             f.set_true(Predicate::Real);
             f.set_true(Predicate::Complex);
             f.set_true(Predicate::NonNegative);
+            f.set_false(Predicate::Negative);
             if arg.is_true(Predicate::NonZero) {
                 f.set_true(Predicate::Positive);
             }

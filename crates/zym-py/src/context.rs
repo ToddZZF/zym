@@ -36,6 +36,8 @@ pub(crate) struct CtxState {
     /// Step 1 still evaluates at binary64; the metadata is retained so Step 2
     /// can switch to multi-precision without changing the public surface.
     float_dps: Mutex<HashMap<ExprId, u32>>,
+    /// Monotonic counter behind `Context.fresh_symbol`.
+    fresh: AtomicU64,
 }
 
 impl CtxState {
@@ -46,6 +48,7 @@ impl CtxState {
             arena: Arc::new(RwLock::new(Arena::new(shards))),
             assumptions: Mutex::new(Vec::new()),
             float_dps: Mutex::new(HashMap::new()),
+            fresh: AtomicU64::new(0),
         }
     }
 
@@ -184,6 +187,7 @@ fn assumption_bit(name: &str) -> Option<Assumptions> {
         "finite" => Assumptions::FINITE,
         "even" => Assumptions::EVEN,
         "odd" => Assumptions::ODD,
+        "zero" => Assumptions::ZERO,
         _ => return None,
     })
 }
@@ -200,7 +204,7 @@ pub(crate) fn assumptions_from_kwargs(kwargs: Option<&Bound<'_, PyDict>>) -> PyR
         let Some(bit) = assumption_bit(&name) else {
             return Err(value(format!(
                 "unknown assumption `{name}`; valid names: real, complex, integer, rational, \
-                 positive, nonnegative, negative, nonpositive, nonzero, finite, even, odd"
+                 positive, nonnegative, negative, nonpositive, zero, nonzero, finite, even, odd"
             )));
         };
         if on {
@@ -309,6 +313,82 @@ impl Context {
     fn symbol(&self, name: &str, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<PyExpr> {
         let bits = assumptions_from_kwargs(kwargs)?;
         self.symbol_with_bits(name, bits)
+    }
+
+    /// Returns a fresh symbol named `prefix + n` that cannot collide with any
+    /// symbol already registered in this context.
+    fn fresh_symbol(&self, prefix: &str) -> PyResult<PyExpr> {
+        let arena = self.state.read()?;
+        loop {
+            let n = self.state.fresh.fetch_add(1, Ordering::Relaxed) + 1;
+            let name = format!("{prefix}{n}");
+            if arena.symbols.lookup(&name).is_some() {
+                continue;
+            }
+            let sym = self.state.symbol(&arena, &name)?;
+            return Ok(PyExpr::new(
+                Arc::clone(&self.state),
+                arena.intern_sym(RegionKind::Base, sym),
+            ));
+        }
+    }
+
+    /// Solves a parametric (possibly nonlinear) system by triangular
+    /// elimination; returns one list of `(var, value)` pairs per branch.
+    fn solve_parametric(
+        &self,
+        py: Python<'_>,
+        eqs: &Bound<'_, PyAny>,
+        vars: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let eqs = crate::poly::collect_items(eqs)?;
+        let vars = crate::poly::collect_items(vars)?;
+        let mut eq_ids = Vec::with_capacity(eqs.len());
+        let mut var_syms = Vec::with_capacity(vars.len());
+        let mut var_exprs = Vec::with_capacity(vars.len());
+        for eq in &eqs {
+            let bound = eq.cast::<PyExpr>()?;
+            let expr = bound.get();
+            if !Arc::ptr_eq(expr.state(), &self.state) {
+                return Err(value(
+                    "solve_parametric() equations must belong to this context",
+                ));
+            }
+            eq_ids.push(expr.id());
+        }
+        for var in &vars {
+            let bound = var.cast::<PyExpr>()?;
+            let expr = bound.get();
+            if !Arc::ptr_eq(expr.state(), &self.state) {
+                return Err(value(
+                    "solve_parametric() variables must belong to this context",
+                ));
+            }
+            let arena = self.state.read()?;
+            var_syms.push(crate::expr::expr_symbol(&arena, expr.id())?);
+            var_exprs.push(expr.clone());
+        }
+        let solutions = {
+            let arena = self.state.read()?;
+            zym_rules::solve_system_parametric(&arena, &eq_ids, &var_syms)
+                .ok_or_else(|| value("parametric system is not triangularly solvable"))?
+        };
+        let out = pyo3::types::PyList::empty(py);
+        for solution in solutions {
+            let row = pyo3::types::PyList::empty(py);
+            for (sym, solved) in solution {
+                let var = var_exprs
+                    .iter()
+                    .zip(var_syms.iter())
+                    .find(|(_, s)| **s == sym)
+                    .map(|(e, _)| e.clone())
+                    .ok_or_else(|| value("solver returned an unknown variable"))?;
+                let pair = (var, PyExpr::new(Arc::clone(&self.state), solved));
+                row.append(pair)?;
+            }
+            out.append(row)?;
+        }
+        Ok(out.into_any().unbind())
     }
 
     /// Parses infix text inside this context.

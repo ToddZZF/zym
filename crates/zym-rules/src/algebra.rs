@@ -203,6 +203,11 @@ fn pure_poly_region(arena: &Arena, root: ExprId) -> Option<RegionKind> {
 /// exponentiation + the Johnson multiplier) and materialized once, which
 /// avoids re-interning every intermediate monomial in the generic DAG pass.
 pub fn expand(arena: &Arena, expr: ExprId) -> ExprId {
+    // A pathological expansion can exhaust the chunked arena; returning the
+    // input unchanged is value-preserving and keeps the caller alive.
+    if !arena.has_headroom(64) {
+        return expr;
+    }
     let _scratch = zym_core::ScratchScope::enter(arena);
     if let Some(poly_region) = pure_poly_region(arena, expr) {
         let syms = collect_symbols(arena, &[expr]);
@@ -498,6 +503,24 @@ pub(crate) fn cancel_common_factors(
     Some((num, den))
 }
 
+/// Observable outcome of the guarded [`cancel_with_status`] path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CancelStatus {
+    /// The exact cancellation pipeline ran (whether or not a factor cancelled).
+    Exact,
+    /// A large pair was screened at sample points and left structurally intact.
+    CoprimeScreened,
+    /// The input exceeds [`CANCEL_MAX_OPS`]; nothing was cancelled.
+    SkippedOpsLimit,
+    /// The polynomial pair exceeds [`CANCEL_MAX_TERMS`]; nothing was cancelled.
+    SkippedTermsLimit,
+}
+
+/// Maximum `count_ops` accepted by the guarded cancellation path.
+pub const CANCEL_MAX_OPS: usize = 4096;
+/// Maximum combined term count accepted by the guarded GCD path.
+pub const CANCEL_MAX_TERMS: usize = 400;
+
 /// Cancels common polynomial factors of a rational expression.
 ///
 /// `(x^2 - y^2) / (x - y)` becomes `x + y`; the result is promoted to the
@@ -512,15 +535,39 @@ pub(crate) fn cancel_common_factors(
 /// `P·G`/`Q·G` to a power equal to the number of terms, which is exponentially
 /// worse for the polynomial GCD. `MPoly::from_dag` expands the sides it
 /// actually needs.
+#[inline]
 pub fn cancel(arena: &Arena, expr: ExprId) -> ExprId {
+    cancel_with_status(arena, expr).0
+}
+
+/// [`cancel`] with an observable [`CancelStatus`].
+///
+/// The guard thresholds are unchanged from the historical `cancel` behaviour,
+/// so this entry point has no extra hot-path cost: it is the same code path
+/// plus a `Copy` status value.
+#[inline]
+pub fn cancel_with_status(arena: &Arena, expr: ExprId) -> (ExprId, CancelStatus) {
+    cancel_impl(arena, expr, false)
+}
+
+/// Exact cancellation that bypasses the [`CANCEL_MAX_OPS`] /
+/// [`CANCEL_MAX_TERMS`] guards.
+///
+/// Intended for callers that explicitly need a normal form on very large
+/// rational expressions and accept the runtime cost.
+pub fn cancel_exact(arena: &Arena, expr: ExprId) -> ExprId {
+    cancel_impl(arena, expr, true).0
+}
+
+fn cancel_impl(arena: &Arena, expr: ExprId, exact: bool) -> (ExprId, CancelStatus) {
     // Very large inputs (thousands of DAG nodes, e.g. the adjugate-like
     // numerators a 16x16 symbolic solve produces) cost seconds in the exact
     // multivariate GCD while the value cannot change: cancellation only
     // rewrites the expression. Returning the input unchanged keeps the hot
     // circuit paths bounded. `cancel` remains exact and canonical for the
     // small and medium expressions that make up the public API surface.
-    if arena.count_ops(expr) > 4096 {
-        return expr;
+    if !exact && arena.count_ops(expr) > CANCEL_MAX_OPS as u32 {
+        return (expr, CancelStatus::SkippedOpsLimit);
     }
     let _scratch = zym_core::ScratchScope::enter(arena);
     let region = RegionKind::Scratch;
@@ -531,11 +578,14 @@ pub fn cancel(arena: &Arena, expr: ExprId) -> ExprId {
         None => num_den(arena, region, expr),
     };
     if den == ExprId::ONE {
-        return if structural {
-            arena.promote_to_base(num)
-        } else {
-            expand(arena, expr)
-        };
+        return (
+            if structural {
+                arena.promote_to_base(num)
+            } else {
+                expand(arena, expr)
+            },
+            CancelStatus::Exact,
+        );
     }
     let fallback = |arena: &Arena| {
         // SymPy's ``cancel`` returns a canonical numerator/denominator pair even
@@ -558,42 +608,42 @@ pub fn cancel(arena: &Arena, expr: ExprId) -> ExprId {
     };
     let syms = collect_symbols(arena, &[num, den]);
     if syms.is_empty() {
-        return fallback(arena);
+        return (fallback(arena), CancelStatus::Exact);
     }
     let gens = symbol_generators(arena, &syms, RegionKind::Base);
     let (Ok(pnum), Ok(pden)) = (
         MPoly::from_dag_in(arena, region, num, &gens, Ordering::Lex),
         MPoly::from_dag_in(arena, region, den, &gens, Ordering::Lex),
     ) else {
-        return fallback(arena);
+        return (fallback(arena), CancelStatus::Exact);
     };
     if poly_is_constant(&pden) {
         // A constant denominator is just a numeric scale: distributing the
         // numerator is exact and collapses like terms (e.g. a residual such as
         // `(A*(t+1) - A*t - A)/10^27` becomes `0`, as in SymPy).
-        return expand(arena, expr);
+        return (expand(arena, expr), CancelStatus::Exact);
     }
     // Large multivariate polynomials: a sample-point screen proves the GCD is
     // a unit far more cheaply than the exact Brown/Zippel call. Skipping the
     // cancellation then leaves an equivalent fraction, never a wrong result.
     let size = pnum.len() + pden.len();
-    if size > 400 {
+    if !exact && size > CANCEL_MAX_TERMS {
         // Exact cancellation of a thousand-term multivariate pair costs far
         // more than every other stage combined. Returning the input unchanged
         // is value-preserving; callers that need a normal form still get one
         // for small and medium expressions.
-        return expr;
+        return (expr, CancelStatus::SkippedTermsLimit);
     }
-    if size > 128 && zym_factor::zpoly::coprime_at_sample_points(&pnum, &pden, arena) {
-        return fallback(arena);
+    if !exact && size > 128 && zym_factor::zpoly::coprime_at_sample_points(&pnum, &pden, arena) {
+        return (fallback(arena), CancelStatus::CoprimeScreened);
     }
     let g = zym_factor::gcd(&pnum, &pden, arena);
     if poly_is_constant(&g) {
-        return fallback(arena);
+        return (fallback(arena), CancelStatus::Exact);
     }
     let big = arena.big_for(region);
     let (Some(qnum), Some(qden)) = (pnum.divides(&g, big), pden.divides(&g, big)) else {
-        return fallback(arena);
+        return (fallback(arena), CancelStatus::Exact);
     };
     let n_expr = qnum.to_dag(arena, region, &gens);
     let d_expr = qden.to_dag(arena, region, &gens);
@@ -603,7 +653,284 @@ pub fn cancel(arena: &Arena, expr: ExprId) -> ExprId {
         let inv = arena.pow(region, d_expr, arena.int(region, -1));
         arena.mul(region, &[n_expr, inv])
     };
-    arena.promote_to_base(out)
+    (arena.promote_to_base(out), CancelStatus::Exact)
+}
+
+// ----------------------------------------------------------------------
+// Rational normal form
+// ----------------------------------------------------------------------
+
+/// Recursively flattens `expr` into a single quotient `(N, D)`.
+///
+/// Nested fractions are folded in one pass: `(a/eps)/(b/eps + c)` becomes
+/// `(a, b + c*eps)` instead of requiring two `cancel` calls. Leaves that are
+/// not explicitly quotients (`Sym`, functions, extension nodes) act as atoms.
+fn rat_parts(arena: &Arena, region: RegionKind, root: ExprId) -> (ExprId, ExprId) {
+    let mut memo: HashMap<ExprId, (ExprId, ExprId)> = HashMap::new();
+    let mut stack: Vec<(ExprId, usize)> = vec![(root, 0)];
+    while let Some(&(id, next)) = stack.last() {
+        let children = arena.children_of(id);
+        if next < children.len() {
+            let c = children[next];
+            stack.last_mut().expect("non-empty").1 += 1;
+            if c != id && !memo.contains_key(&c) {
+                stack.push((c, 0));
+            }
+            continue;
+        }
+        stack.pop();
+        let node = arena.node(id);
+        let pair = match node.op() {
+            Op::Zero => (ExprId::ZERO, ExprId::ONE),
+            Op::Int => (id, ExprId::ONE),
+            Op::Rat => {
+                let text = arena.coeff_to_string(arena.coeff_of(id).expect("rat"));
+                let big = arena.big_for(region);
+                let make = |part: &str| -> Option<ExprId> {
+                    let value: Integer = part.trim().parse().ok()?;
+                    let coeff = BigVal::from_parts(value, Integer::from(1u32))?;
+                    Some(arena.intern_int(region, Coeff8::demote(coeff, big)))
+                };
+                match text.split_once('/') {
+                    Some((n, d)) => match (make(n), make(d)) {
+                        (Some(n), Some(d)) => (n, d),
+                        _ => (id, ExprId::ONE),
+                    },
+                    None => (id, ExprId::ONE),
+                }
+            }
+            Op::Sym | Op::Fun | Op::Ext => (id, ExprId::ONE),
+            Op::Add => {
+                let terms = arena.children_of(id);
+                let mut nums = Vec::with_capacity(terms.len());
+                let mut dens = Vec::with_capacity(terms.len());
+                let mut trivial = true;
+                for &t in terms {
+                    let (n, d) = memo.get(&t).copied().unwrap_or((t, ExprId::ONE));
+                    trivial &= d == ExprId::ONE;
+                    nums.push(n);
+                    dens.push(d);
+                }
+                if trivial {
+                    (arena.add(region, &nums), ExprId::ONE)
+                } else {
+                    let mut num_terms = Vec::with_capacity(terms.len());
+                    for i in 0..terms.len() {
+                        let mut factors = vec![nums[i]];
+                        for (j, &dj) in dens.iter().enumerate() {
+                            if i != j {
+                                factors.push(dj);
+                            }
+                        }
+                        num_terms.push(arena.mul(region, &factors));
+                    }
+                    (arena.add(region, &num_terms), arena.mul(region, &dens))
+                }
+            }
+            Op::Mul => {
+                let mut nums = Vec::new();
+                let mut dens = Vec::new();
+                let mut trivial = true;
+                for &c in arena.children_of(id) {
+                    let (n, d) = memo.get(&c).copied().unwrap_or((c, ExprId::ONE));
+                    trivial &= d == ExprId::ONE;
+                    nums.push(n);
+                    dens.push(d);
+                }
+                if trivial {
+                    (arena.mul(region, &nums), ExprId::ONE)
+                } else {
+                    (arena.mul(region, &nums), arena.mul(region, &dens))
+                }
+            }
+            Op::Pow => {
+                let ch = arena.children_of(id);
+                if ch.len() != 2 {
+                    (id, ExprId::ONE)
+                } else if let Some(k) = arena.coeff_of(ch[1]).and_then(|c| {
+                    arena.coeff_to_i64(
+                        if ch[1].is_scratch() {
+                            RegionKind::Scratch
+                        } else {
+                            RegionKind::Base
+                        },
+                        c,
+                    )
+                }) {
+                    if k == 0 {
+                        (ExprId::ONE, ExprId::ONE)
+                    } else {
+                        let (bn, bd) = memo.get(&ch[0]).copied().unwrap_or((ch[0], ExprId::ONE));
+                        let pow = |base: ExprId, e: i64| -> ExprId {
+                            if base == ExprId::ONE {
+                                ExprId::ONE
+                            } else {
+                                arena.pow(region, base, arena.int(region, e))
+                            }
+                        };
+                        if k > 0 {
+                            // A rational inside the base only needs peeling
+                            // when it actually has a denominator; otherwise
+                            // keep the original power node verbatim.
+                            if bd == ExprId::ONE {
+                                (id, ExprId::ONE)
+                            } else {
+                                (pow(bn, k), pow(bd, k))
+                            }
+                        } else {
+                            (pow(bd, -k), pow(bn, -k))
+                        }
+                    }
+                } else {
+                    (id, ExprId::ONE)
+                }
+            }
+        };
+        memo.insert(id, pair);
+    }
+    memo.get(&root).copied().unwrap_or((root, ExprId::ONE))
+}
+
+/// `true` when the canonical leading coefficient of `den` is negative.
+///
+/// The leading term is selected under lexicographic order with symbols sorted
+/// by name, which is deterministic and independent of interning order.
+fn denominator_is_negative(arena: &Arena, region: RegionKind, den: ExprId) -> bool {
+    if let Some(coeff) = arena.coeff_of(den) {
+        return arena.coeff_to_string(coeff).starts_with('-');
+    }
+    let syms = collect_symbols(arena, &[den]);
+    if syms.is_empty() {
+        return false;
+    }
+    let gens = symbol_generators(arena, &syms, region);
+    let Ok(poly) = MPoly::from_dag_in(arena, region, den, &gens, Ordering::Lex) else {
+        return false;
+    };
+    if poly.is_empty() {
+        return false;
+    }
+    // Unpack to per-variable exponents and compare vectors lexicographically
+    // (variable 0 most significant); comparing packed words would order the
+    // low-order variable first.
+    let nvars = poly.ctx.nvars;
+    let mut best = 0usize;
+    let mut best_exp = vec![0u64; nvars];
+    poly.ctx.unpack(poly.exps_of(0), &mut best_exp);
+    let mut exp = vec![0u64; nvars];
+    for i in 1..poly.len() {
+        poly.ctx.unpack(poly.exps_of(i), &mut exp);
+        if exp > best_exp {
+            best = i;
+            best_exp.clone_from(&exp);
+        }
+    }
+    poly.coeff_of(best).is_negative(arena.big_for(region))
+}
+
+/// Cancels a flattened polynomial pair over Q (monomial strip + exact GCD).
+fn cancel_flat_pair(
+    arena: &Arena,
+    region: RegionKind,
+    num: ExprId,
+    den: ExprId,
+) -> (ExprId, ExprId) {
+    if arena.op(num) == Op::Zero {
+        return (ExprId::ZERO, ExprId::ONE);
+    }
+    let den_is_one = arena
+        .coeff_of(den)
+        .map(|coeff| arena.coeff_is_one(region, coeff))
+        .unwrap_or(false);
+    if den_is_one {
+        // A polynomial "quotient" still needs like-term collection:
+        // `(x + 1)^2 - x^2 - 2*x - 1` normalises to the canonical zero node.
+        return (expand(arena, num), ExprId::ONE);
+    }
+    // 1. Structural monomial strip: `a*eps / (eps*(b + c*eps))`.
+    let quotient = arena.mul(
+        region,
+        &[num, arena.pow(region, den, arena.int(region, -1))],
+    );
+    let (num, den) = match cancel_common_factors(arena, region, quotient) {
+        Some(parts) => parts,
+        None => (num, den),
+    };
+    if den == ExprId::ONE {
+        return (num, ExprId::ONE);
+    }
+    // 2. Exact polynomial GCD.
+    let syms = collect_symbols(arena, &[num, den]);
+    if syms.is_empty() {
+        return (num, den);
+    }
+    let gens = symbol_generators(arena, &syms, region);
+    let (Ok(pnum), Ok(pden)) = (
+        MPoly::from_dag_in(arena, region, num, &gens, Ordering::Lex),
+        MPoly::from_dag_in(arena, region, den, &gens, Ordering::Lex),
+    ) else {
+        return (num, den);
+    };
+    if pnum.is_empty() {
+        // The numerator is identically zero over Q[symbols].
+        return (ExprId::ZERO, ExprId::ONE);
+    }
+    if poly_is_constant(&pden) {
+        return (num, den);
+    }
+    let g = zym_factor::gcd(&pnum, &pden, arena);
+    if poly_is_constant(&g) {
+        return (num, den);
+    }
+    let big = arena.big_for(region);
+    let (Some(qnum), Some(qden)) = (pnum.divides(&g, big), pden.divides(&g, big)) else {
+        return (num, den);
+    };
+    (
+        qnum.to_dag(arena, region, &gens),
+        qden.to_dag(arena, region, &gens),
+    )
+}
+
+/// Flattens `expr` into `(numerator, denominator)` with a positive leading
+/// denominator coefficient and exact polynomial cancellation.
+pub fn as_numer_denom_flat(arena: &Arena, expr: ExprId) -> (ExprId, ExprId) {
+    let _scratch = zym_core::ScratchScope::enter(arena);
+    let region = RegionKind::Scratch;
+    let (mut num, mut den) = rat_parts(arena, region, expr);
+    if denominator_is_negative(arena, region, den) {
+        num = arena.neg(region, num);
+        den = arena.neg(region, den);
+        // Negation produces `-1 * Add(...)`; distribute it so the sign
+        // normalisation is observable (`-(-C*R*s - 1)` -> `C*R*s + 1`).
+        num = expand(arena, num);
+        den = expand(arena, den);
+    }
+    let (num, den) = cancel_flat_pair(arena, region, num, den);
+    (arena.promote_to_base(num), arena.promote_to_base(den))
+}
+
+/// Idempotent rational normal form: a single flattened quotient with a
+/// positive leading denominator and every exact common factor cancelled.
+///
+/// `rat_normal(rat_normal(e)) == rat_normal(e)` holds because the second pass
+/// reconstructs the same `(N, D)` pair and the exact GCD finds it coprime.
+pub fn rat_normal(arena: &Arena, expr: ExprId) -> ExprId {
+    let (num, den) = as_numer_denom_flat(arena, expr);
+    if den == ExprId::ONE {
+        return num;
+    }
+    // A numeric denominator folds cleanly into the numerator coefficient
+    // (`(3x + 2)/6` prints as `x/2 + 1/3`-style canonical Mul).
+    if let Some(coeff) = arena.coeff_of(den) {
+        let big = arena.big_for(RegionKind::Base);
+        if let Some(inv) = Coeff8::ONE.div(coeff, big) {
+            let inv_id = arena.intern_int(RegionKind::Base, inv);
+            return arena.mul(RegionKind::Base, &[num, inv_id]);
+        }
+    }
+    let inv = arena.pow(RegionKind::Base, den, arena.int(RegionKind::Base, -1));
+    arena.mul(RegionKind::Base, &[num, inv])
 }
 
 /// Square-free factorization of a polynomial expression:

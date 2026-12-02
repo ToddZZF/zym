@@ -42,7 +42,9 @@
 use std::sync::Arc;
 
 use wasm_bindgen::prelude::*;
-use zym_core::{Arena, RegionKind};
+#[cfg(feature = "groebner")]
+use zym_core::Arena;
+use zym_core::RegionKind;
 
 mod compiled;
 mod context;
@@ -52,7 +54,7 @@ mod matrix;
 
 pub use compiled::{WgslBindings, WgslDescriptor, ZymProgram, ZymSweepSession};
 pub use context::{ArenaStats, ZymContext};
-pub use expr::ZymExpr;
+pub use expr::{ZymCancelResult, ZymExpr, ZymFactor, ZymRootOfParts};
 pub use matrix::{ZymIntMatrix, ZymMatrix};
 
 use context::{global_context, global_state, CtxState};
@@ -223,6 +225,7 @@ pub fn compile(outputs: JsValue, vars: JsValue, params: JsValue) -> Result<ZymPr
 }
 
 /// Maps `"lex"` / `"grlex"` / `"grevlex"` to a monomial order.
+#[cfg(feature = "groebner")]
 fn parse_order(order: &str) -> Result<zym_groebner::MonomialOrder> {
     match order {
         "lex" => Ok(zym_groebner::MonomialOrder::Lex),
@@ -236,6 +239,7 @@ fn parse_order(order: &str) -> Result<zym_groebner::MonomialOrder> {
 
 /// Collects symbol arguments (expressions or names) into `Op::Sym` expression
 /// ids, as the Gröbner entry points expect.
+#[cfg(feature = "groebner")]
 fn symbol_args(
     arena: &Arena,
     ctx: &Arc<CtxState>,
@@ -251,6 +255,7 @@ fn symbol_args(
 }
 
 /// `groebner(polys, vars, order?, modP?)`.
+#[cfg(feature = "groebner")]
 #[wasm_bindgen]
 pub fn groebner(
     polys: &js_sys::Array,
@@ -282,6 +287,7 @@ pub fn groebner(
 }
 
 /// `solveSystem(polys, vars)`: exact zero-dimensional solutions.
+#[cfg(feature = "groebner")]
 #[wasm_bindgen(js_name = solveSystem)]
 pub fn solve_system(polys: &js_sys::Array, vars: JsValue) -> Result<JsValue> {
     if polys.length() == 0 {

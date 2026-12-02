@@ -362,6 +362,41 @@ fn pow_via_log(
     }
 }
 
+/// Whether the DAG contains a `Pow(base, k)` with a negative integer `k`.
+///
+/// Cheap guard for the `rat_normal` fast path: plain polynomial limits never
+/// enter it.
+fn has_inverse_power(arena: &Arena, root: ExprId) -> bool {
+    let mut seen = hashbrown::HashSet::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        if arena.op(id) == Op::Pow {
+            let children = arena.children_of(id);
+            if children.len() == 2 {
+                if let Some(k) = arena.coeff_of(children[1]).and_then(|c| {
+                    arena.coeff_to_i64(
+                        if children[1].is_scratch() {
+                            RegionKind::Scratch
+                        } else {
+                            RegionKind::Base
+                        },
+                        c,
+                    )
+                }) {
+                    if k < 0 {
+                        return true;
+                    }
+                }
+            }
+        }
+        stack.extend_from_slice(arena.children_of(id));
+    }
+    false
+}
+
 fn limit_finite(
     arena: &Arena,
     expr: ExprId,
@@ -379,6 +414,18 @@ fn limit_finite(
     // Resolve `abs` against the approach direction before any engine that
     // cannot represent it (`abs(x)` as `x -> 0+` is `x`, as `x -> 0-` `-x`).
     let expr = simplify_directional_abs(arena, expr, var, point, side);
+    // Nested rational expressions (`A / (1 + B/x)`, `(a/eps)/(b/eps + c)`)
+    // flatten to one quotient before substitution. Without this the direct
+    // evaluator sees a removable singularity and the limit stays inert even
+    // though the value is finite.
+    if has_inverse_power(arena, expr) {
+        let normal = zym_rules::rat_normal(arena, expr);
+        if normal != expr {
+            if let Some(v) = limit_finite(arena, normal, var, point, side, depth + 1) {
+                return Some(v);
+            }
+        }
+    }
     // 1. A variable power `f(x)^g(x)` is evaluated through
     // `exp(g(x) * log(f(x)))` before any structural substitution. Direct
     // substitution of `(1+x)^(1/x)` would replace the base by its limiting 1

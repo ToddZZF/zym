@@ -12,6 +12,15 @@ publish = false
 # --workspace` able to link the crate and run `tests/native_core.rs` natively.
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# `full` is the historical surface. `--no-default-features` produces the
+# `circuit-lite` bundle: every circuit/numeric/compilation export except the
+# Gröbner and calculus entry points.
+default = ["full"]
+full = ["calculus", "groebner"]
+calculus = ["dep:zym-calculus"]
+groebner = ["dep:zym-groebner"]
+
 [dependencies]
 # Exactly the two WebAssembly interop crates. The version pins match the
 # installed `wasm-bindgen` CLI (the emitted JS glue and the Rust ABI must be
@@ -30,6 +39,6 @@ zym-factor = { path = "../zym-factor" }
 zym-linalg = { path = "../zym-linalg" }
 zym-jit = { path = "../zym-jit", default-features = false }
 zym-rules = { path = "../zym-rules", default-features = false }
-zym-calculus = { path = "../zym-calculus" }
-zym-groebner = { path = "../zym-groebner" }
+zym-calculus = { path = "../zym-calculus", optional = true }
+zym-groebner = { path = "../zym-groebner", optional = true }
 zym-syntax = { path = "../zym-syntax" }

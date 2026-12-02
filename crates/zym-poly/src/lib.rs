@@ -3,6 +3,7 @@
 
 pub mod ctx;
 pub mod div;
+pub mod evalf;
 pub mod fft;
 pub mod monomial;
 pub mod mpoly;
@@ -16,6 +17,7 @@ pub use div::{
     normalize_monic, univar_gcd_dense_mod, univariate_divrem, univariate_divrem_in_var,
     univariate_gcd, univariate_gcd_in_var,
 };
+pub use evalf::{evalf_mp_full, root_approx, RootOfError};
 pub use monomial::{
     monomial_add, monomial_add_into, monomial_cmp, monomial_divides, monomial_max,
     monomial_max_into, monomial_min, monomial_min_into, monomial_mul_ui_into, monomial_overflows,
@@ -31,6 +33,7 @@ pub use mul::{
 };
 pub use resultant::{discriminant, resultant, resultant_univariate, subresultants};
 pub use roots::{
-    closed_form_roots, isolate_real_roots, numerical_roots, refine_root_interval, PolyRoot,
+    closed_form_roots, isolate_real_roots, numerical_roots, refine_root_interval,
+    root_of_node_with_var, PolyRoot,
 };
 pub use roots_mp::{numerical_roots_mp, numerical_roots_mp_coeffs};

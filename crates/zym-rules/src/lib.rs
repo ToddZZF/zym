@@ -9,6 +9,7 @@
 
 pub mod ac_matcher;
 pub mod algebra;
+pub mod api;
 pub mod circuit;
 pub mod complex;
 pub mod cost;
@@ -29,9 +30,11 @@ pub use ac_matcher::{
     MAX_WILD_SLOTS,
 };
 pub use algebra::{
-    apart, cancel, collect, collect_symbols, expand, factor_expr, factor_squarefree_expr, together,
-    MAX_EXPAND_EXPONENT,
+    apart, as_numer_denom_flat, cancel, cancel_exact, cancel_with_status, collect, collect_symbols,
+    expand, factor_expr, factor_squarefree_expr, rat_normal, together, CancelStatus,
+    CANCEL_MAX_OPS, CANCEL_MAX_TERMS, MAX_EXPAND_EXPONENT,
 };
+pub use api::{factor_list, poly_coeffs, roots_with_multiplicity, try_factor_list, xreplace};
 pub use circuit::{
     expand_parallel, expand_parallel_cancel, fold_parallel, fold_parallel_with_config,
     parallel_equivalent, symbol_occurrences, ParallelConfig,
@@ -61,7 +64,10 @@ pub use skeleton::{
     alpha_canonicalize, extract_skeleton, ExpressionSkeleton, SKELETON_CONST_SYMBOL,
     SKELETON_VAR_SYMBOL,
 };
-pub use solve::{free_of_all, invert, solve_expr, solve_inequality, solve_linear_system};
+pub use solve::{
+    free_of_all, invert, solve_expr, solve_inequality, solve_linear_system,
+    solve_system_parametric, solve_triangular_system,
+};
 pub use trig::fu::{fu, fu_with, FuDb, FuRuleIds};
 pub use trig::trigsimp::{
     fast_pass, simplify, trigsimp, FAST_PATTERN_COUNT, FAST_PATTERN_NAMES, SIMPLIFY_RATIO,

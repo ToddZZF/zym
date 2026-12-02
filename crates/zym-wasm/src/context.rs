@@ -46,6 +46,8 @@ pub(crate) struct CtxState {
     pub(crate) arena: RwLock<Arena>,
     /// Assumptions requested per symbol before it was first interned.
     assumed: Mutex<Vec<(String, Assumptions)>>,
+    /// Monotonic counter behind `freshSymbol`.
+    fresh: AtomicU64,
 }
 
 impl CtxState {
@@ -55,6 +57,7 @@ impl CtxState {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             arena: RwLock::new(Arena::new(shards)),
             assumed: Mutex::new(Vec::new()),
+            fresh: AtomicU64::new(0),
         }
     }
 
@@ -244,6 +247,25 @@ impl ZymContext {
         let sym = self.state.symbol(&arena, name)?;
         let id = arena.intern_sym(RegionKind::Base, sym);
         Ok(ZymExpr::new(Arc::clone(&self.state), id))
+    }
+
+    /// Returns a fresh symbol named `prefix + n` that cannot collide with any
+    /// symbol already registered in this context.
+    #[wasm_bindgen(js_name = freshSymbol)]
+    pub fn fresh_symbol(&self, prefix: &str) -> Result<ZymExpr> {
+        let arena = self.state.read()?;
+        loop {
+            let n = self.state.fresh.fetch_add(1, Ordering::Relaxed) + 1;
+            let name = format!("{prefix}{n}");
+            if arena.symbols.lookup(&name).is_some() {
+                continue;
+            }
+            let sym = self.state.symbol(&arena, &name)?;
+            return Ok(ZymExpr::new(
+                Arc::clone(&self.state),
+                arena.intern_sym(RegionKind::Base, sym),
+            ));
+        }
     }
 
     /// `ctx.symbols("x y")` → `[x, y]` (always an array in JavaScript).

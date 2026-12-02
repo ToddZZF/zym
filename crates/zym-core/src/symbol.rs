@@ -62,10 +62,11 @@ impl SymbolAttributes {
     pub const SCALAR: u32 = 1 << 4;
 
     /// Mathematical assumption bits live in the upper part of `attrs`; the
-    /// five symmetry bits above are untouched. Bits 8..20 are reserved so
-    /// future structural attributes can use bits 5..8.
+    /// five symmetry bits above are untouched. Bits 8..21 hold the 13
+    /// assumption flags (including `zero`), leaving bits 5..8 for future
+    /// structural attributes.
     pub const ASSUMPTION_SHIFT: u32 = 8;
-    pub const ASSUMPTION_WIDTH: u32 = 12;
+    pub const ASSUMPTION_WIDTH: u32 = 13;
     pub const ASSUMPTION_MASK: u32 =
         ((1u32 << Self::ASSUMPTION_WIDTH) - 1) << Self::ASSUMPTION_SHIFT;
 

@@ -128,8 +128,16 @@ fn lex(src: &str) -> Result<Vec<Token>, ParseError> {
             }
             b'A'..=b'Z' | b'a'..=b'z' | b'_' => {
                 i += 1;
-                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                    i += 1;
+                // Continuation may be Unicode (`R_α`, `ω_0` after an ASCII
+                // prefix); the lexer and `is_plain_ident` agree on
+                // `is_alphanumeric() || '_'`.
+                while i < bytes.len() {
+                    let ch = src[i..].chars().next().expect("char boundary");
+                    if ch.is_alphanumeric() || ch == '_' {
+                        i += ch.len_utf8();
+                    } else {
+                        break;
+                    }
                 }
                 tokens.push(Token {
                     kind: TokKind::Ident(src[start..i].to_string()),
@@ -1180,12 +1188,41 @@ impl Parser<'_, '_, '_> {
                 }
                 Ok(build::ext_expr(self.arena, ExtKind::Order, 0, 0, 0, &args))
             }
-            Structural::RootOf => {
-                if args.len() != 2 {
-                    return Err(arity_error(args.len()));
+            Structural::RootOf => match args.len() {
+                // Legacy `RootOf(poly, index)` encoding.
+                2 => Ok(build::ext_expr(self.arena, ExtKind::RootOf, 0, 0, 0, &args)),
+                // Modern `RootOf(poly, var, index)` encoding.
+                3 => {
+                    let index = self
+                        .arena
+                        .coeff_of(args[2])
+                        .and_then(|c| {
+                            self.arena.coeff_to_i64(
+                                if args[2].is_scratch() {
+                                    zym_core::RegionKind::Scratch
+                                } else {
+                                    zym_core::RegionKind::Base
+                                },
+                                c,
+                            )
+                        })
+                        .filter(|k| *k >= 0)
+                        .ok_or_else(|| {
+                            ParseError::new(
+                                ParseErrorKind::UnexpectedToken,
+                                0..0,
+                                "RootOf index must be a non-negative integer",
+                            )
+                        })?;
+                    Ok(build::root_of_expr(
+                        self.arena,
+                        args[0],
+                        args[1],
+                        index as usize,
+                    ))
                 }
-                Ok(build::ext_expr(self.arena, ExtKind::RootOf, 0, 0, 0, &args))
-            }
+                other => Err(arity_error(other)),
+            },
             Structural::Complex => {
                 if args.len() != 2 {
                     return Err(arity_error(args.len()));

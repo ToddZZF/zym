@@ -54,6 +54,12 @@ pub(crate) fn ext_expr(
     arena.intern_ext(B::Base, ExtNode::new(kind, sub, aux_lo, aux_hi), children)
 }
 
+/// Canonical `RootOf(poly, var, index)` node in the base region.
+#[inline]
+pub(crate) fn root_of_expr(arena: &Arena, poly: ExprId, var: ExprId, index: usize) -> ExprId {
+    arena.root_of(B::Base, poly, var, index)
+}
+
 /// Exact `f64` leaf. Finite, non-negative-zero values go through
 /// [`Arena::float`] so `has_float` is set; every other bit pattern (NaN,
 /// infinities, `-0.0`) is interned directly to preserve the exact payload.

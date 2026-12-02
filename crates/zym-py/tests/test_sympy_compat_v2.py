@@ -273,7 +273,8 @@ def test_tri_state_predicates():
     assert sp.oo.is_finite is False
     assert sp.neg_oo.is_finite is False
     assert sp.zoo.is_finite is False
-    assert sp.nan.is_finite is False
+    # SymPy 1.14: nan predicates are Unknown, not False.
+    assert sp.nan.is_finite is None
     assert x.is_finite is True
     assert (1 / x).is_finite is True
     assert (sp.Integer(1) / sp.Integer(0)).is_finite is False
