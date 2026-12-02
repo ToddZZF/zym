@@ -29,7 +29,7 @@ use std::sync::Arc;
 
 use smallvec::SmallVec;
 use wasm_bindgen::prelude::*;
-use zym_jit::{FlatProgram, WgslProfile};
+use zym_jit::{emit_wasm_module, FlatProgram, WasmEmitConfig, WasmKernelMode, WgslProfile};
 
 use crate::error::{err, from_jit, invalid, Result};
 
@@ -38,6 +38,132 @@ const INLINE_COLS: usize = 8;
 
 /// Hard cap on a session's pinned linear memory (input + output + params).
 const MAX_SESSION_BYTES: usize = 1 << 30;
+
+/// Compiled micro-JIT kernel: the module's exported `run` function.
+struct JsKernel {
+    run: js_sys::Function,
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen(inline_js = r#"
+const ZYM_MATH = {
+    sin: Math.sin,
+    cos: Math.cos,
+    tan: Math.tan,
+    exp: Math.exp,
+    log: Math.log,
+    sinh: Math.sinh,
+    cosh: Math.cosh,
+    tanh: Math.tanh,
+    asin: Math.asin,
+    atan: Math.atan,
+    pow: Math.pow,
+};
+
+export function zymCompileKernel(bytes, memory, names) {
+    try {
+        const imports = { e: { m: memory }, m: {} };
+        for (let i = 0; i < names.length; i++) {
+            const name = names[i];
+            const fn = ZYM_MATH[name];
+            if (typeof fn !== "function") return null;
+            imports.m[name] = fn;
+        }
+        const module = new WebAssembly.Module(bytes);
+        const instance = new WebAssembly.Instance(module, imports);
+        const run = instance.exports.run;
+        return typeof run === "function" ? run : null;
+    } catch (_e) {
+        // Strict CSP, missing SIMD support, or a rejected module: fall back to
+        // the Rust interpreter without surfacing an error.
+        return null;
+    }
+}
+
+export function zymRunKernel(run, n, vars, varsIm, params, outs, outsIm, plane, pc) {
+    run(n, vars, varsIm, params, outs, outsIm, plane, pc);
+}
+"#)]
+extern "C" {
+    #[wasm_bindgen(js_name = zymCompileKernel)]
+    fn zym_compile_kernel(bytes: &[u8], memory: &JsValue, names: &js_sys::Array) -> JsValue;
+    #[wasm_bindgen(js_name = zymRunKernel)]
+    fn zym_run_kernel(
+        run: &js_sys::Function,
+        n_pts: i32,
+        vars: i32,
+        vars_im: i32,
+        params: i32,
+        outs: i32,
+        outs_im: i32,
+        plane_bytes: i32,
+        params_complex: i32,
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(dead_code)]
+fn zym_compile_kernel(_bytes: &[u8], _memory: &JsValue, _names: &js_sys::Array) -> JsValue {
+    JsValue::NULL
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+fn zym_run_kernel(
+    _run: &js_sys::Function,
+    _n_pts: i32,
+    _vars: i32,
+    _vars_im: i32,
+    _params: i32,
+    _outs: i32,
+    _outs_im: i32,
+    _plane_bytes: i32,
+    _params_complex: i32,
+) {
+}
+
+/// Builds the micro-JIT module for a session. `None` means the interpreter.
+#[cfg(target_arch = "wasm32")]
+fn build_js_kernel(program: &FlatProgram, mode: WasmKernelMode, n_pts: usize) -> Option<JsKernel> {
+    // Tiny sweeps do not amortise `WebAssembly.Module` compilation.
+    if n_pts < 64 {
+        return None;
+    }
+    let prefer_simd = cfg!(target_feature = "simd128");
+    for simd in [prefer_simd, false] {
+        let emitted = match emit_wasm_module(
+            program,
+            WasmEmitConfig {
+                mode,
+                simd128: simd,
+            },
+        ) {
+            Ok(Some(emitted)) => emitted,
+            _ => continue,
+        };
+        let names = js_sys::Array::new();
+        for name in &emitted.math_imports {
+            names.push(&JsValue::from_str(name));
+        }
+        let memory = wasm_bindgen::memory();
+        let value = zym_compile_kernel(&emitted.bytes, &memory, &names);
+        if value.is_function() {
+            if let Ok(run) = value.dyn_into::<js_sys::Function>() {
+                return Some(JsKernel { run });
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn build_js_kernel(
+    _program: &FlatProgram,
+    _mode: WasmKernelMode,
+    _n_pts: usize,
+) -> Option<JsKernel> {
+    None
+}
 
 /// Memory layout of a session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +193,14 @@ impl Kind {
     #[inline]
     fn is_soa(self) -> bool {
         matches!(self, Kind::ComplexSoa)
+    }
+
+    fn jit_mode(self) -> WasmKernelMode {
+        match self {
+            Self::Real => WasmKernelMode::Real,
+            Self::ComplexAos => WasmKernelMode::ComplexAos,
+            Self::ComplexSoa => WasmKernelMode::ComplexSoa,
+        }
     }
 }
 
@@ -323,6 +457,33 @@ impl ZymProgram {
         self.make_session(Kind::ComplexSoa, n_pts)
     }
 
+    /// Emits the standalone micro-JIT module for `mode`.
+    ///
+    /// `mode` is `"real"`, `"complex_soa"` or `"complex_aos"`; `simd` defaults
+    /// to the build's `simd128` target feature. Throws when the programme uses
+    /// an opcode the requested mode cannot compile (the session falls back to
+    /// the interpreter in that case).
+    #[wasm_bindgen(js_name = emitWasm)]
+    pub fn emit_wasm(&self, mode: &str, simd: Option<bool>) -> Result<Vec<u8>> {
+        let mode = match mode {
+            "real" => WasmKernelMode::Real,
+            "complex_soa" => WasmKernelMode::ComplexSoa,
+            "complex_aos" => WasmKernelMode::ComplexAos,
+            other => {
+                return Err(invalid(format!(
+                    "mode must be \"real\", \"complex_soa\" or \"complex_aos\", got {other:?}"
+                )))
+            }
+        };
+        let simd128 = simd.unwrap_or(cfg!(target_feature = "simd128"));
+        match emit_wasm_module(&self.program, WasmEmitConfig { mode, simd128 }).map_err(from_jit)? {
+            Some(emitted) => Ok(emitted.bytes),
+            None => Err(invalid(
+                "program uses opcodes that are not supported by the wasm micro-JIT",
+            )),
+        }
+    }
+
     /// WGSL source for the WebGPU path (`precision` is `"f32"` or `"f64"`).
     #[wasm_bindgen(js_name = emitWgsl)]
     pub fn emit_wgsl(&self, precision: Option<String>) -> Result<String> {
@@ -484,7 +645,7 @@ impl ZymProgram {
         let vars_elems = checked_mul(plane, n_vars, "session input length")?;
         let outs_elems = checked_mul(plane, n_out, "session output length")?;
         let zeros = |n: usize| vec![0.0f64; n];
-        Ok(ZymSweepSession {
+        let mut session = ZymSweepSession {
             program: Arc::clone(&self.program),
             kind,
             n_pts,
@@ -507,8 +668,17 @@ impl ZymProgram {
             } else {
                 Vec::new()
             },
+            jit_params: if kind.is_soa() {
+                zeros(self.program.n_params() * 2)
+            } else {
+                Vec::new()
+            },
+            jit: None,
+            jit_enabled: true,
             closed: false,
-        })
+        };
+        session.init_jit();
+        Ok(session)
     }
 }
 
@@ -533,6 +703,13 @@ pub struct ZymSweepSession {
     params: Vec<f64>,
     /// SoA only: pinned imaginary parameters.
     params_im: Vec<f64>,
+    /// Interleaved `[re, im, ...]` copy of the parameters for the JIT ABI
+    /// (`runComplexParams` passes one pointer and a `params_complex` flag).
+    jit_params: Vec<f64>,
+    /// Compiled micro-JIT kernel (wasm32 only; `None` falls back).
+    jit: Option<JsKernel>,
+    /// Test/diagnostic switch; disabling keeps the module but skips it.
+    jit_enabled: bool,
     closed: bool,
 }
 
@@ -543,6 +720,51 @@ impl ZymSweepSession {
         } else {
             Ok(())
         }
+    }
+
+    /// Compiles the micro-JIT kernel if it is not already cached.
+    fn init_jit(&mut self) {
+        if self.jit.is_none() && self.jit_enabled {
+            self.jit = build_js_kernel(&self.program, self.kind.jit_mode(), self.n_pts);
+        }
+    }
+
+    fn jit_ready(&self) -> bool {
+        self.jit_enabled && self.jit.is_some()
+    }
+
+    /// Runs the cached micro-JIT kernel with freshly-read byte pointers.
+    fn run_jit(&self, params_complex: bool) {
+        let Some(kernel) = &self.jit else {
+            return;
+        };
+        let plane_bytes = (self.plane * 8) as i32;
+        let vars_im = if self.kind.is_soa() {
+            self.vars_im.as_ptr() as usize
+        } else {
+            0
+        };
+        let outs_im = if self.kind.is_soa() {
+            self.outs_im.as_ptr() as usize
+        } else {
+            0
+        };
+        let params_ptr = if params_complex {
+            self.jit_params.as_ptr()
+        } else {
+            self.params.as_ptr()
+        };
+        zym_run_kernel(
+            &kernel.run,
+            self.n_pts as i32,
+            self.vars.as_ptr() as usize as i32,
+            vars_im as i32,
+            params_ptr as usize as i32,
+            self.outs.as_ptr() as usize as i32,
+            outs_im as i32,
+            plane_bytes,
+            i32::from(params_complex),
+        );
     }
 
     fn check_len(&self, got: usize, expected: usize, what: &str) -> Result<()> {
@@ -558,6 +780,10 @@ impl ZymSweepSession {
     /// Runs the real-parameter kernels in place (zero heap allocations).
     fn run_real_params(&mut self) -> Result<()> {
         self.ensure_open()?;
+        if self.jit_ready() {
+            self.run_jit(false);
+            return Ok(());
+        }
         let program = &self.program;
         let plane = self.plane;
         let n_pts = self.n_pts;
@@ -616,6 +842,14 @@ impl ZymSweepSession {
             return Err(invalid(
                 "runComplexParams() is only valid for a createComplexSoaSession() session",
             ));
+        }
+        if self.jit_ready() {
+            for i in 0..self.params.len() {
+                self.jit_params[2 * i] = self.params[i];
+                self.jit_params[2 * i + 1] = self.params_im[i];
+            }
+            self.run_jit(true);
+            return Ok(());
         }
         let n_pts = self.n_pts;
         let vars_re: SmallVec<[&[f64]; INLINE_COLS]> = self.vars.chunks_exact(n_pts).collect();
@@ -742,6 +976,21 @@ impl ZymSweepSession {
     #[wasm_bindgen(getter)]
     pub fn closed(&self) -> bool {
         self.closed
+    }
+
+    /// Whether the current session actually evaluates through the micro-JIT.
+    #[wasm_bindgen(getter, js_name = jitActive)]
+    pub fn jit_active(&self) -> bool {
+        self.jit_ready()
+    }
+
+    /// Enables or disables the micro-JIT without recreating the session.
+    #[wasm_bindgen(js_name = setJitEnabled)]
+    pub fn set_jit_enabled(&mut self, enabled: bool) {
+        self.jit_enabled = enabled;
+        if enabled {
+            self.init_jit();
+        }
     }
 
     /// Byte offset of input plane `i` inside Wasm linear memory.
@@ -914,8 +1163,10 @@ impl ZymSweepSession {
         self.outs_im = Vec::new();
         self.params = Vec::new();
         self.params_im = Vec::new();
+        self.jit_params = Vec::new();
         self.plane = 0;
         self.n_pts = 0;
+        self.jit = None;
     }
 
     /// Diagnostics string.

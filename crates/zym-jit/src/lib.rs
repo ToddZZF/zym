@@ -34,6 +34,7 @@ pub mod ir;
 mod norm;
 pub mod simd_eval;
 pub mod skeleton;
+pub mod wasm_codegen;
 pub mod wgsl_codegen;
 
 #[cfg(feature = "gpu")]
@@ -66,6 +67,7 @@ pub use skeleton::{SkeletonCache, DEFAULT_SKELETON_CACHE_ENTRIES};
 
 #[cfg(feature = "gpu")]
 pub use skeleton::GpuPipelineCache;
+pub use wasm_codegen::{emit_wasm_module, EmittedWasm, WasmEmitConfig, WasmKernelMode};
 pub use wgsl_codegen::{emit_wgsl, emit_wgsl_device, WgslProfile, FP30_ARITH_WGSL};
 
 #[cfg(feature = "gpu")]
