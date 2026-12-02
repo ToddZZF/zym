@@ -24,7 +24,10 @@
 
 use std::cell::RefCell;
 
+#[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
+#[cfg(target_arch = "wasm32")]
+use zym_core::serial_par::*;
 
 use crate::mpoly::NmodMPoly;
 
@@ -160,7 +163,7 @@ pub fn mul_hash_nmod(a: &NmodMPoly, b: &NmodMPoly) -> Option<NmodMPoly> {
     }
 
     let cmpmask = ctx.cmpmask[0];
-    let threads = rayon::current_num_threads().max(1);
+    let threads = zym_core::parallel::par_width().max(1);
     let chunks = threads.min(a.len().max(1)).max(1);
     let rows_per = a.len().div_ceil(chunks);
 
@@ -427,7 +430,7 @@ fn scatter_and_accumulate<V: Val>(
                     scratch.table[h] = EMPTY;
                 }
                 scratch.touched.clear();
-                scratch.entries.sort_unstable_by(|x, y| y.0.cmp(&x.0));
+                scratch.entries.zym_unstable_by(|x, y| y.0.cmp(&x.0));
                 let mut out_exps = Vec::with_capacity(scratch.entries.len());
                 let mut out_coeffs = Vec::with_capacity(scratch.entries.len());
                 for &(okey, c) in &scratch.entries {
@@ -476,3 +479,5 @@ pub fn hash_preferred(a: &NmodMPoly, b: &NmodMPoly) -> bool {
     let scan = (max_deg as u128 + 1).saturating_mul(inner);
     scan > pairs.saturating_mul(4)
 }
+
+use zym_core::sort::ZymSort;

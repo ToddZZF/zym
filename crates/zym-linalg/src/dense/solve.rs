@@ -5,8 +5,11 @@ use malachite_base::num::arithmetic::traits::{AddMulAssign, DivExactAssign, Gcd,
 use malachite_base::num::logic::traits::SignificantBits;
 use malachite_nz::integer::Integer;
 use malachite_nz::natural::Natural;
+#[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 use zym_core::primes;
+#[cfg(target_arch = "wasm32")]
+use zym_core::serial_par::*;
 use zym_core::{BigArena, BigVal, Coeff8};
 
 use crate::crt::{integer_mod_u64, integer_to_coeff8, reconstruct_rational, symmetric};
@@ -704,7 +707,7 @@ pub fn solve_multi_mod(
     // Per-prime kernels below this size are cheaper on one thread than a
     // Rayon fan-out per batch; above it the batches use every core.
     let chunk = if work >= 1 << 16 {
-        rayon::current_num_threads().max(1)
+        zym_core::parallel::par_width().max(1)
     } else {
         1
     };

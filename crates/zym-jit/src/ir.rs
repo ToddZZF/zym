@@ -1469,7 +1469,7 @@ impl<'a> Lowering<'a> {
         // accumulator selection (and therefore rounding) identical for
         // expressions that differ only in patchable constants.
         if matches!(self.arena.op(id), Op::Add | Op::Mul) && list.len() > 1 {
-            list.sort_by_cached_key(|&operand| {
+            list.zym_stable_by_cached_key(|&operand| {
                 norm::operand_key(operand, &self.shape_keys, &self.temp_keys)
             });
         }
@@ -2036,3 +2036,5 @@ pub(crate) fn eval_unary_f64(op: Opcode, x: f64) -> f64 {
         _ => f64::NAN,
     }
 }
+
+use zym_core::sort::ZymSort;

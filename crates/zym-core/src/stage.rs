@@ -71,7 +71,7 @@ pub fn dump_stage_trace(label: &str) {
         return;
     }
     let mut rows = rows;
-    rows.sort_by(|a, b| b.1.cmp(&a.1));
+    rows.zym_stable_by(|a, b| b.1.cmp(&a.1));
     let grand: u128 = rows
         .iter()
         .filter(|(n, _, _)| *n == "factor_multivariate_z" || *n == "factor_expr")
@@ -97,3 +97,5 @@ pub fn dump_stage_trace(label: &str) {
         eprintln!("{name:<44} {ms:>12.3} {count:>10} {us:>9.3} {share:>8.1}%");
     }
 }
+
+use crate::sort::ZymSort;

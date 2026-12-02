@@ -1382,7 +1382,7 @@ pub(crate) fn factor_component(
     {
         let _t = zym_core::timer("fmp.vcontent");
         let mut order: Vec<usize> = active.clone();
-        order.sort_by_key(|&j| (zpoly::deg_in_var(comp, j), j));
+        order.zym_stable_by_key(|&j| (zpoly::deg_in_var(comp, j), j));
         for var in order {
             let content = zpoly::content_var(comp, var, arena);
             if content.is_empty() || zpoly::is_constant(&content) {
@@ -1406,7 +1406,24 @@ pub(crate) fn factor_component(
     };
     // Modular route on the whole component: its certificate covers the
     // content too, so a success skips the main-variable content gcd entirely.
-    if crate::modular_factor::modular_factor_enabled() {
+    if crate::modular_factor::modular_factor_enabled() && comp.ctx.nvars <= 5 {
+        // Exact quadratic-discriminant split first: for a primitive quadratic
+        // whose discriminant is a perfect square this factors in polynomial
+        // arithmetic, while the modular/Hensel route below can spend
+        // milliseconds lifting. Separable circuit products such as
+        // `(R1*C1*s + 1)*(R2*C2*s + 1)` hit this case (discriminant
+        // `(R1*C1 - R2*C2)^2`) and previously fell through to multivariate
+        // Hensel, a measured 31x cliff over the 3-stage shape.
+        for &v in &active {
+            if zpoly::deg_in_var(comp, v) != 2 {
+                continue;
+            }
+            if let Some((g1, g2)) = try_quadratic_split(comp, v, arena) {
+                factor_component(&g1, mult, out, arena);
+                factor_component(&g2, mult, out, arena);
+                return;
+            }
+        }
         let lc_full = zpoly::lc_in_var(comp, main_var, arena);
         if !zpoly::is_constant(&lc_full) {
             if let Some(factors) = crate::modular_factor::try_modular_factor(comp, main_var, arena)
@@ -1780,8 +1797,53 @@ fn factor_multivariate_z_impl(f: &MPoly, arena: &Arena) -> Factorization {
             out.push((MPoly::term_from_vars(&pp.ctx, &v1, Coeff8::ONE), e as u32));
         }
     }
+    // Exact quadratic-discriminant split before the top-level modular route.
+    // `try_modular_factorization` only accepts up to five variables, and for a
+    // separable quadratic (for example the two-stage RC product, whose
+    // discriminant is `(R1*C1 - R2*C2)^2`) it would spend milliseconds in
+    // multivariate Hensel. The squarefree decomposition supplies the correct
+    // multiplicities, and any component that does not split falls back to the
+    // modular route unchanged.
     let mut modular_handled = false;
-    if !zpoly::is_constant(&monomial) && !monomial.is_empty() {
+    if !zpoly::is_constant(&monomial) && !monomial.is_empty() && nvars <= 5 {
+        let mut has_quadratic = false;
+        for v in 0..nvars {
+            if zpoly::deg_in_var(&monomial, v) == 2 {
+                has_quadratic = true;
+                break;
+            }
+        }
+        if has_quadratic {
+            let _t = zym_core::timer("fmp.quad_entry");
+            let sf = factor_squarefree(&monomial, arena);
+            let mut parts: Vec<(MPoly, u32)> = Vec::new();
+            let mut complete = true;
+            for (comp, mult) in &sf.factors {
+                let mut split = false;
+                for v in 0..nvars {
+                    if zpoly::deg_in_var(comp, v) != 2 {
+                        continue;
+                    }
+                    if let Some((g1, g2)) = try_quadratic_split(comp, v, arena) {
+                        factor_component(&g1, *mult, &mut parts, arena);
+                        factor_component(&g2, *mult, &mut parts, arena);
+                        split = true;
+                        break;
+                    }
+                }
+                if !split {
+                    complete = false;
+                    break;
+                }
+            }
+            if complete {
+                unit = unit.mul(sf.content, big);
+                out.extend(parts);
+                modular_handled = true;
+            }
+        }
+    }
+    if !modular_handled && !zpoly::is_constant(&monomial) && !monomial.is_empty() {
         // The modular route certifies the whole polynomial, multiplicities
         // included, so a success skips the squarefree decomposition and its
         // certificate.
@@ -1816,7 +1878,7 @@ fn factor_multivariate_z_impl(f: &MPoly, arena: &Arena) -> Factorization {
         // the first, degree orderings compare the variables forward with the
         // total degree last. Reproduce that order from the unpacked
         // exponents, so it no longer depends on the working field width.
-        out.sort_by_cached_key(|(p, m)| {
+        out.zym_stable_by_cached_key(|(p, m)| {
             if degrees.len() != p.ctx.nvars {
                 degrees.resize(p.ctx.nvars, 0);
             }
@@ -1874,3 +1936,5 @@ fn verify(unit: &Coeff8, factors: &[(MPoly, u32)], f: &MPoly, arena: &Arena) -> 
             .map(|c| c.is_one(big))
             .unwrap_or(false)
 }
+
+use zym_core::sort::ZymSort;

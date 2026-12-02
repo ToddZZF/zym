@@ -378,7 +378,7 @@ impl PatternEchelon {
             *x = f.mul(x, &inv);
         }
         self.rows.push((pivot, w));
-        self.rows.sort_by_key(|r| r.0);
+        self.rows.zym_stable_by_key(|r| r.0);
         self.nstd += 1;
         true
     }
@@ -526,7 +526,7 @@ impl FastQ {
             let m = ctx.pack(&t.exp)?;
             terms.push((m, Frac::from_bigval(&t.coeff)));
         }
-        terms.sort_by(|a, b| ctx.cmp(b.0, a.0));
+        terms.zym_stable_by(|a, b| ctx.cmp(b.0, a.0));
         Some(Self { terms })
     }
 
@@ -940,7 +940,7 @@ fn fglm_q_matrices(
             .drain(..)
             .map(|(exp, coeff)| Term { exp, coeff })
             .collect();
-        sorted.sort_by(|a, b| target_order.cmp(&a.exp, &b.exp).reverse());
+        sorted.zym_stable_by(|a, b| target_order.cmp(&a.exp, &b.exp).reverse());
         let mut rel = Poly {
             nvars: n,
             order: target_order,
@@ -950,7 +950,7 @@ fn fglm_q_matrices(
         rel.make_monic();
         relations.push(rel);
     }
-    relations.sort_by(|a, b| {
+    relations.zym_stable_by(|a, b| {
         target_order.cmp(
             a.leading_monomial().unwrap_or(&[]),
             b.leading_monomial().unwrap_or(&[]),
@@ -1060,7 +1060,7 @@ impl<F: Field> Echelon<F> {
             data: w,
             comb: row_comb,
         });
-        self.rows.sort_by_key(|r| r.pivot);
+        self.rows.zym_stable_by_key(|r| r.pivot);
         self.nstd += 1;
         Ok(())
     }
@@ -1248,3 +1248,5 @@ pub fn fglm<F: FglmField>(
 pub fn fglm_to_lex<F: FglmField>(source_gb: &[Poly<F>]) -> Result<Vec<Poly<F>>, FglmError> {
     fglm(source_gb, MonomialOrder::Lex)
 }
+
+use zym_core::sort::ZymSort;

@@ -355,7 +355,7 @@ impl<F: Field> Poly<F> {
             debug_assert_eq!(t.exp.len(), self.nvars);
         }
         self.terms
-            .sort_by(|a, b| self.order.cmp(&a.exp, &b.exp).reverse());
+            .zym_stable_by(|a, b| self.order.cmp(&a.exp, &b.exp).reverse());
         let mut out: Vec<Term<F::Elem>> = Vec::with_capacity(self.terms.len());
         for t in self.terms.drain(..) {
             if let Some(last) = out.last_mut() {
@@ -566,7 +566,7 @@ impl<F: Field> Poly<F> {
         for p in basis.iter_mut() {
             p.make_monic();
         }
-        basis.sort_by(|a, b| {
+        basis.zym_stable_by(|a, b| {
             let ao = a.order;
             ao.cmp(a.leading_monomial().unwrap(), b.leading_monomial().unwrap())
         });
@@ -666,3 +666,5 @@ impl Ord for Pair {
             .then_with(|| self.j.cmp(&other.j))
     }
 }
+
+use zym_core::sort::ZymSort;

@@ -8,8 +8,11 @@
 
 use std::cmp::Ordering as CmpOrdering;
 
+#[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 use smallvec::SmallVec;
+#[cfg(target_arch = "wasm32")]
+use zym_core::serial_par::*;
 use zym_core::{Arena, Coeff8, Nmod, Red3Acc};
 
 use crate::ctx::MPolyCtx;
@@ -266,7 +269,7 @@ pub fn mul_johnson_threaded(a: &MPoly, b: &MPoly, arena: &Arena) -> MPoly {
 
     // FLINT caps the thread count at min(l_A, l_B) / 512; below that the
     // staircase overhead outweighs parallelism.
-    let threads = rayon::current_num_threads()
+    let threads = zym_core::parallel::par_width()
         .min(small.len().min(large.len()) / 512)
         .max(1);
     let ndivs = (4 * threads).min(small.len()).max(1);
@@ -536,7 +539,7 @@ pub fn mul_johnson_threaded_nmod(a: &NmodMPoly, b: &NmodMPoly) -> NmodMPoly {
         return johnson_rows_nmod(small, large, 0, small.len(), m);
     }
 
-    let threads = rayon::current_num_threads()
+    let threads = zym_core::parallel::par_width()
         .min(small.len().min(large.len()) / 512)
         .max(1);
     let ndivs = (4 * threads).min(small.len()).max(1);

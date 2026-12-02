@@ -7,9 +7,11 @@ rust-version.workspace = true
 description = "Zym factorization: Brown/Zippel modular multivariate GCD, Yun squarefree factorization, Hensel lifting"
 
 [dependencies]
-rayon.workspace = true
 smallvec.workspace = true
 zym-core = { path = "../zym-core" }
 zym-poly = { path = "../zym-poly" }
 malachite-nz.workspace = true
 malachite-base.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon.workspace = true

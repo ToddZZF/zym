@@ -134,7 +134,7 @@ fn sort_by_op_hash<T, F>(items: &mut [T], key: impl Fn(&T) -> (u8, u64), tie: F)
 where
     F: Fn(&T, &T) -> std::cmp::Ordering,
 {
-    items.sort_unstable_by_key(|x| key(x));
+    items.zym_unstable_by_key(|x| key(x));
     let n = items.len();
     let mut i = 0;
     while i < n {
@@ -144,7 +144,7 @@ where
             j += 1;
         }
         if j - i > 1 {
-            items[i..j].sort_unstable_by(&tie);
+            items[i..j].zym_unstable_by(&tie);
         }
         i = j;
     }
@@ -958,7 +958,7 @@ impl Arena {
                 for &id in ids.iter() {
                     keyed.push((self.op(id) as u8, self.meta(id).hash64, id));
                 }
-                keyed.sort_unstable_by_key(|&(op, hash, _)| (op, hash));
+                keyed.zym_unstable_by_key(|&(op, hash, _)| (op, hash));
                 let mut i = 0;
                 while i < n {
                     let (op, hash) = (keyed[i].0, keyed[i].1);
@@ -967,7 +967,7 @@ impl Arena {
                         j += 1;
                     }
                     if j - i > 1 {
-                        keyed[i..j].sort_unstable_by(|a, b| self.cmp_canonical(a.2, b.2));
+                        keyed[i..j].zym_unstable_by(|a, b| self.cmp_canonical(a.2, b.2));
                     }
                     i = j;
                 }
@@ -1545,7 +1545,7 @@ impl Arena {
                 }
             }
         } else {
-            factors.sort_unstable_by(cmp);
+            factors.zym_unstable_by(cmp);
         }
     }
 
@@ -1606,7 +1606,7 @@ impl Arena {
                 if flat.len() == 1 {
                     return flat[0];
                 }
-                flat.sort_unstable_by(|&a, &b| self.cmp_canonical(a, b));
+                flat.zym_unstable_by(|&a, &b| self.cmp_canonical(a, b));
 
                 with_ids(|out| {
                     out.clear();
@@ -1654,7 +1654,7 @@ impl Arena {
                         out.push(self.rebuild_branch(kind, body_i, merged));
                         i += 1;
                     }
-                    out.sort_unstable_by(|&a, &b| self.cmp_canonical(a, b));
+                    out.zym_unstable_by(|&a, &b| self.cmp_canonical(a, b));
                     if out.len() == 1 {
                         return out[0];
                     }
@@ -2212,7 +2212,7 @@ impl Arena {
     /// Sorted, duplicate-free finite set. An empty input yields the empty set.
     pub fn finite_set(&self, kind: RegionKind, items: &[ExprId]) -> ExprId {
         let mut sorted: SmallVec<[ExprId; 16]> = SmallVec::from_slice(items);
-        sorted.sort_unstable_by(|&a, &b| self.cmp_canonical(a, b));
+        sorted.zym_unstable_by(|&a, &b| self.cmp_canonical(a, b));
         sorted.dedup_by(|a, b| self.cmp_canonical(*a, *b) == std::cmp::Ordering::Equal);
         match sorted.len() {
             0 => self.empty_set_in(kind),
@@ -2258,7 +2258,7 @@ impl Arena {
             }
             out.push(id);
         }
-        out.sort_unstable_by(|&a, &b| self.cmp_canonical(a, b));
+        out.zym_unstable_by(|&a, &b| self.cmp_canonical(a, b));
         out.dedup_by(|a, b| self.cmp_canonical(*a, *b) == std::cmp::Ordering::Equal);
         out
     }
@@ -2292,6 +2292,7 @@ impl Arena {
     }
 }
 
+use crate::sort::ZymSort;
 #[cfg(test)]
 mod fast_path_tests {
     use super::*;

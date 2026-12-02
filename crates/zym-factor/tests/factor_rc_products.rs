@@ -216,3 +216,51 @@ fn coupled_rlc_quadratic_stays_irreducible() {
     assert!(reconstructs(&fac, &input, &arena), "reconstruction failed");
     assert_contains_factor(&fac, &input, &arena, "RLC quadratic");
 }
+
+/// Regression for the measured 31x cliff: the two-stage RC product used to
+/// fall into multivariate Hensel (~4 ms on wasm) while the three-stage shape
+/// took ~0.13 ms. The exact quadratic-discriminant split now runs before the
+/// modular route, so the two-stage shape must stay in the same order of
+/// magnitude as its three-stage sibling. The bound is deliberately generous
+/// (debug builds are much slower than release/wasm) and only catches a return
+/// to the old Hensel cliff.
+#[test]
+fn two_stage_rc_factor_is_not_slower_than_the_three_stage_shape() {
+    use std::hint::black_box;
+    use std::time::{Duration, Instant};
+
+    let arena = Arena::new(4);
+    let two = product(
+        &arena,
+        &[rc_stage(&arena, R1, C1), rc_stage(&arena, R2, C2)],
+    );
+    let three = product(
+        &arena,
+        &[
+            rc_stage(&arena, R1, C1),
+            rc_stage(&arena, R2, C2),
+            rc_stage(&arena, R3, C3),
+        ],
+    );
+    // Warm both paths.
+    black_box(factor_multivariate_z(&two, &arena));
+    black_box(factor_multivariate_z(&three, &arena));
+
+    let time = |poly: &MPoly| {
+        let start = Instant::now();
+        for _ in 0..10 {
+            black_box(factor_multivariate_z(poly, &arena));
+        }
+        start.elapsed() / 10
+    };
+    let two_time = time(&two);
+    let three_time = time(&three);
+    assert!(
+        two_time < Duration::from_millis(500),
+        "two-stage RC factor took {two_time:?}; the old Hensel cliff is back"
+    );
+    assert!(
+        two_time < three_time * 25 + Duration::from_millis(20),
+        "two-stage RC factor ({two_time:?}) is far slower than three-stage ({three_time:?})"
+    );
+}

@@ -80,22 +80,94 @@ impl ZymExpr {
 // JS value → expression coercion
 // ----------------------------------------------------------------------
 
+/// Bulk JavaScript helper: extracts every `ZymExpr.__wbg_ptr` in one JS loop.
+///
+/// The per-element Rust path has to call `Reflect.get("constructor")`, read
+/// `constructor.name` and UTF-8 decode it; on a 10,000-element batch that is
+/// ~49% of the benchmark. This helper performs the same prototype check in JS,
+/// writes the raw pointers into a `Uint32Array`, and returns all-zeroes when
+/// any element is not a live `ZymExpr`, so the caller can fall back to the
+/// fully general coercion path (numbers, strings, BigInt, mixed arrays).
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen(inline_js = r#"
+export function zym_expr_ptrs(arr) {
+    const n = arr.length >>> 0;
+    const out = new Uint32Array(n);
+    if (n === 0) return out;
+    const first = arr[0];
+    if (first === null || first === undefined) return out;
+    const proto = Object.getPrototypeOf(first);
+    if (proto === null || !proto.constructor || proto.constructor.name !== 'ZymExpr') {
+        return out;
+    }
+    for (let i = 0; i < n; i++) {
+        const v = arr[i];
+        if (v === null || v === undefined) return out;
+        // Same class/prototype => same generated wrapper class.
+        if (Object.getPrototypeOf(v) !== proto) return out;
+        const p = v.__wbg_ptr;
+        if (typeof p !== 'number' || p <= 0 || (p & 3) !== 0) return out;
+        out[i] = p;
+    }
+    return out;
+}
+"#)]
+extern "C" {
+    #[wasm_bindgen(js_name = zym_expr_ptrs)]
+    fn zym_expr_ptrs(array: &js_sys::Array) -> js_sys::Uint32Array;
+}
+
+thread_local! {
+    /// Cached `ZymExpr` constructor function, learned on the first slow check.
+    static EXPR_CTOR: std::cell::RefCell<Option<JsValue>> = const { std::cell::RefCell::new(None) };
+    static KEY_CONSTRUCTOR: std::cell::RefCell<Option<JsValue>> = const { std::cell::RefCell::new(None) };
+    static KEY_NAME: std::cell::RefCell<Option<JsValue>> = const { std::cell::RefCell::new(None) };
+}
+
+#[inline]
+fn cached_key(
+    slot: &'static std::thread::LocalKey<std::cell::RefCell<Option<JsValue>>>,
+    text: &str,
+) -> JsValue {
+    slot.with(|cell| {
+        let mut cell = cell.borrow_mut();
+        cell.get_or_insert_with(|| JsValue::from_str(text)).clone()
+    })
+}
+
 /// Reads the live heap pointer of a JavaScript `ZymExpr` object.
 ///
 /// `wasm-bindgen` stores it in the generated wrapper's `__wbg_ptr` property
 /// (the same field its own `&T` argument glue reads). A freed/destroyed object
 /// has a zero pointer, which is reported instead of dereferenced.
+///
+/// The constructor identity is cached after the first verified call, so the
+/// steady-state check is one `Reflect.get` plus a function comparison instead
+/// of two reflect calls and a UTF-8 decode of `constructor.name` per element.
 #[inline]
 fn live_ptr(value: &JsValue) -> Option<u32> {
     if value.is_null() || value.is_undefined() {
         return None;
     }
     // Only a `ZymExpr` wrapper may be treated as one: check the generated
-    // class name so passing a `ZymMatrix`/`ZymContext` is a clean error rather
+    // class so passing a `ZymMatrix`/`ZymContext` is a clean error rather
     // than a reinterpreted pointer.
-    let ctor = js_sys::Reflect::get(value, &JsValue::from_str("constructor")).ok()?;
-    let name = js_sys::Reflect::get(&ctor, &JsValue::from_str("name")).ok()?;
-    if name.as_string().as_deref() != Some("ZymExpr") {
+    let ctor_key = cached_key(&KEY_CONSTRUCTOR, "constructor");
+    let ctor = js_sys::Reflect::get(value, &ctor_key).ok()?;
+    let cached = EXPR_CTOR.with(|cell| cell.borrow().clone());
+    let is_expr = match cached {
+        Some(cached) => JsValue::eq(&cached, &ctor),
+        None => {
+            let name_key = cached_key(&KEY_NAME, "name");
+            let name = js_sys::Reflect::get(&ctor, &name_key).ok()?;
+            let ok = name.as_string().as_deref() == Some("ZymExpr");
+            if ok {
+                EXPR_CTOR.with(|cell| *cell.borrow_mut() = Some(ctor));
+            }
+            ok
+        }
+    };
+    if !is_expr {
         return None;
     }
     let p = js_sys::Reflect::get(value, &JsValue::from_str("__wbg_ptr")).ok()?;
@@ -109,19 +181,26 @@ fn live_ptr(value: &JsValue) -> Option<u32> {
     Some(n as u32)
 }
 
+/// Rebuilds an owned snapshot from a validated `__wbg_ptr` word.
+#[inline]
+fn snapshot_from_ptr(ptr: u32) -> ZymExpr {
+    use wasm_bindgen::convert::RefFromWasmAbi;
+
+    // The ABI of an exported class is `WasmPtr<WasmRefCell<ZymExpr>>`; rebuild
+    // it from the word the JS wrapper stores.
+    type ExprAbi = <ZymExpr as RefFromWasmAbi>::Abi;
+    let abi: ExprAbi = wasm_bindgen::__rt::WasmPtr::from_usize(ptr as usize);
+    // SAFETY: the caller obtained `ptr` from a live wrapper (either
+    // `Reflect.get("__wbg_ptr")` after the class check, or the JS bulk helper
+    // which validates the prototype and pointer before writing it).
+    let anchor = unsafe { <ZymExpr as RefFromWasmAbi>::ref_from_abi(abi) };
+    // Copy while the guard pins the allocation. No reference escapes.
+    let snapshot = ZymExpr::new(Arc::clone(&anchor.ctx), anchor.id);
+    drop(anchor);
+    snapshot
+}
+
 /// Takes a safe snapshot of a `ZymExpr` out of a JavaScript value.
-///
-/// `wasm-bindgen` exports a class instance as `Rc<ZymExpr>`, so `__wbg_ptr` is
-/// an `Rc` pointer, not the address of the value. The pointer is run through
-/// the same [`RefFromWasmAbi`] conversion that backs `&ZymExpr` parameters:
-/// that guard bumps the strong count, and we copy the `(Arc<CtxState>, ExprId)`
-/// pair **while the guard is still alive**. The guard is dropped only after the
-/// copy, so there is no window in which a `&ZymExpr` points into a freed
-/// allocation.
-///
-/// The returned value is an owned snapshot (a cheap `Arc` clone), not a
-/// borrow. The trade-off is one atomic increment per argument, which is
-/// negligible compared with the symbolic operation itself.
 ///
 /// # Safety
 ///
@@ -130,20 +209,30 @@ fn live_ptr(value: &JsValue) -> Option<u32> {
 /// a `ZymExpr` wrapper or cross module instances (wasm-bindgen's own `&T`
 /// argument glue has the same caveat).
 pub(crate) fn borrow(value: &JsValue) -> Option<ZymExpr> {
-    use wasm_bindgen::convert::RefFromWasmAbi;
-
     let ptr = live_ptr(value)?;
-    // The ABI of an exported class is `WasmPtr<WasmRefCell<ZymExpr>>`; rebuild
-    // it from the word the JS wrapper stores.
-    type ExprAbi = <ZymExpr as RefFromWasmAbi>::Abi;
-    let abi: ExprAbi = wasm_bindgen::__rt::WasmPtr::from_usize(ptr as usize);
-    // SAFETY: `abi` is the live pointer stored by the wrapper; the wrapper
-    // outlives this call.
-    let anchor = unsafe { <ZymExpr as RefFromWasmAbi>::ref_from_abi(abi) };
-    // Copy while the guard pins the allocation. No reference escapes.
-    let snapshot = ZymExpr::new(Arc::clone(&anchor.ctx), anchor.id);
-    drop(anchor);
-    Some(snapshot)
+    Some(snapshot_from_ptr(ptr))
+}
+
+/// Snapshots every element of a JS array that is a live `ZymExpr`.
+///
+/// Returns `None` when the array contains anything else, in which case the
+/// caller falls back to the general [`crate::ZymContext`] coercion path (numbers,
+/// strings, BigInt, and clean type errors are unchanged).
+pub(crate) fn array_expressions(items: &js_sys::Array) -> Option<Vec<ZymExpr>> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let ptrs = zym_expr_ptrs(items);
+        let raw = ptrs.to_vec();
+        if raw.len() != items.length() as usize || raw.contains(&0) {
+            return None;
+        }
+        Some(raw.into_iter().map(snapshot_from_ptr).collect())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = items;
+        None
+    }
 }
 
 /// Reports whether the value is a live `ZymExpr` wrapper.
@@ -702,6 +791,17 @@ impl ZymExpr {
             .into_iter()
             .map(|id| ZymExpr::new(Arc::clone(&self.ctx), id))
             .collect())
+    }
+
+    /// The context-local numeric id behind this handle.
+    ///
+    /// Pair with [`crate::ZymContext::from_raw_id`] and
+    /// [`crate::ZymContext::simplify_expr_ids`] to process large batches
+    /// without allocating one JS wrapper per expression. Ids are only valid
+    /// for the context that produced them.
+    #[wasm_bindgen(js_name = rawId)]
+    pub fn raw_id(&self) -> u32 {
+        self.id.0
     }
 }
 

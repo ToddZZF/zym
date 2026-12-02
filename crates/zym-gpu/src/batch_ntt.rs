@@ -10,8 +10,11 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 
+#[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 use zym_core::coeff::fp30::{fourier_reduction, FourierPrime};
+#[cfg(target_arch = "wasm32")]
+use zym_core::serial_par::*;
 use zym_poly::fft::ntt30::{
     from_fourier, inv_mod, mul_mod, ntt_forward, ntt_forward_fourier, ntt_inverse,
     ntt_inverse_fourier, pow_mod, to_fourier,

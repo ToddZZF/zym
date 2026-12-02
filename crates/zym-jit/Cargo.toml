@@ -23,7 +23,6 @@ bytemuck.workspace = true
 hashbrown.workspace = true
 smallvec.workspace = true
 wide.workspace = true
-rayon.workspace = true
 zym-core = { path = "../zym-core" }
 zym-poly = { path = "../zym-poly" }
 zym-gpu = { path = "../zym-gpu", optional = true }
@@ -33,3 +32,6 @@ wgpu = { workspace = true, optional = true }
 [dev-dependencies]
 naga.workspace = true
 pollster.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon.workspace = true

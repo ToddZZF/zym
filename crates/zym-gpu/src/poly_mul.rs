@@ -49,7 +49,7 @@ pub fn sparse_mul_cpu(
             pairs.push((exp, val));
         }
     }
-    pairs.sort_unstable_by(|x, y| zym_poly::monomial::monomial_cmp(&ctx, &x.0, &y.0).reverse());
+    pairs.zym_unstable_by(|x, y| zym_poly::monomial::monomial_cmp(&ctx, &x.0, &y.0).reverse());
 
     let m = Nmod::new(p as u64);
     let mut out = NmodMPoly::with_capacity(ctx.clone(), m, pairs.len());
@@ -435,7 +435,7 @@ fn gpu_sparse_mul_inner(
     }
     drop(mapped);
     staging.buffer().unmap();
-    terms.sort_unstable_by(|x, y| zym_poly::monomial::monomial_cmp(&a.ctx, &x.0, &y.0).reverse());
+    terms.zym_unstable_by(|x, y| zym_poly::monomial::monomial_cmp(&a.ctx, &x.0, &y.0).reverse());
     let m = Nmod::new(p as u64);
     let mut out_poly = NmodMPoly::with_capacity(a.ctx.clone(), m, terms.len());
     for (exp, coeff) in terms {
@@ -470,3 +470,5 @@ fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
         count: None,
     }
 }
+
+use zym_core::sort::ZymSort;

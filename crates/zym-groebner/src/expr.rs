@@ -46,7 +46,7 @@ fn collect_symbols(arena: &Arena, roots: &[ExprId]) -> Vec<SymbolId> {
         }
     }
     let mut ids: Vec<SymbolId> = seen.into_iter().map(SymbolId).collect();
-    ids.sort_by(|a, b| arena.symbols.name(*a).cmp(arena.symbols.name(*b)));
+    ids.zym_stable_by(|a, b| arena.symbols.name(*a).cmp(arena.symbols.name(*b)));
     ids
 }
 
@@ -414,3 +414,5 @@ pub fn solve_q_with_private_arena(
 ) -> SolveStatus {
     solve_with_gens(polys, gens, arena)
 }
+
+use zym_core::sort::ZymSort;

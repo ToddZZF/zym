@@ -22,6 +22,8 @@ pub mod mp;
 pub mod node;
 pub mod parallel;
 pub mod primes;
+pub mod serial_par;
+pub mod sort;
 pub mod stage;
 pub mod symbol;
 pub mod visitor;

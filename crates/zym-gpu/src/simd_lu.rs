@@ -13,7 +13,10 @@
 //! [`crate::mat_mod::batched_lu_cpu`]); this module is benchmarked against it
 //! in `tests/mod_kernel_bench.rs`.
 
+#[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
+#[cfg(target_arch = "wasm32")]
+use zym_core::serial_par::*;
 
 use crate::GpuError;
 use crate::LuResult;

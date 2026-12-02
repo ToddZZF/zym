@@ -53,7 +53,7 @@ fn all_symbols(arena: &Arena, exprs: &[ExprId]) -> Vec<SymbolId> {
             }
         }
     }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out.zym_stable_by(|a, b| a.0.cmp(&b.0));
     out
 }
 
@@ -233,6 +233,7 @@ pub fn definitely_different(arena: &Arena, a: ExprId, b: ExprId, vars: &[SymbolI
     !probably_equal(arena, a, b, vars)
 }
 
+use zym_core::sort::ZymSort;
 #[cfg(test)]
 mod tests {
     use super::*;

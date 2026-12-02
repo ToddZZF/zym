@@ -182,13 +182,13 @@ pub(crate) fn mul_view(arena: &Arena, id: ExprId, order: DisplayOrder) -> MulVie
     }
     if order == DisplayOrder::Pretty {
         sort_factors(arena, &mut num);
-        den.sort_by(|a, b| compare_by_name(arena, a.base, b.base));
+        den.zym_stable_by(|a, b| compare_by_name(arena, a.base, b.base));
     }
     MulView { coeff, num, den }
 }
 
 fn sort_factors(arena: &Arena, factors: &mut [ExprId]) {
-    factors.sort_by(|&a, &b| compare_by_name(arena, a, b));
+    factors.zym_stable_by(|&a, &b| compare_by_name(arena, a, b));
 }
 
 fn compare_by_name(arena: &Arena, a: ExprId, b: ExprId) -> std::cmp::Ordering {
@@ -283,7 +283,7 @@ pub(crate) fn add_terms(arena: &Arena, id: ExprId, order: DisplayOrder) -> Vec<A
                 )
             })
             .collect();
-        keyed.sort_by(|a, b| {
+        keyed.zym_stable_by(|a, b| {
             a.0.cmp(&b.0)
                 .then_with(|| a.1.cmp(&b.1))
                 .then_with(|| b.2.cmp(&a.2))
@@ -344,3 +344,5 @@ pub(crate) fn term_degree(arena: &Arena, id: ExprId) -> u32 {
         _ => 0,
     }
 }
+
+use zym_core::sort::ZymSort;

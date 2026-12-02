@@ -657,7 +657,7 @@ pub fn isolate_real_roots(p: &MPoly, var: usize, arena: &Arena) -> Vec<(Coeff8, 
     if rational_roots.len() == q.len() - 1 {
         let mut out: Vec<(QRat, QRat)> =
             rational_roots.into_iter().map(|r| (r.clone(), r)).collect();
-        out.sort_by(|a, b| a.0.cmp_val(&b.0));
+        out.zym_stable_by(|a, b| a.0.cmp_val(&b.0));
         return out
             .into_iter()
             .map(|(lo, hi)| (qrat_to_coeff(&lo, big), qrat_to_coeff(&hi, big)))
@@ -769,7 +769,7 @@ pub fn isolate_real_roots(p: &MPoly, var: usize, arena: &Arena) -> Vec<(Coeff8, 
             stack.push((mid, vmid, hi, vhi));
         }
     }
-    out.sort_by(|a, b| a.0.cmp_val(&b.0).then_with(|| a.1.cmp_val(&b.1)));
+    out.zym_stable_by(|a, b| a.0.cmp_val(&b.0).then_with(|| a.1.cmp_val(&b.1)));
     out.dedup_by(|a, b| a.0.same(&b.0) && a.1.same(&b.1));
     out.into_iter()
         .map(|(lo, hi)| (qrat_to_coeff(&lo, big), qrat_to_coeff(&hi, big)))
@@ -907,6 +907,7 @@ fn cabs2(a: C64) -> f64 {
     a[0] * a[0] + a[1] * a[1]
 }
 
+use zym_core::sort::ZymSort;
 #[cfg(test)]
 fn horner_complex(coeffs: &[f64], z: C64) -> C64 {
     let mut acc = [0.0, 0.0];
@@ -1038,7 +1039,7 @@ pub fn numerical_roots(p: &MPoly, var: usize, arena: &Arena) -> Vec<[f64; 2]> {
             break;
         }
     }
-    z.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+    z.zym_stable_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
     z
 }
 
@@ -1530,7 +1531,7 @@ pub fn root_of_node(arena: &Arena, poly: ExprId, index: u32) -> ExprId {
 /// roots by `(re, im)`.
 pub fn canonical_root_order(roots: &[[f64; 2]]) -> Vec<usize> {
     let mut idx: Vec<usize> = (0..roots.len()).collect();
-    idx.sort_by(|&a, &b| {
+    idx.zym_stable_by(|&a, &b| {
         let ra = roots[a];
         let rb = roots[b];
         let a_real = ra[1].abs() < 1e-9;

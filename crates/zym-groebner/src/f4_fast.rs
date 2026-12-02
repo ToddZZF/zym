@@ -567,7 +567,7 @@ impl FastPoly {
             }
             return;
         }
-        self.terms.sort_by(|a, b| ctx.cmp(b.m, a.m));
+        self.terms.zym_stable_by(|a, b| ctx.cmp(b.m, a.m));
         let mut out: Vec<FTerm> = Vec::with_capacity(self.terms.len());
         for t in self.terms.drain(..) {
             if let Some(last) = out.last_mut() {
@@ -1146,9 +1146,9 @@ impl FastF4 {
         // use a key instead of the comparator closure at every probe.
         match self.ctx.order {
             MonomialOrder::GRevLex => {
-                columns.sort_unstable_by_key(|&m| (std::cmp::Reverse(self.ctx.degree(m)), m))
+                columns.zym_unstable_by_key(|&m| (std::cmp::Reverse(self.ctx.degree(m)), m))
             }
-            _ => columns.sort_by(|a, b| self.ctx.cmp(*b, *a)),
+            _ => columns.zym_stable_by(|a, b| self.ctx.cmp(*b, *a)),
         }
         let nc = columns.len();
         // Flat open-addressing index: a packed-monomial hash + linear probe is
@@ -1408,7 +1408,7 @@ impl FastF4 {
                 (suffix[j], idx)
             })
             .collect();
-        plan.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        plan.zym_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
         let mut load = vec![0usize; n_chunks];
         let mut assign = vec![0usize; n_rows];
         for (work, idx) in plan.iter() {
@@ -1542,7 +1542,7 @@ fn interreduce_fast(mut basis: Vec<FastPoly>, ctx: &MonoCtx, m: Mod) -> Option<V
             break;
         }
     }
-    basis.sort_by(|a, b| {
+    basis.zym_stable_by(|a, b| {
         let am = a.lt().map(|t| t.m).unwrap_or(0);
         let bm = b.lt().map(|t| t.m).unwrap_or(0);
         ctx.cmp(am, bm)
@@ -1588,6 +1588,7 @@ pub fn try_f4_fast(gens: &[Poly<FpField>]) -> Option<Vec<Poly<FpField>>> {
     run.run()
 }
 
+use zym_core::sort::ZymSort;
 #[cfg(test)]
 mod tests {
     use super::*;

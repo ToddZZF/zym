@@ -236,7 +236,7 @@ fn zprimitive(mut terms: Vec<(Mono, QInt)>, ctx: &MonoCtx) -> Option<ZPoly> {
         return Some(ZPoly { terms });
     }
     if terms.len() > 1 {
-        terms.sort_by(|a, b| ctx.cmp(b.0, a.0));
+        terms.zym_stable_by(|a, b| ctx.cmp(b.0, a.0));
     }
     let mut out: Vec<(Mono, QInt)> = Vec::with_capacity(terms.len());
     for (m, c) in terms {
@@ -596,7 +596,7 @@ fn zinterreduce(mut basis: Vec<ZPoly>, ctx: &MonoCtx) -> Option<Vec<ZPoly>> {
             break;
         }
     }
-    basis.sort_by(|a, b| {
+    basis.zym_stable_by(|a, b| {
         let am = a.lt().map(|t| t.0).unwrap_or(0);
         let bm = b.lt().map(|t| t.0).unwrap_or(0);
         ctx.cmp(am, bm)
@@ -719,7 +719,7 @@ impl FpBuchberger {
     /// Normalises to a monic row (the modular field allows it, which keeps the
     /// reduction coefficient equal to the current leading coefficient).
     fn monic(&self, mut terms: Vec<(Mono, u64)>) -> Option<Vec<(Mono, u64)>> {
-        terms.sort_by(|a, b| self.ctx.cmp(b.0, a.0));
+        terms.zym_stable_by(|a, b| self.ctx.cmp(b.0, a.0));
         let mut out: Vec<(Mono, u64)> = Vec::with_capacity(terms.len());
         for (m, c) in terms {
             if let Some(last) = out.last_mut() {
@@ -1109,6 +1109,7 @@ fn try_groebner_q_fast_impl(
     Some(out)
 }
 
+use zym_core::sort::ZymSort;
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -83,7 +83,7 @@ pub fn coeff_terms(p: &MPoly, var: usize, _arena: &Arena) -> Vec<(u64, MPoly)> {
         p.ctx.unpack(p.exps_of(i), &mut vars);
         idx.push((vars[var], i));
     }
-    idx.sort_by(|a, b| b.0.cmp(&a.0));
+    idx.zym_stable_by(|a, b| b.0.cmp(&a.0));
     let mut out: Vec<(u64, MPoly)> = Vec::new();
     let mut buf = vec![0u64; p.ctx.words_per_exp];
     let mut i = 0usize;
@@ -439,3 +439,5 @@ fn eval_rational_at_point(p: &MPoly, point: &[i64], arena: &Arena) -> Option<(In
     let value = acc.to_bigval(big);
     Some((value.num, value.den))
 }
+
+use zym_core::sort::ZymSort;

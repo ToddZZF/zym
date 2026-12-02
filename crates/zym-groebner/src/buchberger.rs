@@ -269,9 +269,11 @@ pub fn eliminate<F: Field>(gens: &[Poly<F>], elim_vars: &[usize]) -> Vec<Poly<F>
         q.make_monic();
         out.push(q);
     }
-    out.sort_by(|a, b| {
+    out.zym_stable_by(|a, b| {
         let order = a.order;
         order.cmp(a.leading_monomial().unwrap(), b.leading_monomial().unwrap())
     });
     out
 }
+
+use zym_core::sort::ZymSort;

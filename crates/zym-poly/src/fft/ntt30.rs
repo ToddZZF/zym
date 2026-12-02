@@ -3,8 +3,11 @@
 //!
 //! This module is the bit-exact CPU reference for the Phase 2 WGSL kernels.
 
+#[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 use zym_core::coeff::fp30::fourier_reduction;
+#[cfg(target_arch = "wasm32")]
+use zym_core::serial_par::*;
 use zym_core::Nmod;
 
 use crate::ctx::MPolyCtx;

@@ -72,7 +72,7 @@ pub fn coeff_terms(p: &NmodMPoly, var: usize) -> Vec<(u64, NmodMPoly)> {
         entry.push_term(&packed, p.coeffs[i]);
     }
     let mut out: Vec<(u64, NmodMPoly)> = groups.into_iter().collect();
-    out.sort_by(|a, b| b.0.cmp(&a.0));
+    out.zym_stable_by(|a, b| b.0.cmp(&a.0));
     for (_, poly) in out.iter_mut() {
         poly.normalize();
     }
@@ -249,6 +249,7 @@ pub(crate) fn probe_alpha(m: Nmod, salt: u64, stream: u64) -> u64 {
 /// Test hook: forces every degree probe to report this bound, so tests can
 /// exercise the unlucky-probe fallback deterministically. `usize::MAX`
 /// disables the override.
+use zym_core::sort::ZymSort;
 #[cfg(test)]
 pub(crate) static FORCED_DEG_BOUND: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(usize::MAX);

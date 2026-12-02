@@ -228,7 +228,7 @@ fn needs_extra_precision(roots: &[BigComplex], prec: u32, work: u32) -> bool {
 }
 
 fn sort_roots(roots: &mut [BigComplex]) {
-    roots.sort_by(|a, b| match (a.im.is_zero(), b.im.is_zero()) {
+    roots.zym_stable_by(|a, b| match (a.im.is_zero(), b.im.is_zero()) {
         (true, true) => a.re.cmp(&b.re),
         (true, false) => Ordering::Less,
         (false, true) => Ordering::Greater,
@@ -370,3 +370,5 @@ pub fn root_close(z: &BigComplex, re: &str, im: &str, tol: &str, prec: u32) -> b
     let di = z.im.sub(&im, prec).abs();
     dr.cmp(&tol) != Ordering::Greater && di.cmp(&tol) != Ordering::Greater
 }
+
+use zym_core::sort::ZymSort;

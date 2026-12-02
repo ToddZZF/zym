@@ -28,6 +28,7 @@ use zym_core::{Arena, ExprId};
 
 pub mod bridge;
 pub mod cpe;
+mod fma;
 pub mod interp;
 pub mod ir;
 mod norm;
@@ -645,7 +646,7 @@ impl CompiledExpr {
                 _ => Err(JitError::GpuUnavailable),
             },
             EvalTier::Auto => {
-                let min_pts = if rayon::current_num_threads() >= 4 {
+                let min_pts = if zym_core::parallel::par_width() >= 4 {
                     GPU_EVAL_MIN_PTS_MT
                 } else {
                     GPU_EVAL_MIN_PTS

@@ -649,7 +649,7 @@ fn build_plan(arena: &Arena, inputs: &[ExprId], outputs: &[ExprId]) -> Option<Pl
                 }
                 let op = arena.op(id);
                 if matches!(op, Op::Add | Op::Mul) {
-                    sk_children.sort_by(|&a, &b| arena.cmp_canonical(a, b));
+                    sk_children.zym_stable_by(|&a, &b| arena.cmp_canonical(a, b));
                 }
                 let sk = if op == Op::Ext {
                     // Extension records live in a side table; re-interning the
@@ -807,6 +807,7 @@ impl GpuPipelineCache {
     }
 }
 
+use zym_core::sort::ZymSort;
 #[cfg(test)]
 mod custom_fun_tests {
     use super::*;

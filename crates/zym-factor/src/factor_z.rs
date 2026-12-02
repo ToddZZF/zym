@@ -1183,7 +1183,7 @@ fn factor_squarefree_component(h: &[Coeff8], arena: &Arena) -> Vec<Vec<Coeff8>> 
 }
 
 fn sort_factors(factors: &mut [(MPoly, u32)]) {
-    factors.sort_by(|a, b| {
+    factors.zym_stable_by(|a, b| {
         let da = a.0.max_per_var().iter().sum::<u64>();
         let db = b.0.max_per_var().iter().sum::<u64>();
         da.cmp(&db).then_with(|| a.0.exps.cmp(&b.0.exps))
@@ -1822,6 +1822,7 @@ fn verify(unit: &Coeff8, factors: &[(MPoly, u32)], f: &MPoly, arena: &Arena) -> 
             .unwrap_or(false)
 }
 
+use zym_core::sort::ZymSort;
 #[cfg(test)]
 mod tests {
     use super::*;

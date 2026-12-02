@@ -283,7 +283,7 @@ pub fn compile_sparse_lu(
             input_map.push((r, c, slot_of(&mut slots, pr, pc)));
         }
     }
-    input_map.sort_by_key(|&(r, c, _)| (r, c));
+    input_map.zym_stable_by_key(|&(r, c, _)| (r, c));
 
     let odd_permutation = crate::sparse::ordering::permutation_odd(row_perm)
         ^ crate::sparse::ordering::permutation_odd(col_perm);
@@ -311,3 +311,5 @@ pub fn compile_with_ordering(
 ) -> Option<SparseLuPlan> {
     compile_sparse_lu(pattern, &ordering.row_perm, &ordering.col_perm)
 }
+
+use zym_core::sort::ZymSort;

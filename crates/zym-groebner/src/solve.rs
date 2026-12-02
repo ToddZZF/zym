@@ -438,7 +438,7 @@ pub fn solve_with_gens(polys: &[Poly<QField>], gens: &[ExprId], arena: &Arena) -
         return SolveStatus::Unsupported;
     }
     // Deterministic result order: sort by the rendered expressions.
-    out.sort_by(|a, b| {
+    out.zym_stable_by(|a, b| {
         let ra: Vec<String> = a.iter().map(|&e| format!("{e:?}")).collect();
         let rb: Vec<String> = b.iter().map(|&e| format!("{e:?}")).collect();
         ra.cmp(&rb)
@@ -478,3 +478,5 @@ pub fn univariate_coeffs(p: &Poly<QField>, var: usize) -> Option<Vec<BigVal>> {
 pub fn integer_of_i64(v: i64) -> Integer {
     Integer::from(v)
 }
+
+use zym_core::sort::ZymSort;

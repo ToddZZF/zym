@@ -652,7 +652,7 @@ pub(crate) fn tr10i_rule(ctx: &RuleCtx<'_>, id: ExprId) -> Option<ExprId> {
     // cos a cos b ± sin a sin b
     let pair_of = |k1: FunKind, k2: FunKind| {
         let mut v = [k1, k2];
-        v.sort_by_key(|k| *k as u32);
+        v.zym_stable_by_key(|k| *k as u32);
         v
     };
     let p1 = pair_of(k1, k2);
@@ -1297,3 +1297,5 @@ pub fn apply_rule(arena: &Arena, rule: RuleId, expr: ExprId) -> ExprId {
     let out = rw.run(&leaf(rule), expr);
     arena.promote_to_base(out)
 }
+
+use zym_core::sort::ZymSort;

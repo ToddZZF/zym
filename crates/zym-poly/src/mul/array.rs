@@ -14,7 +14,10 @@
 
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
+#[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
+#[cfg(target_arch = "wasm32")]
+use zym_core::serial_par::*;
 use zym_core::{Arena, Coeff8, Red3Acc};
 
 use crate::ctx::{MPolyCtx, Ordering};
@@ -238,7 +241,7 @@ impl LexSlicePlan {
     fn chunk_count(&self, element_bytes: usize) -> usize {
         let bytes = (self.rest_volume as u128) * element_bytes as u128;
         let max_buffers = accumulator_count(bytes).max(1);
-        rayon::current_num_threads()
+        zym_core::parallel::par_width()
             .max(1)
             .min(max_buffers)
             .min(self.out_slices.len())
@@ -718,7 +721,7 @@ impl DegreeSlicePlan {
         let bytes = (self.geom.inner_volume as u128) * element_bytes;
         let max_buffers = accumulator_count(bytes).max(1);
         let work_chunks = ((self.total_pairs() / SLICE_PAIRS_PER_CHUNK) as usize).max(1);
-        rayon::current_num_threads()
+        zym_core::parallel::par_width()
             .max(1)
             .min(max_buffers)
             .min(self.out_slices.len())
@@ -1466,7 +1469,7 @@ pub(crate) fn mul_array_with_max(
             .collect();
         let bytes_per_buffer = (d as u128) * core::mem::size_of::<i128>() as u128;
         let max_buffers = accumulator_count(bytes_per_buffer).max(1);
-        let threads = rayon::current_num_threads().max(1);
+        let threads = zym_core::parallel::par_width().max(1);
         let pairs = (a.len() as u128) * (b.len() as u128);
         let work_chunks = ((pairs / 4_000_000) as usize).max(1);
         let chunks = threads
@@ -1658,7 +1661,7 @@ pub(crate) fn mul_array_nmod_with_max(
     if u128_safe {
         let bytes_per_buffer = (d as u128) * core::mem::size_of::<u128>() as u128;
         let max_buffers = accumulator_count(bytes_per_buffer).max(1);
-        let threads = rayon::current_num_threads().max(1);
+        let threads = zym_core::parallel::par_width().max(1);
         // Small dense volumes are dominated by buffer zeroing/reduction; only
         // split rows once there is enough pair work per chunk.
         let pairs = (a.len() as u128) * (b.len() as u128);

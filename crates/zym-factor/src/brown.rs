@@ -22,9 +22,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 
 use malachite_base::num::arithmetic::traits::{Gcd, UnsignedAbs};
 use malachite_nz::integer::Integer;
+#[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use zym_core::primes;
+#[cfg(target_arch = "wasm32")]
+use zym_core::serial_par::*;
 use zym_core::{Arena, BigVal, Coeff8, Nmod};
 use zym_poly::ctx::MPolyCtx;
 use zym_poly::mpoly::{MPoly, NmodMPoly};
@@ -112,7 +115,7 @@ pub(crate) fn eval_permutation(a: &NmodMPoly, b: &NmodMPoly) -> Option<Vec<usize
         }
     };
     let mut perm: Vec<usize> = (0..n).collect();
-    perm.sort_by_key(|&v| key(v));
+    perm.zym_unstable_by_key(|&v| key(v));
     if perm.iter().copied().eq(0..n) {
         None
     } else {
@@ -577,7 +580,7 @@ pub fn gcd_z_core(a: &MPoly, b: &MPoly, arena: &Arena, sparse: bool) -> MPoly {
     // benchmark cases (see `p3_modular_gcd_linalg`).
     const PARALLEL_GCD_MIN_TERMS: usize = 1024;
     let chunk = if a.len().max(b.len()) >= PARALLEL_GCD_MIN_TERMS {
-        rayon::current_num_threads().max(1)
+        zym_core::parallel::par_width().max(1)
     } else {
         1
     };
@@ -1113,3 +1116,5 @@ mod tests {
         assert_eq!(dense.coeffs, generic.coeffs);
     }
 }
+
+use zym_core::sort::ZymSort;

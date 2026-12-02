@@ -45,7 +45,7 @@ impl SPoly {
 
     pub fn from_terms(mut terms: Vec<(u32, Coeff8)>, big: &BigArena) -> Self {
         terms.retain(|(_, c)| !c.is_zero(big));
-        terms.sort_by_key(|(d, _)| *d);
+        terms.zym_stable_by_key(|(d, _)| *d);
         let mut out: Vec<(u32, Coeff8)> = Vec::with_capacity(terms.len());
         for (d, c) in terms {
             if let Some(last) = out.last_mut() {
@@ -193,3 +193,5 @@ fn coeff_mod(c: Coeff8, p: u64, big: &BigArena) -> Option<u64> {
     }
     Some(integer_mod_u64(&v.num, p))
 }
+
+use zym_core::sort::ZymSort;

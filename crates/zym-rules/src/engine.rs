@@ -891,7 +891,7 @@ pub fn simplify_fast_batch_with_config(
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        if rayon::current_num_threads() > 1 {
+        if zym_core::parallel::par_width() > 1 {
             if let Some(out) = simplify_fast_parallel(arena, exprs, config) {
                 return out;
             }
@@ -936,7 +936,7 @@ fn simplify_fast_parallel(
 ) -> Option<Vec<ExprId>> {
     type ChunkResult = (Arena, Vec<Option<ExprId>>, Vec<(u32, u32)>);
 
-    let threads = rayon::current_num_threads().max(1);
+    let threads = zym_core::parallel::par_width().max(1);
     let chunk_size = (exprs.len() / (threads * 4)).clamp(BATCH_MIN_CHUNK, BATCH_MAX_CHUNK);
     let chunks: Vec<&[ExprId]> = exprs.chunks(chunk_size).collect();
     let n_chunks = chunks.len();

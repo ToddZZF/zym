@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use wasm_bindgen::prelude::*;
-use zym_core::{Arena, Assumptions, RegionKind, SymbolAttributes, SymbolId};
+use zym_core::{Arena, Assumptions, ExprId, RegionKind, SymbolAttributes, SymbolId};
 
 use crate::error::{invalid, Result};
 use crate::expr::ZymExpr;
@@ -216,6 +216,17 @@ fn split_names(text: &str) -> Vec<&str> {
         .collect()
 }
 
+/// Validates a raw `ZymExpr.rawId()` against this context's base region.
+fn validate_base_id(arena: &Arena, raw: u32) -> Result<ExprId> {
+    if raw & ExprId::SCRATCH_BIT != 0 || raw as usize >= arena.region(RegionKind::Base).node_count()
+    {
+        return Err(invalid(format!(
+            "expression id {raw} is not a live base expression in this context"
+        )));
+    }
+    Ok(ExprId(raw))
+}
+
 #[wasm_bindgen]
 impl ZymContext {
     /// Creates an isolated expression universe.
@@ -351,6 +362,38 @@ impl ZymContext {
         }
         let id = arena.parallel(RegionKind::Base, &ids);
         Ok(ZymExpr::new(Arc::clone(&self.state), id))
+    }
+
+    /// Wraps a context-local raw expression id produced by `ZymExpr.rawId()`.
+    ///
+    /// The id is validated against this context's base region before use, so a
+    /// forged or out-of-range number is a clean `JsError`, never an
+    /// out-of-bounds arena access.
+    #[wasm_bindgen(js_name = fromRawId)]
+    pub fn from_raw_id(&self, id: u32) -> Result<ZymExpr> {
+        let arena = self.state.read()?;
+        let id = validate_base_id(&arena, id)?;
+        Ok(ZymExpr::new(Arc::clone(&self.state), id))
+    }
+
+    /// Batch-simplifies context-local raw ids, returning raw ids.
+    ///
+    /// This is the zero-wrapper fast path for large batches: no `ZymExpr`
+    /// object is created per input or output. Every id is bounds-checked in
+    /// Rust first; ids are only meaningful in the context that produced them.
+    #[wasm_bindgen(js_name = simplifyExprIds)]
+    pub fn simplify_expr_ids(&self, ids: &[u32]) -> Result<Vec<u32>> {
+        let expr_ids = {
+            let arena = self.state.read()?;
+            ids.iter()
+                .map(|&raw| validate_base_id(&arena, raw))
+                .collect::<Result<Vec<_>>>()?
+        };
+        let out = {
+            let mut arena = self.state.write()?;
+            zym_rules::simplify_fast_batch(&mut arena, &expr_ids)
+        };
+        Ok(out.into_iter().map(|id| id.0).collect())
     }
 
     /// Lightweight accounting used by the zero-leak audits.

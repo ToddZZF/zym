@@ -39,7 +39,7 @@ impl Gmarks {
         exps.sort();
         exps.dedup();
         // Segment boundaries: group by the seg_var exponent, descending.
-        exps.sort_by(|a, b| b[seg_var].cmp(&a[seg_var]).then_with(|| a.cmp(b)));
+        exps.zym_stable_by(|a, b| b[seg_var].cmp(&a[seg_var]).then_with(|| a.cmp(b)));
         let mut marks = Vec::new();
         let mut last: Option<u64> = None;
         for (i, e) in exps.iter().enumerate() {
@@ -370,3 +370,5 @@ fn interpolate_locked(
 pub fn gcd_zippel_z(a: &MPoly, b: &MPoly, arena: &Arena) -> MPoly {
     brown::gcd_z_core(a, b, arena, true)
 }
+
+use zym_core::sort::ZymSort;

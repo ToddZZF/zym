@@ -1457,7 +1457,7 @@ fn root_candidates(p: &[i128]) -> Option<Vec<Rat>> {
             }
         }
     }
-    out.sort_by(|a, b| {
+    out.zym_stable_by(|a, b| {
         r_to_f64(*a)
             .partial_cmp(&r_to_f64(*b))
             .unwrap_or(std::cmp::Ordering::Equal)
@@ -1900,7 +1900,7 @@ fn real_roots(arena: &Arena, f: &[Rat]) -> Option<Vec<RealRoot>> {
             flips_sign: true,
         });
     }
-    out.sort_by(|a, b| a.value.total_cmp(&b.value));
+    out.zym_stable_by(|a, b| a.value.total_cmp(&b.value));
     // Merge repeated roots: multiplicities add, so parities XOR.
     let mut merged: Vec<RealRoot> = Vec::with_capacity(out.len());
     for r in out {
@@ -2178,7 +2178,7 @@ fn general_real_roots(arena: &Arena, coeffs: &[Rat], var: SymbolId) -> Option<Ve
     for (f, mult) in &fac.factors {
         real_ordered(arena, f, var_expr, *mult, &mut roots);
     }
-    roots.sort_by(|a, b| a.value.total_cmp(&b.value));
+    roots.zym_stable_by(|a, b| a.value.total_cmp(&b.value));
     let mut merged: Vec<GeneralRoot> = Vec::with_capacity(roots.len());
     for r in roots {
         match merged.last_mut() {
@@ -2268,3 +2268,5 @@ fn build_solution_general(
         }
     }
 }
+
+use zym_core::sort::ZymSort;

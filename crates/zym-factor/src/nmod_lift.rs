@@ -68,7 +68,7 @@ impl FlatMod {
         if self.terms.is_empty() {
             return;
         }
-        self.terms.sort_unstable_by_key(|(k, _)| *k);
+        self.terms.zym_unstable_by_key(|(k, _)| *k);
         let m = self.m;
         let n = self.terms.len();
         let mut w = 0usize;
@@ -656,6 +656,7 @@ pub(crate) fn hensel_lift_multivariate_mod(
     Some(out)
 }
 
+use zym_core::sort::ZymSort;
 #[cfg(test)]
 mod nmod_lift_tests {
     use super::*;

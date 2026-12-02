@@ -4,8 +4,11 @@
 use malachite_base::num::arithmetic::traits::{DivExact, Pow, UnsignedAbs};
 use malachite_base::num::logic::traits::SignificantBits;
 use malachite_nz::integer::Integer;
+#[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 use zym_core::primes;
+#[cfg(target_arch = "wasm32")]
+use zym_core::serial_par::*;
 use zym_core::{BigArena, BigVal, Coeff8};
 use zym_poly::fft::primes::NTT_PRIMES_30;
 
@@ -311,7 +314,7 @@ pub fn det_modular(a: &DenseMatrix, big: &BigArena) -> Coeff8 {
     // a single thread (A/B at n = 64: 2.39 ms vs 3.06 ms) but cannot use the
     // per-prime batch, which is what makes the 30-bit path scale on a real
     // pool (16t: 0.68 ms vs 2.27 ms). Route by available parallelism.
-    let parallel_pool = rayon::current_num_threads() >= 8;
+    let parallel_pool = zym_core::parallel::par_width() >= 8;
     let divisor_window = !parallel_pool && (DET_DIVISOR_MIN_DIM..DET_DIVISOR_MAX_DIM).contains(&n);
     if n >= SIMD_LU_MIN_DIM && !divisor_window {
         return det_modular_30(a, big);
@@ -694,7 +697,7 @@ pub fn det_modular_30(a: &DenseMatrix, big: &BigArena) -> Coeff8 {
     // prime into a reused scratch buffer and runs the SIMD LU, so neither the
     // reduction nor a fixed eight-prime first batch leaves cores idle.
     if n >= PARALLEL_WAVE_MIN_DIM {
-        let threads = rayon::current_num_threads().max(1);
+        let threads = zym_core::parallel::par_width().max(1);
         if let Some(out) =
             det_modular_30_waves(&ints, small.as_deref(), &two_bound, n, big, threads)
         {
@@ -748,7 +751,7 @@ pub fn det_modular_30(a: &DenseMatrix, big: &BigArena) -> Coeff8 {
         .filter(|p| !used.contains(p))
         .collect();
     let chunk_size = if n >= 96 {
-        (rayon::current_num_threads().max(1) * 2).max(8)
+        (zym_core::parallel::par_width().max(1) * 2).max(8)
     } else {
         8
     };
@@ -1001,7 +1004,7 @@ fn det_mod_prime_u64_blocked(mat: &mut [u64], n: usize, p: u64) -> u64 {
             // fan-out costs ~1 ms on WSL2, more than the whole GEMM below
             // ~192 rows.
             if n >= PARALLEL_U64_BLOCK_MIN_DIM {
-                let target = (rayon::current_num_threads().max(1) / 2).max(1);
+                let target = (zym_core::parallel::par_width().max(1) / 2).max(1);
                 let min_len = width.div_ceil(target).max(8);
                 tail.par_chunks_mut(n)
                     .with_min_len(min_len)

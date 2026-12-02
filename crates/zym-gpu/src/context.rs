@@ -136,7 +136,7 @@ impl GpuContext {
             let mut adapters = instance.enumerate_adapters(backends);
             // Hardware adapters first: a software rasterizer exposed by one
             // backend must not shadow a real GPU exposed by another.
-            adapters.sort_by_key(|adapter| is_software_adapter(&adapter.get_info()) as u8);
+            adapters.zym_stable_by_key(|adapter| is_software_adapter(&adapter.get_info()) as u8);
             for adapter in adapters {
                 let info = adapter.get_info();
                 let software_adapter = is_software_adapter(&info);
@@ -306,3 +306,5 @@ impl Default for GpuContext {
         Self::new()
     }
 }
+
+use zym_core::sort::ZymSort;

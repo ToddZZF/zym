@@ -160,7 +160,7 @@ impl F4 {
             // the largest monomial, so the first non-zero column is the
             // leading term.
             let mut columns: Vec<Vec<u32>> = columns.into_iter().collect();
-            columns.sort_by(|a, b| self.order.cmp(b, a));
+            columns.zym_stable_by(|a, b| self.order.cmp(b, a));
             let mut col_of: HashMap<Vec<u32>, usize> = HashMap::new();
             for (i, c) in columns.iter().enumerate() {
                 col_of.insert(c.clone(), i);
@@ -297,3 +297,5 @@ fn groebner_basis_f4_fp_generic(gens: &[Poly<FpField>]) -> Vec<Poly<FpField>> {
 pub fn groebner_basis_fp_f4(gens: &[Poly<FpField>]) -> Vec<Poly<FpField>> {
     groebner_basis_f4_fp(gens)
 }
+
+use zym_core::sort::ZymSort;

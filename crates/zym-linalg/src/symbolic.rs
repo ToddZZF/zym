@@ -1071,7 +1071,7 @@ fn collect_symbols(arena: &Arena, roots: &[ExprId]) -> Vec<zym_core::SymbolId> {
         }
     }
     let mut ids: Vec<zym_core::SymbolId> = seen.into_iter().map(zym_core::SymbolId).collect();
-    ids.sort_by(|a, b| arena.symbols.name(*a).cmp(arena.symbols.name(*b)));
+    ids.zym_stable_by(|a, b| arena.symbols.name(*a).cmp(arena.symbols.name(*b)));
     ids
 }
 
@@ -1124,12 +1124,18 @@ pub fn det(arena: &Arena, m: &SymMatrix) -> ExprId {
     let local = copy_in(priv_arena, arena, &m.entries);
     let (gens, ctx) = setup_symbolic_ctx(priv_arena, &local);
     let out = if let Some(rm) = ratmat_from_exprs(priv_arena, m.rows, m.cols, &local, &gens, &ctx) {
-        // Polynomial matrices take the fraction-free path directly; the
-        // rational fallback covers denominators and the `n <= 3` closed forms.
-        let poly_det = if m.rows >= 4 && rm.data.iter().all(ratfun_is_poly) {
-            let polys: Vec<MPoly> = rm.data.iter().map(|r| r.num.clone()).collect();
-            det_poly_bareiss(&polys, m.rows, priv_arena)
-                .map(|d| d.to_dag(priv_arena, RegionKind::Base, &gens))
+        // Polynomial matrices take the fraction-free path directly; rational
+        // matrices clear denominators once and run the same sparse Bareiss
+        // elimination instead of per-step `cancel`s.
+        let poly_det = if m.rows >= 4 {
+            if rm.data.iter().all(ratfun_is_poly) {
+                let polys: Vec<MPoly> = rm.data.iter().map(|r| r.num.clone()).collect();
+                det_poly_bareiss(&polys, m.rows, priv_arena)
+                    .map(|d| d.to_dag(priv_arena, RegionKind::Base, &gens))
+            } else {
+                det_rat_sparse(&rm, priv_arena)
+                    .map(|d| d.to_expr(priv_arena, RegionKind::Base, &gens))
+            }
         } else {
             None
         };
@@ -1917,6 +1923,188 @@ fn solve_rat_sparse(a: &RatMat, b: &[RatFun], arena: &Arena) -> Option<Vec<RatFu
     Some(x)
 }
 
+/// Row-wise denominator clearing for a matrix without a right-hand side.
+///
+/// `det(A') = (prod_i L_i) * det(A)` for the row scalings `L_i`; the returned
+/// scale is that product (or `1` when every entry was already polynomial).
+fn clear_denominator_rows(
+    a: &RatMat,
+    arena: &Arena,
+) -> Option<(Vec<BTreeMap<usize, MPoly>>, MPoly)> {
+    let n = a.rows;
+    let ctx = &a.data[0].num.ctx;
+    let big = &arena.base_big;
+    let mut rows = Vec::with_capacity(n);
+    let mut scale = MPoly::one(ctx);
+    for i in 0..n {
+        let mut dens: Vec<&MPoly> = Vec::with_capacity(n);
+        for j in 0..n {
+            let entry = a.get(i, j);
+            if !entry.is_zero() {
+                dens.push(&entry.den);
+            }
+        }
+        let factor = row_clear_factor(&dens, ctx, arena);
+        if !(is_constant_poly(&factor) && factor.coeff_of(0).is_one(big)) {
+            scale = mpoly_mul(&scale, &factor, arena);
+        }
+        let mut row = BTreeMap::new();
+        for j in 0..n {
+            let entry = a.get(i, j);
+            if entry.is_zero() {
+                continue;
+            }
+            let quotient = divides_q(&factor, &entry.den, big)?;
+            let value = mpoly_mul(&entry.num, &quotient, arena);
+            if !value.is_empty() {
+                row.insert(j, value);
+            }
+        }
+        rows.push(row);
+    }
+    Some((rows, scale))
+}
+
+/// Sparse fraction-free determinant of a rational matrix.
+///
+/// Mirrors [`solve_rat_sparse`]: row denominators are cleared once, the
+/// polynomial matrix is reduced with Markowitz-pivoted sparse Bareiss
+/// elimination (tracking row/column swap parity), and `det(A') / prod L_i` is
+/// cancelled exactly once at the end. This replaces `det_rat`'s per-step
+/// rational normalisation, whose Zippel GCDs caused the 6×6 MNA cliff.
+fn det_rat_sparse(a: &RatMat, arena: &Arena) -> Option<RatFun> {
+    let n = a.rows;
+    let ctx = &a.data[0].num.ctx;
+    let big = &arena.base_big;
+    let (mut rows, scale) = clear_denominator_rows(a, arena)?;
+
+    let mut active_rows: Vec<usize> = (0..n).collect();
+    let mut active_cols: Vec<usize> = (0..n).collect();
+    let mut col_pos: Vec<usize> = (0..n).collect();
+    let mut prev = MPoly::one(ctx);
+    let mut sign = false;
+
+    for k in 0..n.saturating_sub(1) {
+        let mut row_nnz = vec![0usize; n];
+        let mut col_nnz = vec![0usize; n];
+        for p in k..n {
+            let r = active_rows[p];
+            let mut count = 0usize;
+            for &c in rows[r].keys() {
+                let cp = col_pos[c];
+                if cp >= k {
+                    count += 1;
+                    col_nnz[cp] += 1;
+                }
+            }
+            row_nnz[p] = count;
+        }
+        let mut best: Option<(u8, usize, usize, usize, usize, usize)> = None;
+        for p in k..n {
+            let r = active_rows[p];
+            if row_nnz[p] == 0 {
+                continue;
+            }
+            for (c, poly) in &rows[r] {
+                let q = col_pos[*c];
+                if q < k {
+                    continue;
+                }
+                let class = poly_pivot_class(poly, big);
+                let markowitz = (row_nnz[p] - 1).saturating_mul(col_nnz[q].saturating_sub(1));
+                let score = (class, markowitz, poly.len(), row_nnz[p] + col_nnz[q], p, q);
+                if best.as_ref().is_none_or(|&current| score < current) {
+                    best = Some(score);
+                }
+            }
+        }
+        let Some((_, _, _, _, pivot_pos, pivot_col_pos)) = best else {
+            return Some(RatFun::zero(ctx));
+        };
+        if pivot_pos != k {
+            active_rows.swap(k, pivot_pos);
+            sign = !sign;
+        }
+        if pivot_col_pos != k {
+            let left = active_cols[k];
+            let right = active_cols[pivot_col_pos];
+            active_cols.swap(k, pivot_col_pos);
+            col_pos[left] = pivot_col_pos;
+            col_pos[right] = k;
+            sign = !sign;
+        }
+        let pivot_row = active_rows[k];
+        let pivot_col = active_cols[k];
+        let pivot = rows[pivot_row].get(&pivot_col)?.clone();
+        let pivot_entries: Vec<(usize, MPoly)> = rows[pivot_row]
+            .iter()
+            .filter(|(c, _)| col_pos[**c] > k)
+            .map(|(c, value)| (*c, value.clone()))
+            .collect();
+        let prev_is_one = is_constant_poly(&prev) && prev.coeff_of(0).is_one(big);
+
+        for position in k + 1..n {
+            let r = active_rows[position];
+            let aik = rows[r]
+                .remove(&pivot_col)
+                .unwrap_or_else(|| MPoly::zero(ctx));
+            let mut keys: Vec<usize> = rows[r].keys().copied().collect();
+            keys.extend(pivot_entries.iter().map(|(c, _)| *c));
+            keys.sort_unstable();
+            keys.dedup();
+            for c in keys {
+                let aij = rows[r].get(&c).cloned();
+                let pkj = pivot_entries
+                    .iter()
+                    .find(|(column, _)| *column == c)
+                    .map(|(_, value)| value.clone());
+                let mut acc = MPoly::zero(ctx);
+                if let Some(aij) = &aij {
+                    let first = mpoly_mul(&pivot, aij, arena);
+                    acc = add_polys(&acc, &first, arena);
+                }
+                if let Some(pkj) = &pkj {
+                    let second = mpoly_mul(&aik, pkj, arena);
+                    acc = add_polys(&acc, &poly_neg(&second, big), arena);
+                }
+                if !prev_is_one {
+                    acc = divides_q(&acc, &prev, big)?;
+                }
+                if acc.is_empty() {
+                    rows[r].remove(&c);
+                } else {
+                    rows[r].insert(c, acc);
+                }
+            }
+        }
+        prev = pivot;
+    }
+
+    let last_row = active_rows[n - 1];
+    let mut det = rows[last_row].get(&active_cols[n - 1])?.clone();
+    if sign {
+        det = poly_neg(&det, big);
+    }
+    // `det(A') = scale * det(A)`. Try the exact polynomial quotient; if the
+    // determinant is genuinely rational the denominator stays `scale` and the
+    // single final normalize performs at most one non-trivial GCD.
+    let mut value = if det.is_empty() {
+        RatFun::zero(ctx)
+    } else if let Some(quotient) = det.divides(&scale, big) {
+        RatFun {
+            num: quotient,
+            den: MPoly::one(ctx),
+        }
+    } else {
+        RatFun {
+            num: det,
+            den: scale,
+        }
+    };
+    value.normalize(arena);
+    Some(value)
+}
+
 /// Coefficients of the characteristic polynomial in descending order:
 /// `[1, c_1, ..., c_n]` for `var^n + c_1 var^(n-1) + ... + c_n`.
 pub fn charpoly_coeffs(arena: &Arena, m: &SymMatrix) -> Vec<ExprId> {
@@ -2040,7 +2228,7 @@ fn poly_signature(p: &MPoly, big: &BigArena) -> String {
         };
         terms.push((vars.iter().map(|&x| x as u32).collect(), cs));
     }
-    terms.sort_by(|a, b| a.0.cmp(&b.0));
+    terms.zym_stable_by(|a, b| a.0.cmp(&b.0));
     terms
         .into_iter()
         .map(|(e, c)| {
@@ -2082,4 +2270,87 @@ pub fn is_zero_rational_expr(arena: &Arena, e: ExprId) -> bool {
     ratfun_from_expr(priv_arena, local[0], &gens, &ctx)
         .map(|r| r.is_zero())
         .unwrap_or(false)
+}
+
+use zym_core::sort::ZymSort;
+#[cfg(test)]
+mod w1_det_tests {
+    use super::*;
+
+    fn monomial(ctx: &MPolyCtx, exps: &[u64]) -> MPoly {
+        MPoly::term_from_vars(ctx, exps, Coeff8::ONE)
+    }
+
+    fn rat(num: MPoly, den: MPoly) -> RatFun {
+        RatFun { num, den }
+    }
+
+    /// The sparse determinant must agree exactly with the previous
+    /// rational-Bareiss implementation on a matrix with genuine denominators.
+    #[test]
+    fn sparse_det_matches_rational_bareiss() {
+        let arena = Arena::new(1);
+        let ctx = MPolyCtx::with_bits(2, PolyOrdering::DegRevLex, 21);
+        let one = MPoly::one(&ctx);
+        let x = monomial(&ctx, &[1, 0]);
+        let y = monomial(&ctx, &[0, 1]);
+        let x1 = add_polys(&x, &one, &arena);
+        let y1 = add_polys(&y, &one, &arena);
+        let xy = add_polys(&x, &y, &arena);
+
+        let mut m = RatMat::zero(&ctx, 4, 4);
+        m.set(0, 0, rat(one.clone(), x1.clone()));
+        m.set(0, 1, rat(one.clone(), one.clone()));
+        m.set(0, 3, rat(one.clone(), one.clone()));
+        m.set(1, 0, rat(one.clone(), one.clone()));
+        m.set(1, 1, rat(one.clone(), y1.clone()));
+        m.set(1, 2, rat(one.clone(), one.clone()));
+        m.set(2, 1, rat(one.clone(), one.clone()));
+        m.set(2, 2, rat(x.clone(), y.clone()));
+        m.set(2, 3, rat(one.clone(), one.clone()));
+        m.set(3, 0, rat(one.clone(), one.clone()));
+        m.set(3, 2, rat(one.clone(), one.clone()));
+        m.set(3, 3, rat(one.clone(), xy.clone()));
+
+        let reference = det_rat(&m, &arena);
+        let sparse = det_rat_sparse(&m, &arena).expect("sparse determinant");
+        assert!(
+            reference.sub(&sparse, &arena).is_zero(),
+            "sparse determinant differs: reference={:?}, sparse={:?}",
+            reference,
+            sparse
+        );
+    }
+
+    /// A zero leading pivot forces a row (and column) swap; the determinant
+    /// sign must still match the reference.
+    #[test]
+    fn sparse_det_tracks_swap_signs() {
+        let arena = Arena::new(1);
+        let ctx = MPolyCtx::with_bits(2, PolyOrdering::DegRevLex, 21);
+        let one = MPoly::one(&ctx);
+        let x = monomial(&ctx, &[1, 0]);
+        let y = monomial(&ctx, &[0, 1]);
+        let x1 = add_polys(&x, &one, &arena);
+        let y1 = add_polys(&y, &one, &arena);
+
+        let mut m = RatMat::zero(&ctx, 4, 4);
+        m.set(0, 0, rat(MPoly::zero(&ctx), one.clone()));
+        m.set(0, 1, rat(one.clone(), x1.clone()));
+        m.set(1, 0, rat(y.clone(), one.clone()));
+        m.set(1, 2, rat(one.clone(), y1.clone()));
+        m.set(2, 1, rat(one.clone(), one.clone()));
+        m.set(2, 3, rat(x.clone(), one.clone()));
+        m.set(3, 2, rat(one.clone(), one.clone()));
+        m.set(3, 3, rat(one.clone(), x1.clone()));
+
+        let reference = det_rat(&m, &arena);
+        let sparse = det_rat_sparse(&m, &arena).expect("sparse determinant");
+        assert!(
+            reference.sub(&sparse, &arena).is_zero(),
+            "swap-sign determinant differs: reference={:?}, sparse={:?}",
+            reference,
+            sparse
+        );
+    }
 }

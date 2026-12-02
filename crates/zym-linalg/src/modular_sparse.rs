@@ -17,7 +17,7 @@ pub struct SparseEchelonRow {
 }
 
 fn normalize_row(mut entries: Vec<(usize, u64)>, p: u64) -> BTreeMap<usize, u64> {
-    entries.sort_unstable_by_key(|&(c, _)| c);
+    entries.zym_unstable_by_key(|&(c, _)| c);
     let mut out: BTreeMap<usize, u64> = BTreeMap::new();
     for (c, v) in entries {
         let v = v % p;
@@ -94,3 +94,5 @@ pub fn sparse_echelon_mod(
     }
     out
 }
+
+use zym_core::sort::ZymSort;

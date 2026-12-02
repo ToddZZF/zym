@@ -19,7 +19,7 @@ impl<T: Clone> CsrMatrix<T> {
     /// Builds from `(row, col, value)` triplets. Entries must be unique and
     /// non-zero; the constructor sorts them into CSR order.
     pub fn from_triplets(rows: usize, cols: usize, mut triplets: Vec<(usize, usize, T)>) -> Self {
-        triplets.sort_by_key(|(r, c, _)| (*r, *c));
+        triplets.zym_stable_by_key(|(r, c, _)| (*r, *c));
         for pair in triplets.windows(2) {
             assert!(
                 pair[0].0 != pair[1].0 || pair[0].1 != pair[1].1,
@@ -97,7 +97,7 @@ impl<T: Clone> CsrMatrix<T> {
                 triplets.push((k, inv_col[c], self.values[i].clone()));
             }
         }
-        triplets.sort_by_key(|(r, c, _)| (*r, *c));
+        triplets.zym_stable_by_key(|(r, c, _)| (*r, *c));
         let mut row_ptr = vec![0usize; self.rows + 1];
         for (r, _, _) in &triplets {
             row_ptr[r + 1] += 1;
@@ -127,3 +127,5 @@ pub type Coeff8Csr = CsrMatrix<Coeff8>;
 pub type ExprIdCsr = CsrMatrix<ExprId>;
 /// CSR matrix over univariate polynomials in the complex frequency `s`.
 pub type SPolyCsr = CsrMatrix<SPoly>;
+
+use zym_core::sort::ZymSort;

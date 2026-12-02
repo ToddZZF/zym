@@ -17,8 +17,11 @@
 
 use std::collections::BTreeMap;
 
+#[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 use zym_core::primes::{is_prime_u64, pow_mod_u64, primitive_root};
+#[cfg(target_arch = "wasm32")]
+use zym_core::serial_par::*;
 use zym_core::{Arena, BigArena, Coeff8};
 use zym_factor::gcd as poly_gcd;
 use zym_poly::ctx::{MPolyCtx, Ordering as MonoOrder};
@@ -169,7 +172,7 @@ pub fn solve_transfer_function_with_report(
     }
     // Put the known NTT primes first so the batched Stockham inverse is used
     // for the common cases.
-    fourier.sort_by_key(|&(p, _, known)| (!known, std::cmp::Reverse(p)));
+    fourier.zym_stable_by_key(|&(p, _, known)| (!known, std::cmp::Reverse(p)));
 
     let mut den_acc: Vec<CrtAccumulator> = (0..b).map(|_| CrtAccumulator::new()).collect();
     let mut num_acc: Vec<Vec<CrtAccumulator>> = (0..n)
@@ -590,3 +593,5 @@ fn sub_mod(a: u64, b: u64, p: u64) -> u64 {
         a + p - b
     }
 }
+
+use zym_core::sort::ZymSort;

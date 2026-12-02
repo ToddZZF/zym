@@ -210,7 +210,7 @@ impl<'a> Ctx<'a> {
     // -- term list normalisation --------------------------------------
 
     fn norm(&self, mut terms: Terms) -> Terms {
-        terms.sort_by(|a, b| self.c_cmp(a.0, b.0));
+        terms.zym_stable_by(|a, b| self.c_cmp(a.0, b.0));
         let mut out: Terms = Vec::with_capacity(terms.len());
         for (e, c) in terms {
             if let Some(last) = out.last_mut() {
@@ -1237,6 +1237,7 @@ fn series_local(
 
 /// Symbolic-only reference used by the differential tests: identical to the
 /// production path with the arena-free kernel disabled.
+use zym_core::sort::ZymSort;
 #[cfg(test)]
 pub(crate) fn series_symbolic_terms(
     local: &Arena,

@@ -7,10 +7,12 @@ rust-version.workspace = true
 description = "Zym linear algebra: multi-modular CRT, exact dense solvers, Dixon p-adic lifting, and the sparse circuit MNA symbolic solver"
 
 [dependencies]
-rayon.workspace = true
 zym-core = { path = "../zym-core" }
 zym-poly = { path = "../zym-poly" }
 zym-gpu = { path = "../zym-gpu" }
 zym-factor = { path = "../zym-factor" }
 malachite-nz.workspace = true
 malachite-base.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon.workspace = true

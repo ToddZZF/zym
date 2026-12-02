@@ -384,6 +384,12 @@ fn exec_wide4(
             store4(scratch, dst, v);
         }
         Opcode::FmaAcc => {
+            // `wide::f64x4::mul_add` lowers to scalar `f64::mul_add` on Wasm,
+            // i.e. the exact software FMA. Use the plain multiply-add there;
+            // native kernels keep the hardware FMA.
+            #[cfg(target_arch = "wasm32")]
+            let v = load4(scratch, ins.src0) * load4(scratch, ins.src1) + load4(scratch, dst);
+            #[cfg(not(target_arch = "wasm32"))]
             let v = load4(scratch, ins.src0).mul_add(load4(scratch, ins.src1), load4(scratch, dst));
             store4(scratch, dst, v);
         }
@@ -444,7 +450,7 @@ fn eval_point_soa(
             Opcode::Mul => scratch[dst] = scratch[s0] * scratch[s1],
             Opcode::Div => scratch[dst] = scratch[s0] / scratch[s1],
             Opcode::FmaAcc => {
-                scratch[dst] = scratch[s0].mul_add(scratch[s1], scratch[dst]);
+                scratch[dst] = crate::fma::fast_fma(scratch[s0], scratch[s1], scratch[dst]);
             }
             Opcode::Hypot2 => {
                 scratch[dst] = hypot2_f64(scratch[s0], scratch[s1]);
@@ -1139,18 +1145,18 @@ fn cdiv_smith(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
         if b[0] == 0.0 && b[1] == 0.0 {
             // Mirror the scalar path's IEEE result (NaN/inf) instead of
             // silently masking a genuine singularity.
-            let den = b[0].mul_add(b[0], b[1] * b[1]);
+            let den = crate::fma::fast_fma(b[0], b[0], b[1] * b[1]);
             return [
-                a[0].mul_add(b[0], a[1] * b[1]) / den,
-                a[1].mul_add(b[0], -(a[0] * b[1])) / den,
+                crate::fma::fast_fma(a[0], b[0], a[1] * b[1]) / den,
+                crate::fma::fast_fma(a[1], b[0], -(a[0] * b[1])) / den,
             ];
         }
         let r = b[1] / b[0];
-        let den = b[1].mul_add(r, b[0]);
+        let den = crate::fma::fast_fma(b[1], r, b[0]);
         [(a[0] + a[1] * r) / den, (a[1] - a[0] * r) / den]
     } else {
         let r = b[0] / b[1];
-        let den = b[0].mul_add(r, b[1]);
+        let den = crate::fma::fast_fma(b[0], r, b[1]);
         [(a[0] * r + a[1]) / den, (a[1] * r - a[0]) / den]
     }
 }
@@ -2761,6 +2767,16 @@ mod wasm_simd2 {
             }
             Opcode::Recip => {
                 let (re, im) = crecip2(load2(sre, s0), load2(sim, s0));
+                store2(sre, dst, re);
+                store2(sim, dst, im);
+            }
+            Opcode::Neg => {
+                store2(sre, dst, f64x2_neg(load2(sre, s0)));
+                store2(sim, dst, f64x2_neg(load2(sim, s0)));
+            }
+            Opcode::Square => {
+                let (ar, ai) = (load2(sre, s0), load2(sim, s0));
+                let (re, im) = cmul2(ar, ai, ar, ai);
                 store2(sre, dst, re);
                 store2(sim, dst, im);
             }

@@ -547,7 +547,7 @@ pub(crate) fn factor_dense(input: &[u64], m: Nmod) -> (u64, Vec<(Vec<u64>, u32)>
             }
         }
     }
-    factors.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(&b.0)));
+    factors.zym_stable_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(&b.0)));
     (unit, factors)
 }
 
@@ -606,6 +606,7 @@ pub fn factor_univariate_nmod(p: &NmodMPoly) -> NmodFactorization {
 // Tests
 // ----------------------------------------------------------------------
 
+use zym_core::sort::ZymSort;
 #[cfg(test)]
 mod tests {
     use super::*;

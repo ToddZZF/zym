@@ -172,7 +172,7 @@ fn copy_view(arena: &Arena, expr: ExprId, mode: Mode) -> (ExprId, Vec<SymbolId>,
                 if matches!(op, Op::Add | Op::Mul) {
                     // Sort the *mapped* children so alpha-renaming is
                     // independent of the original symbol hashes.
-                    mapped_children.sort_by(|&a, &b| arena.cmp_canonical(a, b));
+                    mapped_children.zym_stable_by(|&a, &b| arena.cmp_canonical(a, b));
                 }
                 let mut flags = arena.node(id).flags;
                 if mode == Mode::Skeleton {
@@ -272,6 +272,7 @@ pub fn extract_skeleton(arena: &Arena, expr: ExprId) -> ExpressionSkeleton {
     }
 }
 
+use zym_core::sort::ZymSort;
 #[cfg(test)]
 mod tests {
     use super::*;

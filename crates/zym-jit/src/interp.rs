@@ -31,23 +31,23 @@ pub(crate) fn csub(a: Complex64, b: Complex64) -> Complex64 {
 #[inline(always)]
 pub(crate) fn cmul(a: Complex64, b: Complex64) -> Complex64 {
     [
-        a[0].mul_add(b[0], -(a[1] * b[1])),
-        a[0].mul_add(b[1], a[1] * b[0]),
+        crate::fma::fast_fma(a[0], b[0], -(a[1] * b[1])),
+        crate::fma::fast_fma(a[0], b[1], a[1] * b[0]),
     ]
 }
 
 #[inline(always)]
 pub(crate) fn cdiv(a: Complex64, b: Complex64) -> Complex64 {
-    let den = b[0].mul_add(b[0], b[1] * b[1]);
+    let den = crate::fma::fast_fma(b[0], b[0], b[1] * b[1]);
     [
-        a[0].mul_add(b[0], a[1] * b[1]) / den,
-        a[1].mul_add(b[0], -(a[0] * b[1])) / den,
+        crate::fma::fast_fma(a[0], b[0], a[1] * b[1]) / den,
+        crate::fma::fast_fma(a[1], b[0], -(a[0] * b[1])) / den,
     ]
 }
 
 #[inline(always)]
 pub(crate) fn crecip(a: Complex64) -> Complex64 {
-    let den = a[0].mul_add(a[0], a[1] * a[1]);
+    let den = crate::fma::fast_fma(a[0], a[0], a[1] * a[1]);
     [a[0] / den, -a[1] / den]
 }
 
@@ -352,8 +352,11 @@ fn exec_scalar(
         Opcode::Mul => scratch[dst] = scratch[ins.src0 as usize] * scratch[ins.src1 as usize],
         Opcode::Div => scratch[dst] = scratch[ins.src0 as usize] / scratch[ins.src1 as usize],
         Opcode::FmaAcc => {
-            scratch[dst] =
-                scratch[ins.src0 as usize].mul_add(scratch[ins.src1 as usize], scratch[dst]);
+            scratch[dst] = crate::fma::fast_fma(
+                scratch[ins.src0 as usize],
+                scratch[ins.src1 as usize],
+                scratch[dst],
+            );
         }
         Opcode::Hypot2 => {
             scratch[dst] = hypot2_f64(scratch[ins.src0 as usize], scratch[ins.src1 as usize]);

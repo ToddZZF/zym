@@ -467,3 +467,20 @@ mod tests {
         assert_eq!(map(1, |i| i + 7), vec![7]);
     }
 }
+
+/// Rayon worker width on native targets, `1` on `wasm32`.
+///
+/// Engine crates use this for heuristic thresholds (`par_iter` is never
+/// compiled on `wasm32`), so the same constants compile on both targets.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+pub fn par_width() -> usize {
+    rayon::current_num_threads()
+}
+
+/// Rayon worker width on native targets, `1` on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+#[inline]
+pub const fn par_width() -> usize {
+    1
+}

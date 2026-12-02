@@ -10,11 +10,11 @@ description = "Zym wgpu compute pipelines: batched NTT, sparse polynomial multip
 bytemuck.workspace = true
 zym-core = { path = "../zym-core" }
 zym-poly = { path = "../zym-poly" }
-rayon.workspace = true
 
 # wgpu has no wasm32-unknown-unknown backend in this workspace configuration;
 # the CPU-emulated kernel paths (`simd_lu`) stay available everywhere.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon.workspace = true
 wgpu.workspace = true
 pollster.workspace = true
 

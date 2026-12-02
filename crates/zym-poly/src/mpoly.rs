@@ -142,7 +142,7 @@ impl MPoly {
             return;
         }
         let mut idx: Vec<u32> = (0..n as u32).collect();
-        idx.sort_unstable_by(|&i, &j| {
+        idx.zym_unstable_by(|&i, &j| {
             monomial_cmp(ctx, self.exps_of(i as usize), self.exps_of(j as usize)).reverse()
         });
         let mut new_exps = Vec::with_capacity(self.exps.len());
@@ -483,7 +483,7 @@ impl MPoly {
                 };
                 keyed.push((op, hash, f));
             }
-            keyed.sort_unstable_by_key(|&(op, hash, _)| (op, hash));
+            keyed.zym_unstable_by_key(|&(op, hash, _)| (op, hash));
             // Hash collisions are rare; resolve equal groups structurally so
             // the child order matches `sort_ids_canonical` exactly.
             let mut k = 0;
@@ -494,7 +494,7 @@ impl MPoly {
                     j += 1;
                 }
                 if j - k > 1 {
-                    keyed[k..j].sort_unstable_by(|a, b| arena.cmp_canonical(a.2, b.2));
+                    keyed[k..j].zym_unstable_by(|a, b| arena.cmp_canonical(a.2, b.2));
                 }
                 k = j;
             }
@@ -712,7 +712,7 @@ impl NmodMPoly {
             return;
         }
         let mut idx: Vec<u32> = (0..n as u32).collect();
-        idx.sort_unstable_by(|&i, &j| {
+        idx.zym_unstable_by(|&i, &j| {
             monomial_cmp(ctx, self.exps_of(i as usize), self.exps_of(j as usize)).reverse()
         });
         let mut new_exps = Vec::with_capacity(self.exps.len());
@@ -1158,3 +1158,5 @@ fn mod_integer(i: &malachite_nz::integer::Integer, p: u64) -> u64 {
         acc
     }
 }
+
+use zym_core::sort::ZymSort;

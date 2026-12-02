@@ -46,7 +46,7 @@ pub fn collect_symbols(arena: &Arena, roots: &[ExprId]) -> Vec<SymbolId> {
     let mut seen = HashSet::new();
     collect_symbols_inner(arena, roots, &mut seen);
     let mut ids: Vec<SymbolId> = seen.into_iter().map(SymbolId).collect();
-    ids.sort_by(|a, b| arena.symbols.name(*a).cmp(arena.symbols.name(*b)));
+    ids.zym_stable_by(|a, b| arena.symbols.name(*a).cmp(arena.symbols.name(*b)));
     ids
 }
 
@@ -931,7 +931,7 @@ pub fn collect(arena: &Arena, expr: ExprId, var: SymbolId) -> ExprId {
             None => groups.push((degree, vec![coeff])),
         }
     }
-    groups.sort_by_key(|(d, _)| *d);
+    groups.zym_stable_by_key(|(d, _)| *d);
     let var_expr = arena.intern_sym(region, var);
     let mut parts = Vec::with_capacity(groups.len());
     for (degree, coeffs) in groups {
@@ -1574,3 +1574,5 @@ fn apart_impl(arena: &Arena, expr: ExprId, var: SymbolId) -> ExprId {
     }
     arena.add(region, &pieces)
 }
+
+use zym_core::sort::ZymSort;

@@ -296,7 +296,7 @@ impl MPoly {
         if dlead_c == 0 {
             return SmallOutcome::OutOfDomain;
         }
-        rem.sort_by_key(|&(e, _)| e ^ mask);
+        rem.zym_stable_by_key(|&(e, _)| e ^ mask);
         let mut quot: SmallVec<[(u64, i64); 96]> = SmallVec::new();
         let mut guard = 0usize;
         while let Some(&(lexp, lc)) = rem.last() {
@@ -410,7 +410,7 @@ impl MPoly {
         if dlead_c == 0 {
             return SmallOutcome::OutOfDomain;
         }
-        rem.sort_by(|x, y| key_cmp(&x.0, &y.0));
+        rem.zym_stable_by(|x, y| key_cmp(&x.0, &y.0));
         let mut quot: SmallVec<[([u64; 4], i64); 96]> = SmallVec::new();
         let mut guard = 0usize;
         while let Some(&(lexp, lc)) = rem.last() {
@@ -1065,6 +1065,7 @@ fn leading_term_u64(exps: &[u64], coeffs: &[u64], ctx: &MPolyCtx) -> (ExpVec, u6
     (best, best_c)
 }
 
+use zym_core::sort::ZymSort;
 #[cfg(test)]
 mod tests {
     use super::*;

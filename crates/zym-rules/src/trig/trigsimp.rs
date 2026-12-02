@@ -263,7 +263,7 @@ fn add_identity(index: usize, ctx: &RuleCtx<'_>, id: ExprId) -> Option<ExprId> {
             let (s2, k2, a2, e2) = signed_trig(ctx, t2)?;
             let pair = |k1: FunKind, k2: FunKind| {
                 let mut v = [k1, k2];
-                v.sort_by_key(|k| *k as u32);
+                v.zym_stable_by_key(|k| *k as u32);
                 v
             };
             if s1 > 0
@@ -367,7 +367,7 @@ fn add_identity(index: usize, ctx: &RuleCtx<'_>, id: ExprId) -> Option<ExprId> {
             if e1 == 2 && e2 == 2 && same_arg(arena, a1, a2) && s1 == -s2 {
                 let pair = {
                     let mut v = [k1, k2];
-                    v.sort_by_key(|k| *k as u32);
+                    v.zym_stable_by_key(|k| *k as u32);
                     v
                 };
                 if pair == [FunKind::Sin, FunKind::Cos] {
@@ -615,7 +615,7 @@ fn apply_fast(index: usize, ctx: &RuleCtx<'_>, id: ExprId) -> Option<ExprId> {
             let (k2, a2, e2) = entries[1];
             let pair = {
                 let mut v = [k1, k2];
-                v.sort_by_key(|x| *x as u32);
+                v.zym_stable_by_key(|x| *x as u32);
                 v
             };
             if pair == [FunKind::Sin, FunKind::Cos] && e1 == 1 && e2 == 1 && same_arg(arena, a1, a2)
@@ -757,3 +757,5 @@ pub fn apply_fast_pattern(arena: &Arena, index: usize, expr: ExprId) -> Option<E
 
 /// Exposes the pattern count as a compile-time assertion target.
 const _: () = assert!(FAST_PATTERN_NAMES.len() == FAST_PATTERN_COUNT);
+
+use zym_core::sort::ZymSort;

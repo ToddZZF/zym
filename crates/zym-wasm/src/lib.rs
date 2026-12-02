@@ -118,8 +118,7 @@ fn batch_simplify(ctx: Arc<CtxState>, ids: Vec<zym_core::ExprId>) -> Result<Vec<
 /// `simplifyBatch([e1, e2, ...])`: parallel Stage-1 simplification.
 #[wasm_bindgen(js_name = simplifyBatch)]
 pub fn simplify_batch(exprs: &js_sys::Array) -> Result<Vec<ZymExpr>> {
-    let items: Vec<JsValue> = exprs.iter().collect();
-    let (ctx, ids) = shared_ids(&items, "simplifyBatch() inputs")?;
+    let (ctx, ids) = shared_ids_array(exprs, "simplifyBatch() inputs")?;
     batch_simplify(ctx, ids)
 }
 
@@ -260,11 +259,10 @@ pub fn groebner(
     mod_p: Option<u32>,
 ) -> Result<Vec<ZymExpr>> {
     let order = parse_order(order.as_deref().unwrap_or("grevlex"))?;
-    let items: Vec<JsValue> = polys.iter().collect();
-    if items.is_empty() {
+    if polys.length() == 0 {
         return Err(invalid("groebner() needs at least one polynomial"));
     }
-    let (ctx, ids) = shared_ids(&items, "groebner() generators")?;
+    let (ctx, ids) = shared_ids_array(polys, "groebner() generators")?;
     let var_items = value_items(&vars, false, "vars")?;
     let basis = {
         let arena = ctx.read()?;
@@ -286,11 +284,10 @@ pub fn groebner(
 /// `solveSystem(polys, vars)`: exact zero-dimensional solutions.
 #[wasm_bindgen(js_name = solveSystem)]
 pub fn solve_system(polys: &js_sys::Array, vars: JsValue) -> Result<JsValue> {
-    let items: Vec<JsValue> = polys.iter().collect();
-    if items.is_empty() {
+    if polys.length() == 0 {
         return Err(invalid("solveSystem() needs at least one equation"));
     }
-    let (ctx, ids) = shared_ids(&items, "solveSystem() equations")?;
+    let (ctx, ids) = shared_ids_array(polys, "solveSystem() equations")?;
     let var_items = value_items(&vars, false, "vars")?;
     let status = {
         let arena = ctx.read()?;
@@ -341,6 +338,37 @@ fn shared_ids(items: &[JsValue], what: &str) -> Result<(Arc<CtxState>, Vec<zym_c
     }
     drop(arena);
     Ok((ctx, ids))
+}
+
+/// Fast path for arrays of `ZymExpr` wrappers.
+///
+/// A single JS loop extracts every `__wbg_ptr` (instead of one
+/// `Reflect.get("constructor")` + UTF-8 decode per element). Any non-expression
+/// element makes the helper return zeros, in which case the original
+/// value-coercion path runs, so numbers, strings, BigInt and mixed arrays keep
+/// their exact previous semantics.
+fn shared_ids_array(
+    items: &js_sys::Array,
+    what: &str,
+) -> Result<(Arc<CtxState>, Vec<zym_core::ExprId>)> {
+    if let Some(exprs) = expr::array_expressions(items) {
+        let Some(first) = exprs.first() else {
+            return Ok((context::global_state(), Vec::new()));
+        };
+        let ctx = Arc::clone(&first.ctx);
+        let mut ids = Vec::with_capacity(exprs.len());
+        for e in &exprs {
+            if !Arc::ptr_eq(&e.ctx, &ctx) {
+                return Err(invalid(
+                    "cannot combine expressions from different ZymContext instances",
+                ));
+            }
+            ids.push(e.id);
+        }
+        return Ok((ctx, ids));
+    }
+    let values: Vec<JsValue> = items.iter().collect();
+    shared_ids(&values, what)
 }
 
 /// Expands a JS value that is either a single expression/array or a JS array.
