@@ -69,6 +69,11 @@ path = "benches/p4_jit_eval.rs"
 harness = false
 
 [[bench]]
+name = "p7b_native_jit"
+path = "benches/p7b_native_jit.rs"
+harness = false
+
+[[bench]]
 name = "p4_rules_simplify"
 path = "benches/p4_rules_simplify.rs"
 harness = false
