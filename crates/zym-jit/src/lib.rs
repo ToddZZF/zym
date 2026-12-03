@@ -39,6 +39,22 @@ pub mod skeleton;
 pub mod wasm_codegen;
 pub mod wgsl_codegen;
 
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+pub mod x86_codegen;
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+pub mod x86_exec;
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+mod x86_helpers;
+
 #[cfg(feature = "gpu")]
 pub mod gpu_eval;
 
@@ -66,6 +82,17 @@ pub use simd_eval::{
     MULTI_CHUNK_PTS, MULTI_WORK_THRESHOLD, PARALLEL_MIN_PTS, PAR_CHUNK, SIMD_MIN_PTS,
 };
 pub use skeleton::{SkeletonCache, DEFAULT_SKELETON_CACHE_ENTRIES};
+
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+pub use x86_codegen::{NativeCache, NativeKernel, NativeMode};
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+pub use x86_exec::{detect_native_isa, NativeIsa};
 
 #[cfg(feature = "gpu")]
 pub use skeleton::GpuPipelineCache;
@@ -178,6 +205,9 @@ pub enum JitError {
     Wgsl(String),
     Gpu(String),
     GpuUnavailable,
+    /// Executable-memory allocation or protection failed (the caller falls
+    /// back to the interpreter).
+    ExecMem(String),
 }
 
 impl std::fmt::Display for JitError {
@@ -233,6 +263,7 @@ impl std::fmt::Display for JitError {
             JitError::Wgsl(msg) => write!(f, "WGSL generation error: {msg}"),
             JitError::Gpu(msg) => write!(f, "GPU error: {msg}"),
             JitError::GpuUnavailable => write!(f, "no GPU device available"),
+            JitError::ExecMem(msg) => write!(f, "executable memory error: {msg}"),
         }
     }
 }
@@ -449,6 +480,71 @@ impl FlatProgram {
     ) -> Result<(), JitError> {
         simd_eval::eval_multi_complex_aos_into(self, vars, params, outs)
     }
+
+    /// Compiles (once) the native kernel for this programme.
+    ///
+    /// Returns `None` when `ZYM_NATIVE_JIT=off`, the host lacks AVX2/FMA, or
+    /// the programme is not JIT-compatible (Fp30, too large, ...).
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    pub fn prepare_native(
+        &self,
+        complex: bool,
+    ) -> Option<std::sync::Arc<crate::x86_codegen::NativeKernel>> {
+        self.native.get_or_compile(self, complex)
+    }
+
+    /// Auto-tier variant of [`Self::prepare_native`]: skips programmes where
+    /// the native tier is predicted to lose (real helper-call-bound DAGs) and
+    /// keeps the interpreter. Explicit calls to [`Self::prepare_native`]
+    /// bypass the gate for diagnostics.
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    pub fn prepare_native_auto(
+        &self,
+        complex: bool,
+    ) -> Option<std::sync::Arc<crate::x86_codegen::NativeKernel>> {
+        self.native.get_or_compile_auto(self, complex)
+    }
+
+    /// Returns the already-compiled native kernel without compiling.
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    #[inline]
+    pub fn cached_native(
+        &self,
+        complex: bool,
+    ) -> Option<std::sync::Arc<crate::x86_codegen::NativeKernel>> {
+        self.native.cached(complex)
+    }
+
+    /// Enables/disables the native tier for this programme.
+    ///
+    /// Diagnostic/A-B only: results are unchanged (the interpreter mirrors
+    /// the same semantics). Disabling after a kernel was compiled leaves the
+    /// RX mapping cached for re-enabling.
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    pub fn set_native_enabled(&self, enabled: bool) {
+        self.native.set_enabled(enabled);
+    }
+
+    /// Forces AVX2 or AVX-512 (or `None` for runtime auto-selection).
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    pub fn set_native_isa(&self, isa: Option<crate::NativeIsa>) {
+        self.native.set_isa_override(isa);
+    }
 }
 
 /// A compiled expression DAG with automatic tier selection.
@@ -520,6 +616,36 @@ impl CompiledExpr {
         } else {
             1
         }
+    }
+
+    /// Active native ISA for this expression, if a kernel has been compiled.
+    ///
+    /// `complex` selects the complex-SoA tier. This is a diagnostic/A-B
+    /// helper: it never changes evaluation behaviour.
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    pub fn native_isa(&self, complex: bool) -> Option<crate::NativeIsa> {
+        self.program.cached_native(complex).map(|k| k.isa())
+    }
+
+    /// Enables/disables the native tier (diagnostic/A-B helper).
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    pub fn set_native_enabled(&self, enabled: bool) {
+        self.program.set_native_enabled(enabled);
+    }
+
+    /// Forces AVX2/AVX-512 or restores auto-selection.
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    pub fn set_native_isa(&self, isa: Option<crate::NativeIsa>) {
+        self.program.set_native_isa(isa);
     }
 
     /// Evaluates a single point with a caller-provided scratch buffer.

@@ -1394,6 +1394,193 @@ pub mod avx2 {
         }
         out
     }
+
+    // ------------------------------------------------------------------
+    // Phase 7B native-JIT helper entry points
+    // ------------------------------------------------------------------
+    //
+    // The native code generator stores one 4-lane operand vector in its
+    // stack scratch buffer and calls these `extern "sysv64"` functions. They
+    // are the same verified kernels used by the interpreter, just with a
+    // pointer ABI. AVX-512 blocks call each wrapper twice (lo/hi half).
+
+    macro_rules! ptr4_unary {
+        ($(#[$meta:meta])* $name:ident, $inner:ident) => {
+            $(#[$meta])*
+            ///
+            /// # Safety
+            /// Requires AVX2 + FMA; `inp`/`out` must point at 4 readable or
+            /// writable `f64`s respectively.
+            #[inline]
+            #[target_feature(enable = "avx2,fma")]
+            pub unsafe extern "sysv64" fn $name(inp: *const f64, out: *mut f64) {
+                let x = _mm256_loadu_pd(inp);
+                _mm256_storeu_pd(out, $inner(x));
+            }
+        };
+    }
+
+    ptr4_unary!(exp_ptr, exp4);
+    ptr4_unary!(log_ptr, log4);
+    ptr4_unary!(sinh_ptr, sinh4);
+    ptr4_unary!(cosh_ptr, cosh4);
+    ptr4_unary!(tanh_ptr, tanh4);
+    ptr4_unary!(asin_ptr, asin4);
+
+    /// Four-lane `sin`.
+    ///
+    /// # Safety
+    /// Requires AVX2 + FMA and 4-element buffers.
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe extern "sysv64" fn sin_ptr(inp: *const f64, out: *mut f64) {
+        let (s, _) = sincos4(_mm256_loadu_pd(inp));
+        _mm256_storeu_pd(out, s);
+    }
+
+    /// Four-lane `cos`.
+    ///
+    /// # Safety
+    /// Requires AVX2 + FMA and 4-element buffers.
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe extern "sysv64" fn cos_ptr(inp: *const f64, out: *mut f64) {
+        let (_, c) = sincos4(_mm256_loadu_pd(inp));
+        _mm256_storeu_pd(out, c);
+    }
+
+    /// Four-lane `tan`.
+    ///
+    /// # Safety
+    /// Requires AVX2 + FMA and 4-element buffers.
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe extern "sysv64" fn tan_ptr(inp: *const f64, out: *mut f64) {
+        let (s, c) = sincos4(_mm256_loadu_pd(inp));
+        _mm256_storeu_pd(out, _mm256_div_pd(s, c));
+    }
+
+    /// Four-lane `cot`.
+    ///
+    /// # Safety
+    /// Requires AVX2 + FMA and 4-element buffers.
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe extern "sysv64" fn cot_ptr(inp: *const f64, out: *mut f64) {
+        let (s, c) = sincos4(_mm256_loadu_pd(inp));
+        _mm256_storeu_pd(out, _mm256_div_pd(c, s));
+    }
+
+    /// Four-lane `sec`.
+    ///
+    /// # Safety
+    /// Requires AVX2 + FMA and 4-element buffers.
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe extern "sysv64" fn sec_ptr(inp: *const f64, out: *mut f64) {
+        let (_, c) = sincos4(_mm256_loadu_pd(inp));
+        _mm256_storeu_pd(out, _mm256_div_pd(splat(1.0), c));
+    }
+
+    /// Four-lane `csc`.
+    ///
+    /// # Safety
+    /// Requires AVX2 + FMA and 4-element buffers.
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe extern "sysv64" fn csc_ptr(inp: *const f64, out: *mut f64) {
+        let (s, _) = sincos4(_mm256_loadu_pd(inp));
+        _mm256_storeu_pd(out, _mm256_div_pd(splat(1.0), s));
+    }
+
+    /// Four-lane `atan`.
+    ///
+    /// # Safety
+    /// Requires AVX2 + FMA and 4-element buffers.
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe extern "sysv64" fn atan_ptr(inp: *const f64, out: *mut f64) {
+        _mm256_storeu_pd(out, atan_fast(_mm256_loadu_pd(inp)));
+    }
+
+    /// Four-lane `powf`.
+    ///
+    /// # Safety
+    /// Requires AVX2 + FMA and 4-element buffers.
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe extern "sysv64" fn powf_ptr(a: *const f64, b: *const f64, out: *mut f64) {
+        _mm256_storeu_pd(out, powf4(_mm256_loadu_pd(a), _mm256_loadu_pd(b)));
+    }
+
+    /// Four-lane `log(exp(a) + exp(b))`.
+    ///
+    /// # Safety
+    /// Requires AVX2 + FMA and 4-element buffers.
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe extern "sysv64" fn logsumexp2_ptr(a: *const f64, b: *const f64, out: *mut f64) {
+        _mm256_storeu_pd(out, lse2_4(_mm256_loadu_pd(a), _mm256_loadu_pd(b)));
+    }
+
+    /// Four-lane complex `exp`.
+    ///
+    /// # Safety
+    /// Requires AVX2 + FMA and 4-element buffers.
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe extern "sysv64" fn cexp_ptr(
+        re: *const f64,
+        im: *const f64,
+        out_re: *mut f64,
+        out_im: *mut f64,
+    ) {
+        let zr = _mm256_loadu_pd(re);
+        let zi = _mm256_loadu_pd(im);
+        let m = exp4(zr);
+        let (s, c) = sincos4(zi);
+        _mm256_storeu_pd(out_re, _mm256_mul_pd(m, c));
+        _mm256_storeu_pd(out_im, _mm256_mul_pd(m, s));
+    }
+
+    /// Four-lane complex `sin`.
+    ///
+    /// # Safety
+    /// Requires AVX2 + FMA and 4-element buffers.
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe extern "sysv64" fn csin_ptr(
+        re: *const f64,
+        im: *const f64,
+        out_re: *mut f64,
+        out_im: *mut f64,
+    ) {
+        let zr = _mm256_loadu_pd(re);
+        let zi = _mm256_loadu_pd(im);
+        let (sr, cr) = sincos4(zr);
+        _mm256_storeu_pd(out_re, _mm256_mul_pd(sr, cosh4(zi)));
+        _mm256_storeu_pd(out_im, _mm256_mul_pd(cr, sinh4(zi)));
+    }
+
+    /// Four-lane complex `cos`.
+    ///
+    /// # Safety
+    /// Requires AVX2 + FMA and 4-element buffers.
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe extern "sysv64" fn ccos_ptr(
+        re: *const f64,
+        im: *const f64,
+        out_re: *mut f64,
+        out_im: *mut f64,
+    ) {
+        let zr = _mm256_loadu_pd(re);
+        let zi = _mm256_loadu_pd(im);
+        let (sr, cr) = sincos4(zr);
+        let out_i = _mm256_mul_pd(_mm256_sub_pd(_mm256_setzero_pd(), sr), sinh4(zi));
+        _mm256_storeu_pd(out_re, _mm256_mul_pd(cr, cosh4(zi)));
+        _mm256_storeu_pd(out_im, out_i);
+    }
 }
 
 /// Whether the AVX2 + FMA kernel is usable at runtime.

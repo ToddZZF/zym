@@ -54,6 +54,64 @@ pub const SIMD_MIN_PTS: usize = 4;
 /// every slot.
 const AVX2_UNROLL: usize = 4;
 
+/// One-shot batches at or above this size lazily compile a native kernel.
+/// Sessions compile eagerly at creation (from 64 points), so tiny interactive
+/// calls never pay the ~15-100 us `mmap`/emit cost.
+pub const NATIVE_MIN_PTS: usize = 2048;
+
+#[inline]
+fn ensure_native(program: &FlatProgram, complex: bool, n_pts: usize) {
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    {
+        if n_pts >= NATIVE_MIN_PTS {
+            let _ = program.prepare_native_auto(complex);
+        }
+    }
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    )))]
+    {
+        let _ = (program, complex, n_pts);
+    }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+thread_local! {
+    /// Reused interleaved `[re, im]` parameter buffer for the native kernel.
+    static NATIVE_PARAMS: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` with a pointer to the native parameter layout: real scalars, or
+/// interleaved `[re, im]` pairs when both planes are present.
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+fn with_native_params<R>(params: ParamPlanes<'_>, f: impl FnOnce(*const f64, bool) -> R) -> R {
+    let complex = params.im.len() == params.re.len();
+    if complex {
+        NATIVE_PARAMS.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            buf.clear();
+            buf.reserve(params.re.len() * 2);
+            for j in 0..params.re.len() {
+                buf.push(params.re[j]);
+                buf.push(params.im[j]);
+            }
+            f(buf.as_ptr(), true)
+        })
+    } else {
+        f(params.re.as_ptr(), false)
+    }
+}
+
 /// One 64-byte cache line of scratch. Keeping the block aligned means every
 /// 32-byte AVX2 load/store of a point group stays inside one cache line.
 #[repr(align(64))]
@@ -180,6 +238,7 @@ pub fn eval_batch(
     if n_pts == 0 {
         return Ok(());
     }
+    ensure_native(program, false, n_pts);
     let cols = collect_cols(outputs);
     if n_pts >= PARALLEL_MIN_PTS {
         // The persistent zym-core pool honours RAYON_NUM_THREADS and avoids
@@ -213,6 +272,16 @@ fn run_range(
     if end <= start {
         return;
     }
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    {
+        if let Some(kernel) = program.cached_native(false) {
+            run_native_real(program, &kernel, inputs, params, out, start, end, scratch);
+            return;
+        }
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if avx2_fma_available() {
@@ -223,6 +292,41 @@ fn run_range(
         }
     }
     eval_range_wide4(program, inputs, params, out, start, end, scratch);
+}
+
+/// Native real-kernel chunk: full SIMD blocks through the JIT, the 0..lanes-1
+/// tail points through the existing scalar SoA evaluator.
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+fn run_native_real(
+    program: &FlatProgram,
+    kernel: &crate::x86_codegen::NativeKernel,
+    inputs: &[&[f64]],
+    params: &[f64],
+    out: &OutCols,
+    start: usize,
+    end: usize,
+    scratch: &mut [f64],
+) {
+    let lanes = kernel.lane_width();
+    let n_blocks = (end - start) / lanes;
+    if n_blocks > 0 {
+        let vars: SmallVec<[*const f64; INLINE_COLS]> = inputs
+            .iter()
+            .map(|c| unsafe { c.as_ptr().add(start) })
+            .collect();
+        let outs: SmallVec<[*mut f64; INLINE_COLS]> =
+            out.ptrs.iter().map(|&p| unsafe { p.add(start) }).collect();
+        // SAFETY: every block has `lanes` points inside the caller-validated
+        // range, and each worker writes a disjoint chunk.
+        unsafe { kernel.run_real(&vars, &outs, params.as_ptr(), n_blocks) };
+    }
+    let done = start + n_blocks * lanes;
+    for q in done..end {
+        eval_point_soa(program, inputs, params, q, out, scratch, 1);
+    }
 }
 
 // ----------------------------------------------------------------------
@@ -1084,6 +1188,7 @@ pub fn eval_complex_batch_soa(
     if n_pts == 0 {
         return Ok(());
     }
+    ensure_native(program, true, n_pts);
     let cols = collect_complex_cols(out_re, out_im);
     let pp = ParamPlanes::real(&[]);
     let run_chunk = |start: usize, end: usize| {
@@ -1120,6 +1225,18 @@ fn run_complex_range(
     if end <= start {
         return;
     }
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    {
+        if let Some(kernel) = program.cached_native(true) {
+            run_native_complex(
+                program, &kernel, in_re, in_im, params, out, start, end, sre, sim,
+            );
+            return;
+        }
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if avx2_fma_available() {
@@ -1140,6 +1257,56 @@ fn run_complex_range(
     }
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     eval_complex_range_wide4(program, in_re, in_im, params, out, start, end, sre, sim);
+}
+
+/// Native complex-SoA chunk: full SIMD blocks through the JIT, the remaining
+/// points through the scalar complex evaluator.
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+#[allow(clippy::too_many_arguments)]
+fn run_native_complex(
+    program: &FlatProgram,
+    kernel: &crate::x86_codegen::NativeKernel,
+    in_re: &[&[f64]],
+    in_im: &[&[f64]],
+    params: ParamPlanes<'_>,
+    out: &OutComplexCols,
+    start: usize,
+    end: usize,
+    sre: &mut [f64],
+    sim: &mut [f64],
+) {
+    let lanes = kernel.lane_width();
+    let n_blocks = (end - start) / lanes;
+    if n_blocks > 0 {
+        let vars_re: SmallVec<[*const f64; INLINE_COLS]> = in_re
+            .iter()
+            .map(|c| unsafe { c.as_ptr().add(start) })
+            .collect();
+        let vars_im: SmallVec<[*const f64; INLINE_COLS]> = in_im
+            .iter()
+            .map(|c| unsafe { c.as_ptr().add(start) })
+            .collect();
+        let outs_re: SmallVec<[*mut f64; INLINE_COLS]> =
+            out.re.iter().map(|&p| unsafe { p.add(start) }).collect();
+        let outs_im: SmallVec<[*mut f64; INLINE_COLS]> =
+            out.im.iter().map(|&p| unsafe { p.add(start) }).collect();
+        with_native_params(params, |params_ptr, complex| {
+            // SAFETY: every block has `lanes` points inside the validated
+            // range; each worker writes a disjoint chunk.
+            unsafe {
+                kernel.run_complex(
+                    &vars_re, &vars_im, &outs_re, &outs_im, params_ptr, n_blocks, complex,
+                )
+            };
+        });
+    }
+    let done = start + n_blocks * lanes;
+    for q in done..end {
+        eval_point_complex_soa(program, in_re, in_im, params, q, out, sre, sim);
+    }
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
@@ -1180,7 +1347,7 @@ fn cdiv4(ar: f64x4, ai: f64x4, br: f64x4, bi: f64x4) -> (f64x4, f64x4) {
 }
 
 /// Smith's complex division, used as the overflow/underflow-safe fallback.
-fn cdiv_smith(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
+pub(crate) fn cdiv_smith(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
     if b[0].abs() >= b[1].abs() {
         if b[0] == 0.0 && b[1] == 0.0 {
             // Mirror the scalar path's IEEE result (NaN/inf) instead of
@@ -2163,6 +2330,7 @@ pub fn eval_multi_real_into(
     if n == 0 {
         return Ok(());
     }
+    ensure_native(program, false, n);
     let cols = collect_cols(outs);
     let chunk = multi_chunk_pts(n, program.instrs.len());
     dispatch_multi(n, chunk, |start, end| {
@@ -2222,6 +2390,7 @@ pub fn eval_multi_complex_soa_into(
     if n == 0 {
         return Ok(());
     }
+    ensure_native(program, true, n);
     let cols = collect_complex_cols(outs_re, outs_im);
     let pp = ParamPlanes {
         re: params_re,
@@ -2410,6 +2579,7 @@ pub fn eval_multi_complex_aos_into(
     if n == 0 {
         return Ok(());
     }
+    ensure_native(program, true, n);
     let cols = AosCols {
         vars: vars.iter().map(|c| c.as_ptr()).collect(),
         outs: outs.iter_mut().map(|c| c.as_mut_ptr()).collect(),
