@@ -149,3 +149,8 @@ harness = false
 name = "p6c_multi_eval"
 path = "benches/p6c_multi_eval.rs"
 harness = false
+
+[[bench]]
+name = "p7a_simd_math"
+path = "benches/p7a_simd_math.rs"
+harness = false
