@@ -13,9 +13,11 @@
 //!   waking parked threads costs ~60 us each on WSL2, which would dominate a
 //!   sub-millisecond batch.
 //!
-//! Inputs are column-major SoA: `inputs[var][point]`. Transcendental ops fall
-//! back to scalar `f64` libm per lane so results stay bit-identical across
-//! kernels.
+//! Inputs are column-major SoA: `inputs[var][point]`. Since Phase 7A the
+//! transcendental ops run through [`crate::simd_math`] (AVX2+FMA and portable
+//! `wide::f64x4` kernels with lane-wise cold fallbacks), so both native
+//! kernels differ from scalar `libm` by a few ULP while `wasm32` keeps the
+//! scalar fallbacks to bound the artifact size.
 //!
 //! ## Multi-output batches (Phase 6C.1)
 //!
@@ -266,6 +268,26 @@ fn powi4(mut base: f64x4, k: i32) -> f64x4 {
 }
 
 fn unary4(op: Opcode, v: f64x4) -> f64x4 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use crate::simd_math::wide4 as sm;
+        match op {
+            Opcode::Sin => return sm::sin(v),
+            Opcode::Cos => return sm::cos(v),
+            Opcode::Tan => return sm::tan(v),
+            Opcode::Cot => return sm::cot(v),
+            Opcode::Sec => return sm::sec(v),
+            Opcode::Csc => return sm::csc(v),
+            Opcode::Exp => return sm::exp(v),
+            Opcode::Log => return sm::log(v),
+            Opcode::Sinh => return sm::sinh(v),
+            Opcode::Cosh => return sm::cosh(v),
+            Opcode::Tanh => return sm::tanh(v),
+            Opcode::Asin => return sm::asin(v),
+            Opcode::Atan => return sm::atan(v),
+            _ => {}
+        }
+    }
     let a = v.to_array();
     f64x4::new([
         eval_unary_f64(op, a[0]),
@@ -298,17 +320,43 @@ fn hypot2_wide4(a: f64x4, b: f64x4) -> f64x4 {
 
 #[inline]
 fn lse2_wide4(a: f64x4, b: f64x4) -> f64x4 {
-    // Evaluate lane-wise with the scalar helper: `ln_1p(exp(d))` and
-    // `ln(1 + exp(d))` differ in the last bits, and the portable kernel must
-    // agree bit-for-bit with the scalar and AVX2 kernels.
-    let av = a.to_array();
-    let bv = b.to_array();
-    f64x4::new([
-        crate::interp::logsumexp2_f64(av[0], bv[0]),
-        crate::interp::logsumexp2_f64(av[1], bv[1]),
-        crate::interp::logsumexp2_f64(av[2], bv[2]),
-        crate::interp::logsumexp2_f64(av[3], bv[3]),
-    ])
+    // Native build: vectorized `hi + log1p(exp(lo-hi))` with a lane-wise
+    // scalar fallback for the non-finite Phase 6A.2 edge cases.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        return crate::simd_math::wide4::logsumexp2(a, b);
+    }
+    // Wasm keeps the scalar helper so the artifact does not grow.
+    #[cfg(target_arch = "wasm32")]
+    {
+        let av = a.to_array();
+        let bv = b.to_array();
+        f64x4::new([
+            crate::interp::logsumexp2_f64(av[0], bv[0]),
+            crate::interp::logsumexp2_f64(av[1], bv[1]),
+            crate::interp::logsumexp2_f64(av[2], bv[2]),
+            crate::interp::logsumexp2_f64(av[3], bv[3]),
+        ])
+    }
+}
+
+/// `a^b`: vectorized on native, lane-wise libm on wasm.
+fn powf_wide4(a: f64x4, b: f64x4) -> f64x4 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        return crate::simd_math::wide4::powf(a, b);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let av = a.to_array();
+        let bv = b.to_array();
+        f64x4::new([
+            av[0].powf(bv[0]),
+            av[1].powf(bv[1]),
+            av[2].powf(bv[2]),
+            av[3].powf(bv[3]),
+        ])
+    }
 }
 
 fn eval_range_wide4(
@@ -406,17 +454,10 @@ fn exec_wide4(
             store4(scratch, dst, v);
         }
         Opcode::Powf => {
-            let a = load4(scratch, ins.src0).to_array();
-            let b = load4(scratch, ins.src1).to_array();
             store4(
                 scratch,
                 dst,
-                f64x4::new([
-                    a[0].powf(b[0]),
-                    a[1].powf(b[1]),
-                    a[2].powf(b[2]),
-                    a[3].powf(b[3]),
-                ]),
+                powf_wide4(load4(scratch, ins.src0), load4(scratch, ins.src1)),
             );
         }
         op => {
@@ -670,20 +711,8 @@ macro_rules! exec_avx2 {
                 let dst = $base.add(ins.dst as usize * AVX2_STRIDE + off);
                 let (a0, a1) = ld4($base.add(ins.src0 as usize * AVX2_STRIDE + off));
                 let (b0, b1) = ld4($base.add(ins.src1 as usize * AVX2_STRIDE + off));
-                let mut av = [0.0f64; AVX2_LANES];
-                let mut bv = [0.0f64; AVX2_LANES];
-                _mm256_storeu_pd(av.as_mut_ptr(), a0);
-                _mm256_storeu_pd(av.as_mut_ptr().add(4), a1);
-                _mm256_storeu_pd(bv.as_mut_ptr(), b0);
-                _mm256_storeu_pd(bv.as_mut_ptr().add(4), b1);
-                for i in 0..AVX2_LANES {
-                    av[i] = logsumexp2_f64(av[i], bv[i]);
-                }
-                st4(
-                    dst,
-                    _mm256_loadu_pd(av.as_ptr()),
-                    _mm256_loadu_pd(av.as_ptr().add(4)),
-                );
+                let (lo, hi) = crate::simd_math::avx2::logsumexp2_8(a0, a1, b0, b1);
+                st4(dst, lo, hi);
                 g += 1;
             }
         } else if ins.op == OP_POWI {
@@ -737,26 +766,37 @@ macro_rules! exec_avx2 {
                         let b_ptr = $base.add(ins.src1 as usize * AVX2_STRIDE + off);
                         let (a0, a1) = ld4(a_ptr);
                         let (b0, b1) = ld4(b_ptr);
-                        let mut av = [0.0f64; AVX2_LANES];
-                        let mut bv = [0.0f64; AVX2_LANES];
-                        _mm256_storeu_pd(av.as_mut_ptr(), a0);
-                        _mm256_storeu_pd(av.as_mut_ptr().add(4), a1);
-                        _mm256_storeu_pd(bv.as_mut_ptr(), b0);
-                        _mm256_storeu_pd(bv.as_mut_ptr().add(4), b1);
-                        for i in 0..AVX2_LANES {
-                            av[i] = av[i].powf(bv[i]);
-                        }
-                        let lo = _mm256_loadu_pd(av.as_ptr());
-                        let hi = _mm256_loadu_pd(av.as_ptr().add(4));
+                        let (lo, hi) = crate::simd_math::avx2::powf_8(a0, a1, b0, b1);
                         st4(dst, lo, hi);
                     }
                     op => {
                         let a_ptr = $base.add(ins.src0 as usize * AVX2_STRIDE + off);
                         let (a0, a1) = ld4(a_ptr);
+                        let kind = Opcode::from_u8(op).expect("validated opcode");
+                        let pair = match kind {
+                            Opcode::Sin => Some(crate::simd_math::avx2::sin_8(a0, a1)),
+                            Opcode::Cos => Some(crate::simd_math::avx2::cos_8(a0, a1)),
+                            Opcode::Tan => Some(crate::simd_math::avx2::tan_8(a0, a1)),
+                            Opcode::Cot => Some(crate::simd_math::avx2::cot_8(a0, a1)),
+                            Opcode::Sec => Some(crate::simd_math::avx2::sec_8(a0, a1)),
+                            Opcode::Csc => Some(crate::simd_math::avx2::csc_8(a0, a1)),
+                            Opcode::Exp => Some(crate::simd_math::avx2::exp_8(a0, a1)),
+                            Opcode::Log => Some(crate::simd_math::avx2::log_8(a0, a1)),
+                            Opcode::Sinh => Some(crate::simd_math::avx2::sinh_8(a0, a1)),
+                            Opcode::Cosh => Some(crate::simd_math::avx2::cosh_8(a0, a1)),
+                            Opcode::Tanh => Some(crate::simd_math::avx2::tanh_8(a0, a1)),
+                            Opcode::Asin => Some(crate::simd_math::avx2::asin_8(a0, a1)),
+                            Opcode::Atan => Some(crate::simd_math::avx2::atan_8(a0, a1)),
+                            _ => None,
+                        };
+                        if let Some((lo, hi)) = pair {
+                            st4(dst, lo, hi);
+                            g += 1;
+                            continue;
+                        }
                         let mut av = [0.0f64; AVX2_LANES];
                         _mm256_storeu_pd(av.as_mut_ptr(), a0);
                         _mm256_storeu_pd(av.as_mut_ptr().add(4), a1);
-                        let kind = Opcode::from_u8(op).expect("validated opcode");
                         for x in &mut av {
                             *x = eval_unary_f64(kind, *x);
                         }
@@ -1192,6 +1232,16 @@ fn cpowi4(mut bre: f64x4, mut bim: f64x4, k: i32) -> (f64x4, f64x4) {
 
 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 fn unary_complex4(op: Opcode, re: f64x4, im: f64x4) -> (f64x4, f64x4) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use crate::simd_math::wide4 as sm;
+        match op {
+            Opcode::Exp => return sm::complex_exp(re, im),
+            Opcode::Sin => return sm::complex_sin(re, im),
+            Opcode::Cos => return sm::complex_cos(re, im),
+            _ => {}
+        }
+    }
     let rv = re.to_array();
     let iv = im.to_array();
     let mut out_re = [0.0f64; 4];
@@ -1859,6 +1909,30 @@ unsafe fn eval_complex_range_avx2(
                         _mm256_loadu_pd(im.as_ptr()),
                         _mm256_loadu_pd(im.as_ptr().add(4)),
                     );
+                }
+                Opcode::Exp => {
+                    let ar = ld4(re_base.add(a_off));
+                    let ai = ld4(im_base.add(a_off));
+                    let ((r0, r1), (i0, i1)) =
+                        crate::simd_math::avx2::complex_exp_8(ar.0, ar.1, ai.0, ai.1);
+                    st4(dst_re, r0, r1);
+                    st4(dst_im, i0, i1);
+                }
+                Opcode::Sin => {
+                    let ar = ld4(re_base.add(a_off));
+                    let ai = ld4(im_base.add(a_off));
+                    let ((r0, r1), (i0, i1)) =
+                        crate::simd_math::avx2::complex_sin_8(ar.0, ar.1, ai.0, ai.1);
+                    st4(dst_re, r0, r1);
+                    st4(dst_im, i0, i1);
+                }
+                Opcode::Cos => {
+                    let ar = ld4(re_base.add(a_off));
+                    let ai = ld4(im_base.add(a_off));
+                    let ((r0, r1), (i0, i1)) =
+                        crate::simd_math::avx2::complex_cos_8(ar.0, ar.1, ai.0, ai.1);
+                    st4(dst_re, r0, r1);
+                    st4(dst_im, i0, i1);
                 }
                 op => {
                     let (ar0, ar1) = ld4(re_base.add(a_off));

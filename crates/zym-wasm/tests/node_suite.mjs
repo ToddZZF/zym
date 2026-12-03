@@ -28,7 +28,7 @@
 
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PKG = process.env.ZYM_PKG
@@ -565,7 +565,9 @@ check(!noParamDesc.shader.includes("@binding(3)"), "param-free shader omits bind
 
 // The browser helper module is importable and exposes its API without WebGPU.
 {
-  const helper = await import(resolve(HERE, "..", "js", "webgpu_bode.mjs"));
+  const helper = await import(
+    pathToFileURL(resolve(HERE, "..", "js", "webgpu_bode.mjs")).href,
+  );
   check(typeof helper.BodeGpu?.create === "function", "webgpu helper exports BodeGpu");
   check(typeof helper.createBodeGpu === "function", "webgpu helper exports factory");
   let threw = false;

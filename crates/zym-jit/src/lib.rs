@@ -33,6 +33,8 @@ pub mod interp;
 pub mod ir;
 mod norm;
 pub mod simd_eval;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod simd_math;
 pub mod skeleton;
 pub mod wasm_codegen;
 pub mod wgsl_codegen;
