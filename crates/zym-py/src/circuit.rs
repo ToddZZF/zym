@@ -80,6 +80,17 @@ fn read_f64s(obj: &Bound<'_, PyAny>) -> PyResult<Vec<f64>> {
     Ok(out)
 }
 
+fn read_usize_indices(obj: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
+    if obj.is_none() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for item in obj.try_iter()? {
+        out.push(item?.extract::<usize>()?);
+    }
+    Ok(out)
+}
+
 fn output_spans(
     out_re: &Bound<'_, PyAny>,
     out_im: &Bound<'_, PyAny>,
@@ -524,6 +535,83 @@ impl PyAcPlan {
                 .map_err(|e| value(e.to_string()))?
         };
         copy_to_spans(&values, re, im)
+    }
+
+    /// Primal sweep plus exact complex sensitivities for every selected
+    /// element (all elements when `elem_indices` is `None`).
+    ///
+    /// Returns `(values, sens)` where `values` has one complex value per
+    /// frequency and `sens[k * n_freq + i]` is the derivative of the output
+    /// with respect to element `elements[k]`.
+    #[pyo3(signature = (omegas, elem_indices=None))]
+    fn sweep_sensitivities(
+        &self,
+        py: Python<'_>,
+        omegas: &Bound<'_, PyAny>,
+        elem_indices: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let omegas = read_f64s(omegas)?;
+        let indices = match elem_indices {
+            Some(obj) => read_usize_indices(obj)?,
+            None => Vec::new(),
+        };
+        let sweep = {
+            py.detach(|| self.plan.sweep_with_sensitivities(&omegas, &indices))
+                .map_err(|e| value(e.to_string()))?
+        };
+        let values = PyList::empty(py);
+        for value in &sweep.values {
+            values.append(PyComplex::from_doubles(py, value[0], value[1]))?;
+        }
+        let sens = PyList::empty(py);
+        for value in &sweep.sens {
+            sens.append(PyComplex::from_doubles(py, value[0], value[1]))?;
+        }
+        Ok(
+            pyo3::types::PyTuple::new(py, [values.into_any(), sens.into_any()])?
+                .into_any()
+                .unbind(),
+        )
+    }
+
+    /// Zero-copy primal + sensitivity sweep through the NumPy Buffer Protocol.
+    ///
+    /// `out_re`/`out_im` need `len(omegas)` entries; `sens_re`/`sens_im` need
+    /// `n_elems * len(omegas)` entries in element-major order.
+    #[pyo3(signature = (omegas, out_re, out_im, sens_re, sens_im, elem_indices=None))]
+    fn sweep_sensitivities_into(
+        &self,
+        py: Python<'_>,
+        omegas: &Bound<'_, PyAny>,
+        out_re: &Bound<'_, PyAny>,
+        out_im: &Bound<'_, PyAny>,
+        sens_re: &Bound<'_, PyAny>,
+        sens_im: &Bound<'_, PyAny>,
+        elem_indices: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        let omegas = read_f64s(omegas)?;
+        let indices = match elem_indices {
+            Some(obj) => read_usize_indices(obj)?,
+            None => Vec::new(),
+        };
+        let n_sel = if indices.is_empty() {
+            self.plan.value_count()
+        } else {
+            indices.len()
+        };
+        let (ore, oim) = output_spans(out_re, out_im, omegas.len())?;
+        let (sre, sim) = output_spans(sens_re, sens_im, n_sel * omegas.len())?;
+        // SAFETY: `output_spans` validated writable `f64` spans of the exact
+        // required lengths. The core writes only the first `len` elements.
+        let out_re = unsafe { std::slice::from_raw_parts_mut(ore.range.start as *mut f64, ore.n) };
+        let out_im = unsafe { std::slice::from_raw_parts_mut(oim.range.start as *mut f64, oim.n) };
+        let sens_re = unsafe { std::slice::from_raw_parts_mut(sre.range.start as *mut f64, sre.n) };
+        let sens_im = unsafe { std::slice::from_raw_parts_mut(sim.range.start as *mut f64, sim.n) };
+        py.detach(|| {
+            self.plan
+                .sweep_with_sensitivities_into(&omegas, &indices, out_re, out_im, sens_re, sens_im)
+                .map_err(|e| value(e.to_string()))
+        })
     }
 }
 

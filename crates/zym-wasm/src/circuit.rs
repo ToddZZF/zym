@@ -333,6 +333,35 @@ impl ZymAcPlan {
             .map_err(|e| invalid(e.to_string()))?;
         Ok(complex_pair(&values, ()))
     }
+
+    /// Primal + exact adjoint sensitivities.
+    ///
+    /// `elemIndices` is a `Float64Array` of element indices; an empty array
+    /// selects every element. Returns `[outRe, outIm, sensRe, sensIm]` in
+    /// element-major order (`sens[k * nFreq + i]`).
+    #[wasm_bindgen(js_name = sweepSensitivities)]
+    pub fn sweep_sensitivities(
+        &self,
+        omegas: &js_sys::Float64Array,
+        elem_indices: &js_sys::Float64Array,
+    ) -> Result<js_sys::Array> {
+        let omegas = read_f64_array(omegas);
+        let indices: Vec<usize> = elem_indices.to_vec().iter().map(|&v| v as usize).collect();
+        let sweep = self
+            .plan
+            .sweep_with_sensitivities(&omegas, &indices)
+            .map_err(|e| invalid(e.to_string()))?;
+        let re: Vec<f64> = sweep.values.iter().map(|v| v[0]).collect();
+        let im: Vec<f64> = sweep.values.iter().map(|v| v[1]).collect();
+        let sre: Vec<f64> = sweep.sens.iter().map(|v| v[0]).collect();
+        let sim: Vec<f64> = sweep.sens.iter().map(|v| v[1]).collect();
+        let out = js_sys::Array::new();
+        out.push(&f64_array(&re));
+        out.push(&f64_array(&im));
+        out.push(&f64_array(&sre));
+        out.push(&f64_array(&sim));
+        Ok(out)
+    }
 }
 
 /// Kept for the `coerce` used by future builder overloads.

@@ -173,6 +173,11 @@ path = "benches/r1_rational_perf.rs"
 harness = false
 
 [[bench]]
+name = "c4_simd_sparse_ac"
+path = "benches/c4_simd_sparse_ac.rs"
+harness = false
+
+[[bench]]
 name = "c3_sag_asymptotic"
 path = "benches/c3_sag_asymptotic.rs"
 harness = false

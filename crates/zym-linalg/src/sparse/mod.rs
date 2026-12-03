@@ -4,6 +4,7 @@
 
 pub mod csr;
 pub mod etree;
+pub mod mna_simd;
 pub mod mna_solver;
 pub mod ordering;
 pub mod spoly;
@@ -13,6 +14,7 @@ pub use etree::{
     compile_sparse_lu, compile_with_ordering, SparseElimOp, SparseLuPlan, SparseSolveMod,
     SparseSolveScratch,
 };
+pub use mna_simd::{mod_mna_simd_mode, set_mod_mna_simd_mode, ModMnaSimdMode};
 pub use mna_solver::{
     solve_transfer_function, solve_transfer_function_with_report, solve_with_plan,
     solve_with_plan_cached, FourierPlan, MnaError, MnaPlan, MnaReport, MnaSystem, TransferFunction,

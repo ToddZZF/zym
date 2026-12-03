@@ -21,6 +21,7 @@
 //! solving.
 
 pub mod ac_plan;
+mod ac_simd;
 pub mod asymptotic;
 pub mod batch;
 pub mod netlist;
@@ -110,7 +111,9 @@ impl From<zym_jit::JitError> for CircuitError {
     }
 }
 
-pub use ac_plan::{AcPlanOptions, AcSweepError, SparseAcPlan};
+pub use ac_plan::{
+    AcPlanOptions, AcSensitivitySweep, AcSimdMode, AcSweepError, ElemDerivStamp, SparseAcPlan,
+};
 pub use asymptotic::asymptotic_dominant;
 pub use batch::{
     compile_batch, compile_batch_parallel, solve_mna_batch, solve_semi_symbolic_batch,

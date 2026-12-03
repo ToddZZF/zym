@@ -97,6 +97,11 @@ pub use expr::Expr;
 pub use matrix::{BranchConfig, BranchOutcome, GuardedSolution, IntMatrix, Matrix, SolveBranch};
 /// Direct sparse circuit engine (netlists, three solver tiers, batch primitives).
 pub use zym_circuit as circuit;
+/// Tier 3 compiled sparse AC plan and its exact adjoint sensitivity API.
+pub use zym_circuit::{
+    AcPlanOptions, AcSensitivitySweep, AcSimdMode, AcSweepError, ElemDerivStamp, Netlist, NodeId,
+    SparseAcPlan, GND,
+};
 
 /// Exact arbitrary-precision integer used by [`IntMatrix`].
 pub use malachite_nz::integer::Integer as BigInt;
@@ -227,8 +232,8 @@ pub mod prelude {
         abs, asin, atan, cos, cosh, cot, csc, exp, ln, log, pow, sec, sin, sinh, sqrt, tan, tanh,
     };
     pub use crate::{
-        Assumptions, BigInt, DisplayOrder, FormatConfig, LatexParseConfig, LimitDir, MonomialOrder,
-        ParseConfig,
+        AcPlanOptions, AcSimdMode, Assumptions, BigInt, DisplayOrder, FormatConfig,
+        LatexParseConfig, LimitDir, MonomialOrder, ParseConfig, SparseAcPlan,
     };
 }
 
