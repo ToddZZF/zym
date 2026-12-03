@@ -1,6 +1,6 @@
 # Zym
 
-> **状态：内部开发（未开源）** — 纯 Rust 编写、零 C/C++ FFI 核心依赖的高性能跨平台符号计算库（CAS），原生支持 Native 多核 SIMD、WebGPU (`wgpu`/WGSL) 与 `wasm32`。
+> **状态：开源（MIT License）** — 纯 Rust 编写、零 C/C++ FFI 核心依赖的高性能跨平台符号计算库（CAS），原生支持 Native 多核 SIMD、WebGPU (`wgpu`/WGSL) 与 `wasm32`。
 
 Zym 的核心数学内核（Phase 1–6）已全部完工，覆盖表达式规范化、位打包多元多项式、因式分解、模 GCD、精确/符号/稀疏电路线性代数、符号微积分、Gröbner 基与 FGLM、规则重写、多层 JIT 数值求值、中缀/LaTeX 双向语法、电路并联化简及溢出安全的稳定算子。Phase 6 起提供三端统一 API：Rust 门面 `crates/zym`、Python 绑定 `zym-py`（`import zym`）与 WebAssembly 绑定 `zym-wasm`。
 
@@ -266,3 +266,10 @@ zym/
 * [x] **Phase 6D**：Python（`zym-py`：PyO3 + Buffer Protocol 零拷贝 + `SweepSession`）与 Web（`zym-wasm`：`Float64Array` 零拷贝 + `emitWgsl`/`wgslDescriptor` WebGPU 描述符）绑定
 
 **Phase 6 已完成：Rust（`crates/zym` 门面）、Python（`import zym`）与 WebAssembly（`zym-wasm`）三端统一 API 均已交付。**
+
+---
+
+## 8. 许可证
+
+本项目采用 [MIT License](LICENSE) 发布，Copyright (c) 2026 ToddZZF。
+
