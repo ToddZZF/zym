@@ -46,6 +46,7 @@ use wasm_bindgen::prelude::*;
 use zym_core::Arena;
 use zym_core::RegionKind;
 
+mod circuit;
 mod compiled;
 mod context;
 mod error;

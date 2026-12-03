@@ -122,6 +122,24 @@ pub struct Context {
     pub(crate) state: Arc<CtxState>,
 }
 
+/// One branch of [`Context::solve_parametric_guarded`].
+#[derive(Clone, Debug)]
+pub struct ParametricBranch {
+    /// `(variable, value)` assignments.
+    pub assignments: Vec<(Expr, Expr)>,
+    /// Denominators / leading coefficients assumed nonzero.
+    pub non_degeneracy: Vec<Expr>,
+}
+
+/// Whether every symbol in `eqs` is one of the requested unknowns.
+fn equations_are_parameter_free(arena: &Arena, eqs: &[ExprId], vars: &[SymbolId]) -> bool {
+    eqs.iter().all(|&e| {
+        zym_rules::free_symbols(arena, e)
+            .iter()
+            .all(|s| vars.contains(s))
+    })
+}
+
 impl Default for Context {
     fn default() -> Self {
         Self::new()
@@ -751,6 +769,132 @@ impl Context {
             })
             .collect();
         Ok(solutions)
+    }
+
+    /// DM-decomposed parametric solve with non-degeneracy conditions.
+    ///
+    /// Every branch carries its `(variable, value)` assignments and the list of
+    /// pivot/denominator conditions that must be nonzero for it to hold.
+    pub fn solve_parametric_guarded(
+        &self,
+        eqs: &[Expr],
+        vars: &[Expr],
+    ) -> Result<Vec<ParametricBranch>, ZymError> {
+        for expr in eqs.iter().chain(vars.iter()) {
+            self.ensure_same(expr)?;
+        }
+        let arena = self.read();
+        if !arena.has_headroom(64) {
+            return Err(ZymError::CapacityExceeded);
+        }
+        let ids: Vec<ExprId> = eqs.iter().map(|e| e.raw_id()).collect();
+        let var_ids = self.symbol_ids(&arena, vars)?;
+        let branches = match zym_rules::solve_system_parametric_guarded(&arena, &ids, &var_ids) {
+            Ok(branches) => branches,
+            Err(zym_rules::ParametricSolveError::CapacityExceeded) => {
+                return Err(ZymError::CapacityExceeded)
+            }
+            Err(zym_rules::ParametricSolveError::Unsupported) => {
+                // Parameter-free 3-unknown cores fall back to the F4 + FGLM
+                // engine. It lives above `zym-rules` in the crate DAG, so this
+                // fallback is wired here in the facade, never inside
+                // `zym-rules` (which keeps `zym-wasm` circuit-lite free of
+                // `zym-groebner`).
+                if vars.len() == 3 && equations_are_parameter_free(&arena, &ids, &var_ids) {
+                    let var_exprs: Vec<ExprId> = var_ids
+                        .iter()
+                        .map(|&sym| arena.intern_sym(RegionKind::Base, sym))
+                        .collect();
+                    match zym_groebner::solve_poly_system_expr(&arena, &ids, &var_exprs) {
+                        Ok(zym_groebner::SolveStatus::ZeroDimensional(solutions)) => solutions
+                            .into_iter()
+                            .map(|values| zym_rules::ParametricBranch {
+                                assignments: var_ids
+                                    .iter()
+                                    .zip(values)
+                                    .map(|(&sym, value)| {
+                                        (arena.intern_sym(RegionKind::Base, sym), value)
+                                    })
+                                    .collect(),
+                                non_degeneracy: Vec::new(),
+                            })
+                            .collect(),
+                        Ok(zym_groebner::SolveStatus::Inconsistent) => Vec::new(),
+                        Ok(_) => {
+                            return Err(ZymError::value(
+                                "parametric system is outside the supported DM router",
+                            ))
+                        }
+                        Err(e) => return Err(ZymError::Groebner(format!("{e:?}"))),
+                    }
+                } else {
+                    return Err(ZymError::value(
+                        "parametric system is outside the supported DM router",
+                    ));
+                }
+            }
+        };
+        let branches = branches
+            .into_iter()
+            .map(|branch| ParametricBranch {
+                assignments: branch
+                    .assignments
+                    .into_iter()
+                    .map(|(var, value)| {
+                        let expr = vars
+                            .iter()
+                            .zip(var_ids.iter())
+                            .find(|(_, sid)| {
+                                arena.op(var) == Op::Sym && arena.node(var).payload == sid.0
+                            })
+                            .map(|(expr, _)| expr.clone())
+                            .unwrap_or_else(|| self.make_expr(var));
+                        (expr, self.make_expr(value))
+                    })
+                    .collect(),
+                non_degeneracy: branch
+                    .non_degeneracy
+                    .into_iter()
+                    .map(|guard| self.make_expr(guard))
+                    .collect(),
+            })
+            .collect();
+        Ok(branches)
+    }
+
+    /// Compiles a batch of expressions sharing one `(vars, params)` role list.
+    ///
+    /// A single [`zym_jit::SkeletonCache`] is shared across the batch, so
+    /// isomorphic outputs with different numeric literals reuse one lowered
+    /// template instead of lowering 1,000 times.
+    pub fn compile_batch(
+        &self,
+        exprs: &[Expr],
+        vars: &[Expr],
+        params: &[Expr],
+    ) -> Result<Vec<CompiledProgram>, ZymError> {
+        for expr in exprs.iter().chain(vars.iter()).chain(params.iter()) {
+            self.ensure_same(expr)?;
+        }
+        let arena = self.read();
+        let ids: Vec<ExprId> = exprs.iter().map(|e| e.raw_id()).collect();
+        let var_syms = self.symbol_ids(&arena, vars)?;
+        let param_syms = self.symbol_ids(&arena, params)?;
+        let (compiled, _stats) = zym_circuit::compile_batch(
+            &arena,
+            &ids,
+            &var_syms,
+            &param_syms,
+            zym_jit::CompileOptions::default(),
+        );
+        compiled
+            .into_iter()
+            .map(|result| {
+                result
+                    .map(|ce| CompiledProgram::new(ce.program().clone()))
+                    .map_err(ZymError::from)
+            })
+            .collect()
     }
 
     /// Compiles `outputs` into one fused, lock-free [`CompiledProgram`].

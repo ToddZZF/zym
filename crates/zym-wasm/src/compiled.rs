@@ -397,6 +397,56 @@ impl ZymProgram {
         self.program.has_params()
     }
 
+    /// One-call multi-corner × multi-frequency complex SoA sweep.
+    ///
+    /// `s_re` / `s_im` are the shared frequency columns (the programme must
+    /// read exactly one vector input); `param_grid` is corner-major
+    /// `n_corners * numParams`; every output is `n_corners * n_freq`.
+    /// Returns `[re_out0, im_out0, re_out1, ...]`.
+    #[wasm_bindgen(js_name = sweepParamGrid)]
+    pub fn sweep_param_grid(
+        &self,
+        s_re: &js_sys::Float64Array,
+        s_im: &js_sys::Float64Array,
+        param_grid: &js_sys::Float64Array,
+        n_corners: usize,
+    ) -> Result<js_sys::Array> {
+        if self.program.n_vars() != 1 {
+            return Err(invalid(
+                "sweepParamGrid() currently supports programmes with one vector input",
+            ));
+        }
+        let n_freq = s_re.length() as usize;
+        if s_im.length() as usize != n_freq {
+            return Err(invalid("s_re and s_im must have the same length"));
+        }
+        let n_outs = self.program.n_outputs();
+        let mut all_re = vec![vec![0.0f64; n_corners * n_freq]; n_outs];
+        let mut all_im = vec![vec![0.0f64; n_corners * n_freq]; n_outs];
+        {
+            let mut re_slices: Vec<&mut [f64]> =
+                all_re.iter_mut().map(|v| v.as_mut_slice()).collect();
+            let mut im_slices: Vec<&mut [f64]> =
+                all_im.iter_mut().map(|v| v.as_mut_slice()).collect();
+            zym_circuit::sweep_param_grid_complex_soa(
+                self.program.as_ref(),
+                &[&s_re.to_vec()],
+                &[&s_im.to_vec()],
+                &param_grid.to_vec(),
+                n_corners,
+                &mut re_slices,
+                &mut im_slices,
+            )
+            .map_err(from_jit)?;
+        }
+        let out = js_sys::Array::new();
+        for (re, im) in all_re.iter().zip(all_im.iter()) {
+            out.push(&js_sys::Float64Array::from(re.as_slice()));
+            out.push(&js_sys::Float64Array::from(im.as_slice()));
+        }
+        Ok(out)
+    }
+
     /// Number of flattened three-address instructions.
     #[wasm_bindgen(getter, js_name = numInstructions)]
     pub fn num_instructions(&self) -> usize {

@@ -44,6 +44,9 @@ pub enum MnaError {
     NoUsablePrime,
     SingularAllPoints,
     VerificationFailed,
+    /// A cached topology plan was reused for a system with a different
+    /// sparsity pattern.
+    PatternMismatch,
 }
 
 /// Sparse MNA system `Y(s) V(s) = j(s)`.
@@ -105,8 +108,132 @@ pub struct MnaReport {
     pub plan_slots: usize,
     pub fft_len: usize,
     pub primes_used: usize,
+    /// Additive frequency shift `s = t + alpha` used for recovery (`0` when the
+    /// direct evaluation points already worked).
+    pub frequency_shift: i32,
+    /// Primes skipped because a static pivot vanished at a sample point.
+    pub primes_retried: usize,
     pub row_perm: Vec<usize>,
     pub col_perm: Vec<usize>,
+}
+
+/// A compiled MNA topology plan.
+///
+/// The Markowitz ordering and static L/U slot schedule depend only on the
+/// sparsity pattern, so one plan can be replayed for any numeric component
+/// values with the same pattern (corner / Monte Carlo sweeps) without any
+/// re-ordering or re-factorization.
+#[derive(Clone, Debug)]
+pub struct MnaPlan {
+    pub n: usize,
+    pub plan: SparseLuPlan,
+    pub pattern: Vec<std::collections::BTreeSet<usize>>,
+    pub row_perm: Vec<usize>,
+    pub col_perm: Vec<usize>,
+    pub fill_natural: usize,
+    pub fill_markowitz: usize,
+}
+
+impl MnaPlan {
+    /// Compiles the ordering and slot schedule for `sys`'s sparsity pattern.
+    pub fn compile(sys: &MnaSystem) -> Result<Self, MnaError> {
+        let n = sys.n();
+        if n == 0 || sys.y.cols != n || sys.j.len() != n {
+            return Err(if n == 0 || sys.y.cols != n {
+                MnaError::NotSquare
+            } else {
+                MnaError::RhsLength
+            });
+        }
+        let pattern = sys.y.pattern();
+        let natural: Vec<usize> = (0..n).collect();
+        let fill_natural = fill_for_order(&pattern, &natural, &natural);
+        let Ordering {
+            row_perm,
+            col_perm,
+            fill: fill_markowitz,
+        } = markowitz_order(&pattern, n);
+        if row_perm.len() != n || col_perm.len() != n {
+            return Err(MnaError::StructurallySingular);
+        }
+        let plan = compile_with_ordering(
+            &pattern,
+            &Ordering {
+                row_perm: row_perm.clone(),
+                col_perm: col_perm.clone(),
+                fill: fill_markowitz,
+            },
+        )
+        .ok_or(MnaError::StructurallySingular)?;
+        Ok(Self {
+            n,
+            plan,
+            pattern,
+            row_perm,
+            col_perm,
+            fill_natural,
+            fill_markowitz,
+        })
+    }
+
+    /// Replays the compiled plan on a system with the same pattern.
+    pub fn solve(
+        &self,
+        sys: &MnaSystem,
+        out_node: usize,
+        arena: &Arena,
+    ) -> Result<MnaReport, MnaError> {
+        if sys.n() != self.n || sys.y.cols != self.n || sys.j.len() != self.n {
+            return Err(MnaError::NotSquare);
+        }
+        if out_node >= self.n {
+            return Err(MnaError::RhsLength);
+        }
+        if sys.y.pattern() != self.pattern {
+            return Err(MnaError::PatternMismatch);
+        }
+        solve_with_plan(self, sys, out_node, arena)
+    }
+}
+
+/// Deterministic additive shifts tried when every prime is singular at the
+/// default evaluation points. Small integers keep the exact Taylor expansion
+/// cheap; the first non-singular shift wins.
+const FREQUENCY_SHIFTS: [i32; 8] = [1, -1, 2, -2, 3, 5, 7, 11];
+
+/// Bounded prime-retry budget before the caller escalates to a frequency
+/// shift (or reports structural singularity).
+const MAX_PRIME_RETRIES: usize = 16;
+
+/// A cached Fourier evaluation plan: FFT length plus the ordered 30-bit
+/// primes/roots for that length. Reusing it across plan re-solves skips the
+/// primality search and NTT-table filtering (a topology-reuse saving that is
+/// independent of component values).
+#[derive(Clone, Debug)]
+pub struct FourierPlan {
+    pub b: usize,
+    pub primes: Vec<(u64, u64, bool)>,
+    /// Number of primes the last successful solve needed. Subsequent
+    /// value-only re-solves can skip the early (necessarily failing)
+    /// certificate checks until this count is reached.
+    pub verified_primes: usize,
+}
+
+impl FourierPlan {
+    fn build(b: usize) -> Result<Self, MnaError> {
+        let mut fourier = fourier_primes(b, 256);
+        let mut seen = std::collections::HashSet::new();
+        fourier.retain(|&(p, _, _)| seen.insert(p));
+        if fourier.len() < 2 {
+            return Err(MnaError::NoUsablePrime);
+        }
+        fourier.zym_stable_by_key(|&(p, _, known)| (!known, std::cmp::Reverse(p)));
+        Ok(Self {
+            b,
+            primes: fourier,
+            verified_primes: 0,
+        })
+    }
 }
 
 /// Solves for `V_out(s) / V_in(s)` with the MNA system's own excitation.
@@ -119,40 +246,110 @@ pub fn solve_transfer_function(
 }
 
 /// Solves and returns the fill-in / plan diagnostics used by the benchmarks.
+///
+/// A zero pivot at any evaluation point first skips the unlucky prime. When no
+/// prime survives, the system is re-solved on exactly shifted inputs
+/// `Y(t + alpha), j(t + alpha)`; the recovered `N(t), D(t)` are shifted back
+/// and certified against the original `Y(s) N(s) == D(s) j(s)` identity.
+/// A truly singular system returns [`MnaError::StructurallySingular`] — never a
+/// silently corrupted transfer function.
 pub fn solve_transfer_function_with_report(
     sys: &MnaSystem,
     out_node: usize,
     arena: &Arena,
 ) -> Result<MnaReport, MnaError> {
+    let plan = MnaPlan::compile(sys)?;
+    solve_with_plan(&plan, sys, out_node, arena)
+}
+
+/// Solves a system with an already-compiled [`MnaPlan`].
+pub fn solve_with_plan(
+    plan: &MnaPlan,
+    sys: &MnaSystem,
+    out_node: usize,
+    arena: &Arena,
+) -> Result<MnaReport, MnaError> {
+    let mut fourier = None;
+    solve_with_plan_cached(plan, sys, out_node, arena, &mut fourier)
+}
+
+/// Cached variant of [`solve_with_plan`]: the FFT length and prime list are
+/// reused when `fourier` already holds a plan for the same degree.
+pub fn solve_with_plan_cached(
+    plan: &MnaPlan,
+    sys: &MnaSystem,
+    out_node: usize,
+    arena: &Arena,
+    fourier: &mut Option<FourierPlan>,
+) -> Result<MnaReport, MnaError> {
     let n = sys.n();
-    if n == 0 || sys.y.cols != n {
+    if n != plan.n || sys.y.cols != n || sys.j.len() != n {
         return Err(MnaError::NotSquare);
     }
-    if out_node >= n || sys.j.len() != n {
+    if out_node >= n {
         return Err(MnaError::RhsLength);
     }
-    let big = &arena.base_big;
-    let pattern = sys.y.pattern();
-
-    let natural: Vec<usize> = (0..n).collect();
-    let fill_natural = fill_for_order(&pattern, &natural, &natural);
-    let Ordering {
-        row_perm,
-        col_perm,
-        fill: fill_markowitz,
-    } = markowitz_order(&pattern, n);
-    if row_perm.len() != n || col_perm.len() != n {
-        return Err(MnaError::StructurallySingular);
+    if sys.y.pattern() != plan.pattern {
+        return Err(MnaError::PatternMismatch);
     }
-    let plan: SparseLuPlan = compile_with_ordering(
-        &pattern,
-        &Ordering {
-            row_perm: row_perm.clone(),
-            col_perm: col_perm.clone(),
-            fill: fill_markowitz,
-        },
-    )
-    .ok_or(MnaError::StructurallySingular)?;
+    match run_pipeline(plan, sys, out_node, arena, 0, fourier) {
+        Ok(report) => Ok(report),
+        Err(MnaError::SingularAllPoints) => {
+            let big = &arena.base_big;
+            for &alpha in &FREQUENCY_SHIFTS {
+                let Some(shifted) = shift_system(sys, alpha, big) else {
+                    continue;
+                };
+                let Ok(report) = run_pipeline(plan, &shifted, out_node, arena, alpha, fourier)
+                else {
+                    continue;
+                };
+                // Shift the recovered transfer function back to `s` and
+                // certify it against the *original* system, so an incorrect
+                // shift can never leak out.
+                let Some(num) = mpoly_to_spoly(&report.transfer.num, big) else {
+                    continue;
+                };
+                let Some(den) = mpoly_to_spoly(&report.transfer.den, big) else {
+                    continue;
+                };
+                let (Some(num), Some(den)) = (
+                    num.taylor_shift(-(alpha as i64), big),
+                    den.taylor_shift(-(alpha as i64), big),
+                ) else {
+                    continue;
+                };
+                let Some(transfer) = certify_polys(sys, vec![num], den, out_node, arena) else {
+                    continue;
+                };
+                return Ok(MnaReport {
+                    transfer,
+                    frequency_shift: alpha,
+                    primes_retried: report.primes_retried,
+                    ..report
+                });
+            }
+            Err(MnaError::StructurallySingular)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// The modular pipeline for one fixed polynomial system (possibly already
+/// frequency-shifted by the caller).
+fn run_pipeline(
+    mna_plan: &MnaPlan,
+    sys: &MnaSystem,
+    out_node: usize,
+    arena: &Arena,
+    frequency_shift: i32,
+    fourier_cache: &mut Option<FourierPlan>,
+) -> Result<MnaReport, MnaError> {
+    let n = mna_plan.n;
+    let big = &arena.base_big;
+    let plan = &mna_plan.plan;
+    let fill_natural = mna_plan.fill_natural;
+    let fill_markowitz = mna_plan.fill_markowitz;
 
     let d_s = degree_bound(sys);
     if d_s > 100_000 {
@@ -163,29 +360,48 @@ pub fn solve_transfer_function_with_report(
         return Err(MnaError::DegreeTooLarge(d_s));
     }
 
-    let mut fourier = fourier_primes(b, 24);
-    // Drop primes that the generator re-derived from the known NTT table.
-    let mut seen = std::collections::HashSet::new();
-    fourier.retain(|&(p, _, _)| seen.insert(p));
-    if fourier.len() < 2 {
-        return Err(MnaError::NoUsablePrime);
+    if fourier_cache.as_ref().map(|f| f.b) != Some(b) {
+        *fourier_cache = Some(FourierPlan::build(b)?);
     }
-    // Put the known NTT primes first so the batched Stockham inverse is used
-    // for the common cases.
-    fourier.zym_stable_by_key(|&(p, _, known)| (!known, std::cmp::Reverse(p)));
+    let fourier = &fourier_cache.as_ref().expect("just populated").primes;
 
     let mut den_acc: Vec<CrtAccumulator> = (0..b).map(|_| CrtAccumulator::new()).collect();
     let mut num_acc: Vec<Vec<CrtAccumulator>> = (0..n)
         .map(|_| (0..b).map(|_| CrtAccumulator::new()).collect())
         .collect();
     let mut primes_used = 0usize;
+    let mut primes_retried = 0usize;
+    let mut last_singular_point: Option<usize> = None;
+    let mut same_point_failures = 0usize;
 
-    for &(p, root, known_prime) in &fourier {
+    for &(p, root, known_prime) in fourier {
         let omega = pow_mod_u64(root, (p - 1) / b as u64, p);
-        let Some(solved) = solve_prime(sys, &plan, p, omega, b, big) else {
-            continue;
+        let solved = match solve_prime(sys, &plan, p, omega, b, big) {
+            Ok(solved) => solved,
+            Err(PrimeFailure::Reduce) => continue,
+            Err(PrimeFailure::ZeroPivot(point)) => {
+                primes_retried += 1;
+                // Stage 1: an unlucky prime is skipped and the next 30-bit
+                // Fourier prime is drawn. Stage 2 only escalates once several
+                // consecutive primes vanish at the same frequency point, which
+                // is the signature of a genuine algebraic pivot root.
+                if last_singular_point == Some(point) {
+                    same_point_failures += 1;
+                } else {
+                    last_singular_point = Some(point);
+                    same_point_failures = 1;
+                }
+                if (same_point_failures >= 3 && primes_used == 0)
+                    || primes_retried >= MAX_PRIME_RETRIES
+                {
+                    return Err(MnaError::SingularAllPoints);
+                }
+                continue;
+            }
         };
         primes_used += 1;
+        same_point_failures = 0;
+        last_singular_point = None;
         // Recover N_i and D coefficients mod p.
         let mut den_coeffs =
             inverse_ntt_scaled(&solved.det, b, p, omega, solved.shift, known_prime);
@@ -213,10 +429,20 @@ pub fn solve_transfer_function_with_report(
                 num_acc[i][k].add(num_coeffs[i][k], p);
             }
         }
-        if primes_used < 2 {
+        let hint = fourier_cache
+            .as_ref()
+            .map(|f| f.verified_primes)
+            .unwrap_or(0);
+        if primes_used < 2
+            || (hint > 0 && primes_used < hint)
+            || (primes_used >= 4 && primes_used % 4 != 0)
+        {
             continue;
         }
         if let Some(tf) = try_verify(&den_acc, &num_acc, sys, out_node, arena) {
+            if let Some(cache) = fourier_cache.as_mut() {
+                cache.verified_primes = primes_used;
+            }
             return Ok(MnaReport {
                 transfer: tf,
                 fill_natural,
@@ -225,10 +451,15 @@ pub fn solve_transfer_function_with_report(
                 plan_slots: plan.n_slots,
                 fft_len: b,
                 primes_used,
-                row_perm,
-                col_perm,
+                frequency_shift,
+                primes_retried,
+                row_perm: mna_plan.row_perm.clone(),
+                col_perm: mna_plan.col_perm.clone(),
             });
         }
+    }
+    if primes_used == 0 {
+        return Err(MnaError::SingularAllPoints);
     }
     Err(MnaError::VerificationFailed)
 }
@@ -241,6 +472,15 @@ struct PrimeSolution {
     shift: u64,
 }
 
+enum PrimeFailure {
+    /// A static elimination slot had a zero pivot at this frequency index for
+    /// every multiplicative evaluation base.
+    ZeroPivot(usize),
+    /// A coefficient could not be reduced modulo this prime (rational
+    /// denominator vanishes); the prime is simply unusable.
+    Reduce,
+}
+
 fn solve_prime(
     sys: &MnaSystem,
     plan: &SparseLuPlan,
@@ -248,7 +488,7 @@ fn solve_prime(
     omega: u64,
     b: usize,
     big: &BigArena,
-) -> Option<PrimeSolution> {
+) -> Result<PrimeSolution, PrimeFailure> {
     let n = sys.n();
     // Reduce every matrix entry and rhs polynomial to dense coefficients
     // modulo `p` exactly once per prime. The per-point evaluation then costs
@@ -258,17 +498,19 @@ fn solve_prime(
         .values
         .iter()
         .map(|q| q.to_dense_mod(p, big))
-        .collect::<Option<Vec<_>>>()?;
+        .collect::<Option<Vec<_>>>()
+        .ok_or(PrimeFailure::Reduce)?;
     let j_dense: Vec<Vec<u64>> = sys
         .j
         .iter()
         .map(|q| q.to_dense_mod(p, big))
-        .collect::<Option<Vec<_>>>()?;
+        .collect::<Option<Vec<_>>>()
+        .ok_or(PrimeFailure::Reduce)?;
 
-    let mut shift = 2u64;
-    for _ in 0..12 {
+    let mut first_failing_point = None;
+    for base in 0..12u64 {
+        let shift = 2 + base;
         if shift % p == 0 {
-            shift += 1;
             continue;
         }
         let points: Vec<u64> = (0..b)
@@ -313,11 +555,12 @@ fn solve_prime(
                 .map(|&s| run(&mut scratch, &mut dense, &mut rhs, s))
                 .collect()
         };
-        if results.iter().any(|r| r.is_none()) {
-            // A static elimination slot hit a zero pivot at one of the
-            // frequency points: retry with a different shift base, then let
-            // the caller move on to the next prime if no shift works.
-            shift += 1;
+        if let Some(j) = results.iter().position(|r| r.is_none()) {
+            // A static elimination slot hit a zero pivot. `solve_mod_into`
+            // never inverts a zero: the failure is explicit, so the caller can
+            // retry a different evaluation base, a different prime, or finally
+            // an additive frequency shift.
+            first_failing_point.get_or_insert(j);
             continue;
         }
         let mut det = Vec::with_capacity(b);
@@ -329,9 +572,9 @@ fn solve_prime(
                 num[i].push(mul_mod(x[i], d, p));
             }
         }
-        return Some(PrimeSolution { det, num, shift });
+        return Ok(PrimeSolution { det, num, shift });
     }
-    None
+    Err(PrimeFailure::ZeroPivot(first_failing_point.unwrap_or(0)))
 }
 
 /// Dense Horner evaluation of an ascending-degree coefficient vector.
@@ -490,7 +733,6 @@ fn try_verify(
     arena: &Arena,
 ) -> Option<TransferFunction> {
     let big = &arena.base_big;
-    let b = den_acc.len();
     let den_coeffs: Vec<_> = den_acc.iter().map(|a| a.symmetric()).collect();
     if den_coeffs.iter().all(|c| *c == 0) {
         return None;
@@ -500,6 +742,22 @@ fn try_verify(
     for accs in num_acc {
         let coeffs: Vec<_> = accs.iter().map(|a| a.symmetric()).collect();
         num_polys.push(SPoly::from_integer_coeffs(&coeffs, big));
+    }
+    certify_polys(sys, num_polys, den, out_node, arena)
+}
+
+/// Verifies the exact polynomial certificate `Y(s) N(s) == D(s) j(s)` on
+/// every row, then cancels and normalises the requested numerator.
+fn certify_polys(
+    sys: &MnaSystem,
+    num_polys: Vec<SPoly>,
+    den: SPoly,
+    out_node: usize,
+    arena: &Arena,
+) -> Option<TransferFunction> {
+    let big = &arena.base_big;
+    if num_polys.len() != sys.n() || out_node >= num_polys.len() {
+        return None;
     }
     // Exact polynomial certificate: Y(s) N(s) == D(s) j(s) for every row.
     let n = sys.n();
@@ -514,7 +772,6 @@ fn try_verify(
             return None;
         }
     }
-    let _ = b;
     // Numerator and denominator must share one monomial context; use the
     // wider of the two degrees.
     let max_deg = num_polys[out_node]
@@ -528,6 +785,46 @@ fn try_verify(
     let num = spoly_to_mpoly(&num_polys[out_node], bits, arena);
     let den = spoly_to_mpoly(&den, bits, arena);
     Some(cancel_and_normalize(num, den, arena))
+}
+
+/// Exact additive shift `Y(s) -> Y(t + alpha)`, `j(s) -> j(t + alpha)`.
+///
+/// Used only after the direct evaluation points failed at every prime. The
+/// exact Taylor shift is `O(deg^2)` big-integer work; a system too large for
+/// that budget returns `None` and the caller reports structural singularity
+/// rather than attempting an unverified recovery.
+fn shift_system(sys: &MnaSystem, alpha: i32, big: &BigArena) -> Option<MnaSystem> {
+    if alpha == 0 {
+        return Some(sys.clone());
+    }
+    let mut entries = Vec::with_capacity(sys.y.nnz());
+    for r in 0..sys.y.rows {
+        for idx in sys.y.row_range(r) {
+            let c = sys.y.col_idx[idx];
+            let shifted = sys.y.values[idx].taylor_shift(alpha as i64, big)?;
+            entries.push((r, c, shifted));
+        }
+    }
+    let j = sys
+        .j
+        .iter()
+        .map(|p| p.taylor_shift(alpha as i64, big))
+        .collect::<Option<Vec<_>>>()?;
+    Some(MnaSystem::from_entries(sys.y.rows, entries, j, big))
+}
+
+/// Univariate `MPoly` (one generator) to the sparse circuit representation.
+fn mpoly_to_spoly(p: &MPoly, big: &BigArena) -> Option<SPoly> {
+    if p.ctx.nvars != 1 {
+        return None;
+    }
+    let mut vars = vec![0u64; 1];
+    let mut terms = Vec::with_capacity(p.len());
+    for i in 0..p.len() {
+        p.ctx.unpack(p.exps_of(i), &mut vars);
+        terms.push((vars[0] as u32, p.coeff_of(i)));
+    }
+    Some(SPoly::from_terms(terms, big))
 }
 
 fn spoly_to_mpoly(p: &SPoly, bits: u8, arena: &Arena) -> MPoly {
@@ -560,9 +857,23 @@ fn cancel_and_normalize(num: MPoly, den: MPoly, arena: &Arena) -> TransferFuncti
             den.divides(&g, big).unwrap_or(den),
         )
     };
-    // Primitive with positive denominator leading coefficient.
-    num = zym_factor::zpoly::primitive_positive(&num, arena);
-    den = zym_factor::zpoly::primitive_positive(&den, arena);
+    // Normalize the *pair*: dividing the numerator and denominator by their
+    // common scalar content preserves the rational function. Normalizing each
+    // side independently would silently rescale `N/D` whenever a constant
+    // numerator has content > 1 (a DC gain of 1e6 became 1).
+    let (num_content, _) = zym_factor::zpoly::content_and_pp(&num, big);
+    let (den_content, _) = zym_factor::zpoly::content_and_pp(&den, big);
+    let common = if num_content.is_zero(big) || den_content.is_zero(big) {
+        Coeff8::ONE
+    } else {
+        num_content.gcd(den_content, big).unwrap_or(Coeff8::ONE)
+    };
+    if !common.is_zero(big) && !common.is_one(big) {
+        if let Some(inv) = Coeff8::ONE.div(common, big) {
+            num = zym_factor::zpoly::scalar_mul(&num, inv, big);
+            den = zym_factor::zpoly::scalar_mul(&den, inv, big);
+        }
+    }
     if !den.is_empty() && den.coeffs[0].is_negative(big) {
         num = zym_factor::zpoly::neg(&num, big);
         den = zym_factor::zpoly::neg(&den, big);

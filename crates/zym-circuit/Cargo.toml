@@ -1,0 +1,20 @@
+[package]
+name = "zym-circuit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Zym circuit engine: direct sparse netlist assembly, symbolic/semi-symbolic MNA and compiled complex AC sweeps"
+
+# No external crates: only the Zym engine crates plus the workspace's existing
+# arbitrary-precision integer dependency (used to expose exact H(s) numerators).
+[dependencies]
+malachite-nz.workspace = true
+malachite-base.workspace = true
+zym-core = { path = "../zym-core" }
+zym-poly = { path = "../zym-poly" }
+zym-linalg = { path = "../zym-linalg" }
+zym-rules = { path = "../zym-rules" }
+zym-jit = { path = "../zym-jit", default-features = false }
+
+[dev-dependencies]

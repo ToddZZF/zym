@@ -7,10 +7,15 @@ rust-version.workspace = true
 description = "Zym rewrite engine: iterative AC matching, Fu trig simplification, symbolic differentiation and solver routing"
 
 [features]
-default = ["linalg"]
+default = ["linalg", "coupled"]
 # Exact dense linear algebra for `solve_linear_system`. Disabled on wasm32
 # (`--no-default-features`), where the symbolic-only fallback is used.
 linalg = ["dep:zym-linalg"]
+# Resultant-based coupled 2x2/3x3 nonlinear elimination. Retained as a
+# size-constrained opt-out; every current consumer (`zym`, `zym-py`,
+# `zym-wasm` full and circuit-lite) enables it, so linear blocks and
+# one-variable nonlinear blocks are always accompanied by coupled solving.
+coupled = []
 
 [dependencies]
 hashbrown.workspace = true

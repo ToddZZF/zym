@@ -938,6 +938,118 @@ impl PyMatrix {
         Ok(PyMatrix::from_matrix(ctx, sol))
     }
 
+    /// Pivot-guarded solve `A x = b`.
+    ///
+    /// Returns ``None`` when the generic system is singular/unconsistent, or
+    /// ``(solution, non_degeneracy)`` where ``non_degeneracy`` is the list of
+    /// pivot/denominator expressions assumed nonzero.
+    fn solve_guarded(&self, py: Python<'_>, b: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let ctx = Arc::clone(&self.ctx);
+        let worker = Arc::clone(&ctx);
+        let m = self.m.clone();
+        let rhs = self.rhs_entries(b)?;
+        let result = py.detach(
+            move || -> PyResult<Option<zym_linalg::GuardedSolveResult>> {
+                let arena = worker.read()?;
+                m.solve_guarded(&arena, &rhs)
+                    .map_err(|e| value(format!("solve_guarded failed: {e:?}")))
+            },
+        )?;
+        {
+            let Some(guarded) = result else {
+                return Ok(py.None());
+            };
+            let solution = PyMatrix::from_matrix(
+                Arc::clone(&self.ctx),
+                SymMatrix::new(guarded.solution.len(), 1, guarded.solution),
+            );
+            let solution: Py<PyAny> = Bound::new(py, solution)?.into_any().unbind();
+            let guards: Vec<Py<PyAny>> = guarded
+                .non_degeneracy
+                .into_iter()
+                .map(|id| {
+                    Bound::new(py, PyExpr::new(Arc::clone(&self.ctx), id))
+                        .map(|b| b.into_any().unbind())
+                })
+                .collect::<PyResult<_>>()?;
+            let guards = pyo3::types::PyList::new(py, guards)?;
+            Ok(PyTuple::new(py, [solution, guards.into_any().unbind()])?
+                .into_any()
+                .unbind())
+        }
+    }
+
+    /// Bounded singular-branch enumeration for `A x = b`.
+    ///
+    /// Each branch is a dict with keys ``equal_zero``, ``nonzero``,
+    /// ``outcome`` (``"unique"``/``"underdetermined"``/``"inconsistent"``),
+    /// ``solution``, ``rref`` and ``rank``.
+    #[pyo3(signature = (b, max_depth=2, max_branches=8, max_pivot_terms=64))]
+    fn solve_branched<'py>(
+        &self,
+        py: Python<'py>,
+        b: &Bound<'_, PyAny>,
+        max_depth: usize,
+        max_branches: usize,
+        max_pivot_terms: usize,
+    ) -> PyResult<Py<PyAny>> {
+        let ctx = Arc::clone(&self.ctx);
+        let worker = Arc::clone(&ctx);
+        let m = self.m.clone();
+        let rhs = self.rhs_entries(b)?;
+        let cfg = zym_linalg::BranchConfig {
+            max_depth,
+            max_branches,
+            max_pivot_terms,
+        };
+        let branches = py.detach(move || -> PyResult<Vec<zym_linalg::SolveBranch>> {
+            let arena = worker.read()?;
+            m.solve_branched(&arena, &rhs, cfg)
+                .map_err(|e| value(format!("solve_branched failed: {e:?}")))
+        })?;
+        {
+            let out = pyo3::types::PyList::empty(py);
+            for branch in branches {
+                let dict = pyo3::types::PyDict::new(py);
+                let exprs = |ids: Vec<ExprId>| -> PyResult<Bound<'py, pyo3::types::PyList>> {
+                    let items: Vec<Py<PyAny>> = ids
+                        .into_iter()
+                        .map(|id| {
+                            Bound::new(py, PyExpr::new(Arc::clone(&self.ctx), id))
+                                .map(|b| b.into_any().unbind())
+                        })
+                        .collect::<PyResult<_>>()?;
+                    pyo3::types::PyList::new(py, items)
+                };
+                dict.set_item("equal_zero", exprs(branch.equal_zero)?)?;
+                dict.set_item("nonzero", exprs(branch.nonzero)?)?;
+                match branch.outcome {
+                    zym_linalg::BranchOutcome::Unique(values) => {
+                        dict.set_item("outcome", "unique")?;
+                        dict.set_item("solution", exprs(values)?)?;
+                        dict.set_item("rref", py.None())?;
+                        dict.set_item("rank", py.None())?;
+                    }
+                    zym_linalg::BranchOutcome::Underdetermined { rref, rank } => {
+                        dict.set_item("outcome", "underdetermined")?;
+                        dict.set_item("solution", py.None())?;
+                        let reduced = PyMatrix::from_matrix(Arc::clone(&self.ctx), rref);
+                        dict.set_item("rref", Bound::new(py, reduced)?)?;
+                        dict.set_item("rank", rank)?;
+                    }
+                    zym_linalg::BranchOutcome::Inconsistent => {
+                        dict.set_item("outcome", "inconsistent")?;
+                        dict.set_item("solution", py.None())?;
+                        dict.set_item("rref", py.None())?;
+                        dict.set_item("rank", py.None())?;
+                    }
+                }
+                out.append(dict)?;
+            }
+            Ok(out.into_any().unbind())
+        }
+    }
+
     /// General solution of `A x = b` with free parameters.
     ///
     /// Returns `(solution, params)`; with ``freevar=True`` it also returns the

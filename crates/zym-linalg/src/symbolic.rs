@@ -14,10 +14,75 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use zym_core::{private_arena, Arena, BigArena, Coeff8, ExprId, Op, RegionKind};
+use zym_core::{private_arena, Arena, BigArena, Coeff8, ExprId, Op, RegionKind, SymbolId};
 use zym_poly::ctx::{MPolyCtx, Ordering as PolyOrdering};
 use zym_poly::mpoly::MPoly;
 use zym_poly::{add_polys, mul as mpoly_mul};
+
+/// Failure modes of the guarded symbolic solvers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinalgError {
+    /// The arena/term/branch budget was exhausted by the requested work. No
+    /// partial or unverified result is returned.
+    CapacityExceeded,
+    /// The requested system shape or algebraic structure is not supported.
+    Unsupported,
+}
+
+/// Generic solution with its non-degeneracy conditions.
+#[derive(Clone, Debug)]
+pub struct GuardedSolveResult {
+    /// Generic solution vector `x_i`, valid whenever every expression in
+    /// `non_degeneracy` is nonzero.
+    pub solution: Vec<ExprId>,
+    /// Minimal deduplicated list of non-constant symbolic factors (Bareiss
+    /// pivots and cleared row denominators) that must be nonzero for
+    /// `solution` to be valid.
+    pub non_degeneracy: Vec<ExprId>,
+}
+
+/// Classification of one branch of a singular system.
+#[derive(Clone, Debug)]
+pub enum BranchOutcome {
+    /// Unique solution under the branch's assumptions.
+    Unique(Vec<ExprId>),
+    /// Underdetermined (infinitely many solutions).
+    Underdetermined { rref: SymMatrix, rank: usize },
+    /// Inconsistent system (no solution on this singular locus).
+    Inconsistent,
+}
+
+/// One branch of a pivot-guarded solve.
+#[derive(Clone, Debug)]
+pub struct SolveBranch {
+    /// Equations assumed equal to zero on this branch (empty for the generic
+    /// branch).
+    pub equal_zero: Vec<ExprId>,
+    /// Expressions assumed nonzero on this branch.
+    pub nonzero: Vec<ExprId>,
+    pub outcome: BranchOutcome,
+}
+
+/// Budget for [`SymMatrix::solve_branched`].
+#[derive(Clone, Copy, Debug)]
+pub struct BranchConfig {
+    /// Maximum singular-branch recursion depth (1 = only the generic guards).
+    pub max_depth: usize,
+    /// Maximum number of returned branches, generic branch included.
+    pub max_branches: usize,
+    /// Skip branching on pivots with more than this many terms.
+    pub max_pivot_terms: usize,
+}
+
+impl Default for BranchConfig {
+    fn default() -> Self {
+        Self {
+            max_depth: 2,
+            max_branches: 8,
+            max_pivot_terms: 64,
+        }
+    }
+}
 
 /// Dense matrix with `ExprId` entries in row-major order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1261,6 +1326,459 @@ pub fn solve(arena: &Arena, m: &SymMatrix, b: &[ExprId]) -> Option<Vec<ExprId>> 
     Some(copy_out(arena, priv_arena, &entries))
 }
 
+/// Canonicalises the collected pivot/denominator polynomials into a minimal
+/// list of non-degeneracy factors.
+///
+/// Small pivots are split into squarefree primitive factors by Yun's
+/// algorithm, so `(R1 + R2)^3 * (gm*R_L - 1)` becomes
+/// `[R1 + R2, gm*R_L - 1]`. Large pivots are left primitive as-is: a full
+/// multivariate factorisation there would cost more than the solve itself.
+fn finalize_guard_polys(mut polys: Vec<MPoly>, arena: &Arena) -> Vec<MPoly> {
+    let mut out: Vec<MPoly> = Vec::new();
+    for p in polys.drain(..) {
+        if p.is_empty() || is_constant_poly(&p) {
+            continue;
+        }
+        let mut parts: Vec<MPoly> = Vec::new();
+        if p.len() == 1 {
+            // A monomial is already squarefree once each variable power is
+            // split off: `s^3*C^2 != 0` is exactly `s != 0 && C != 0`.
+            let mut vars = vec![0u64; p.ctx.nvars];
+            p.ctx.unpack(p.exps_of(0), &mut vars);
+            for (vi, &exp) in vars.iter().enumerate() {
+                if exp == 0 {
+                    continue;
+                }
+                let mut exp = vec![0u64; p.ctx.nvars];
+                exp[vi] = 1;
+                let mut factor = MPoly::with_capacity(p.ctx.clone(), 1);
+                factor.push_term(&p.ctx.pack(&exp), Coeff8::ONE);
+                parts.push(factor);
+            }
+        } else if p.len() <= 64 {
+            let sf = zym_factor::factor_squarefree(&p, arena);
+            for (f, _) in sf.factors {
+                if !f.is_empty() && !is_constant_poly(&f) {
+                    parts.push(f);
+                }
+            }
+        }
+        if parts.is_empty() {
+            parts.push(p);
+        }
+        for f in parts {
+            // Primitive with a positive leading coefficient, so `a - b` and
+            // `b - a` collapse to one canonical representative.
+            let f = zym_factor::zpoly::primitive_positive(&f, arena);
+            if f.is_empty() || is_constant_poly(&f) {
+                continue;
+            }
+            if !out.iter().any(|q| q == &f) {
+                out.push(f);
+            }
+        }
+    }
+    out
+}
+
+fn push_expr_unique(out: &mut Vec<ExprId>, id: ExprId) {
+    if !out.contains(&id) {
+        out.push(id);
+    }
+}
+
+/// A single-symbol substitution over a Base-region DAG.
+///
+/// `zym-rules::subs` would be the natural implementation, but `zym-linalg`
+/// sits below `zym-rules` in the crate DAG, so the guarded branching keeps its
+/// own minimal iterative rebuild here.
+fn subs_symbol_expr(arena: &Arena, expr: ExprId, sym: SymbolId, value: ExprId) -> ExprId {
+    if expr == value {
+        return expr;
+    }
+    let mut memo: HashMap<ExprId, ExprId> = HashMap::new();
+    let mut stack: Vec<(ExprId, usize)> = vec![(expr, 0)];
+    while let Some(&(id, next)) = stack.last() {
+        let children = arena.children_of(id);
+        if next < children.len() {
+            stack.last_mut().expect("non-empty").1 += 1;
+            let c = children[next];
+            if c != id && !memo.contains_key(&c) {
+                stack.push((c, 0));
+            }
+            continue;
+        }
+        stack.pop();
+        let node = arena.node(id);
+        let out = if node.op() == Op::Sym {
+            if node.payload == sym.0 {
+                value
+            } else {
+                id
+            }
+        } else if node.is_leaf() {
+            id
+        } else {
+            let mut changed = false;
+            let mut new_children = Vec::with_capacity(children.len());
+            for &c in children {
+                let nc = memo.get(&c).copied().unwrap_or(c);
+                if nc != c {
+                    changed = true;
+                }
+                new_children.push(nc);
+            }
+            if !changed {
+                id
+            } else {
+                let region = RegionKind::Base;
+                match node.op() {
+                    Op::Add => arena.add(region, &new_children),
+                    Op::Mul => arena.mul(region, &new_children),
+                    Op::Pow if new_children.len() == 2 => {
+                        arena.pow(region, new_children[0], new_children[1])
+                    }
+                    Op::Fun => match arena.fun_kind(id) {
+                        Some(kind) => arena.intern_fun(region, kind, &new_children),
+                        None => match arena.fun_custom_symbol(id) {
+                            Some(fun) => arena.intern_custom_fun(region, fun, &new_children),
+                            None => id,
+                        },
+                    },
+                    Op::Ext => match arena.ext_of(id) {
+                        Some(ext) if new_children.len() == children.len() => {
+                            arena.intern_ext(region, ext, &new_children)
+                        }
+                        _ => id,
+                    },
+                    _ => id,
+                }
+            }
+        };
+        memo.insert(id, out);
+    }
+    memo.get(&expr).copied().unwrap_or(expr)
+}
+
+/// Splits a guard polynomial `a*u + b` that is linear in exactly one of its
+/// symbols. Returns `(u, a, -b)` so the singular branch substitutes
+/// `u = -b/a`.
+fn guard_linear_param(arena: &Arena, guard: ExprId) -> Option<(SymbolId, ExprId, ExprId, usize)> {
+    let syms = collect_symbols(arena, &[guard]);
+    if syms.is_empty() {
+        return None;
+    }
+    let gens: Vec<ExprId> = syms
+        .iter()
+        .map(|&s| arena.intern_sym(RegionKind::Base, s))
+        .collect();
+    let p = MPoly::from_dag(arena, guard, &gens, PolyOrdering::Lex).ok()?;
+    if p.is_empty() || p.len() > 64 {
+        return None;
+    }
+    let nvars = gens.len();
+    let mut exps = vec![0u64; nvars];
+    for vi in 0..nvars {
+        if zym_factor::zpoly::deg_in_var(&p, vi) != 1 {
+            continue;
+        }
+        let mut a = MPoly::zero(&p.ctx);
+        let mut b = MPoly::zero(&p.ctx);
+        for t in 0..p.len() {
+            p.ctx.unpack(p.exps_of(t), &mut exps);
+            let c = p.coeff_of(t);
+            if exps[vi] == 1 {
+                exps[vi] = 0;
+                a.push_term(&p.ctx.pack(&exps), c);
+            } else {
+                b.push_term(&p.ctx.pack(&exps), c);
+            }
+        }
+        if a.is_empty() {
+            continue;
+        }
+        let a_expr = a.to_dag(arena, RegionKind::Base, &gens);
+        let b_expr = b.to_dag(arena, RegionKind::Base, &gens);
+        return Some((
+            SymbolId(arena.node(gens[vi]).payload),
+            a_expr,
+            arena.neg(RegionKind::Base, b_expr),
+            p.len() as usize,
+        ));
+    }
+    None
+}
+
+fn substitute_matrix(
+    arena: &Arena,
+    m: &SymMatrix,
+    b: &[ExprId],
+    sym: SymbolId,
+    value: ExprId,
+) -> (SymMatrix, Vec<ExprId>) {
+    let entries = m
+        .entries
+        .iter()
+        .map(|&e| subs_symbol_expr(arena, e, sym, value))
+        .collect();
+    let rhs = b
+        .iter()
+        .map(|&e| subs_symbol_expr(arena, e, sym, value))
+        .collect();
+    (
+        SymMatrix {
+            rows: m.rows,
+            cols: m.cols,
+            entries,
+        },
+        rhs,
+    )
+}
+
+/// Classifies a square system whose generic guarded solve failed.
+fn classify_singular(arena: &Arena, m: &SymMatrix, b: &[ExprId]) -> (BranchOutcome, Vec<ExprId>) {
+    let n = m.rows;
+    let mut aug = Vec::with_capacity(n * (n + 1));
+    for r in 0..n {
+        aug.extend_from_slice(m.row(r));
+        aug.push(b[r]);
+    }
+    let (reduced, pivots) = rref(arena, &SymMatrix::new(n, n + 1, aug));
+    if pivots.iter().any(|&c| c >= n) {
+        return (BranchOutcome::Inconsistent, Vec::new());
+    }
+    let rank = pivots.iter().filter(|&&c| c < n).count();
+    if rank == n {
+        if let Some(sol) = solve(arena, m, b) {
+            return (BranchOutcome::Unique(sol), Vec::new());
+        }
+    }
+    let coefficient_rref = SymMatrix::new(
+        n,
+        n,
+        (0..n)
+            .flat_map(|r| (0..n).map(move |c| (r, c)))
+            .map(|(r, c)| reduced.get(r, c))
+            .collect(),
+    );
+    (
+        BranchOutcome::Underdetermined {
+            rref: coefficient_rref,
+            rank,
+        },
+        Vec::new(),
+    )
+}
+
+struct BranchTask {
+    equal_zero: Vec<ExprId>,
+    nonzero: Vec<ExprId>,
+    candidates: Vec<(ExprId, usize)>,
+    depth: usize,
+}
+
+impl SymMatrix {
+    /// Solves `self * x = rhs` exactly, returning the generic solution together
+    /// with every non-constant pivot/denominator that must be nonzero for it
+    /// to hold.
+    ///
+    /// `Ok(None)` means the generic system is singular or inconsistent.
+    pub fn solve_guarded(
+        &self,
+        arena: &Arena,
+        rhs: &[ExprId],
+    ) -> Result<Option<GuardedSolveResult>, LinalgError> {
+        Ok(self
+            .guarded_internal(arena, rhs)?
+            .map(|(solution, guards)| GuardedSolveResult {
+                solution,
+                non_degeneracy: guards.into_iter().map(|(id, _)| id).collect(),
+            }))
+    }
+
+    fn guarded_internal(
+        &self,
+        arena: &Arena,
+        rhs: &[ExprId],
+    ) -> Result<Option<(Vec<ExprId>, Vec<(ExprId, usize)>)>, LinalgError> {
+        if rhs.len() != self.rows {
+            return Err(LinalgError::Unsupported);
+        }
+        if self.rows != self.cols {
+            return Err(LinalgError::Unsupported);
+        }
+        if !arena.has_headroom(1024) {
+            return Err(LinalgError::CapacityExceeded);
+        }
+        if self.rows == 0 {
+            return Ok(Some((Vec::new(), Vec::new())));
+        }
+        let pa = private_arena();
+        let priv_arena = pa.arena();
+        let mut inputs = self.entries.clone();
+        inputs.extend_from_slice(rhs);
+        let local = copy_in(priv_arena, arena, &inputs);
+        let local_a = &local[..self.entries.len()];
+        let local_b = &local[self.entries.len()..];
+        let SolveGens {
+            gens,
+            ctx,
+            sym_index,
+            atoms,
+            covered,
+        } = setup_solve_gens(priv_arena, &local);
+        let Some(rm) = ratmat_from_exprs_mapped(
+            priv_arena, self.rows, self.cols, local_a, &ctx, &sym_index, &atoms, &covered,
+        ) else {
+            return Ok(solve(arena, self, rhs).map(|s| (s, Vec::new())));
+        };
+        let Some(rhs_rat): Option<Vec<RatFun>> = local_b
+            .iter()
+            .map(|&e| ratfun_from_expr_mapped(priv_arena, e, &ctx, &sym_index, &atoms, &covered))
+            .collect()
+        else {
+            return Ok(solve(arena, self, rhs).map(|s| (s, Vec::new())));
+        };
+        let mut guard_polys: Vec<MPoly> = Vec::new();
+        let Some(solution) =
+            solve_rat_sparse_impl(&rm, &rhs_rat, priv_arena, Some(&mut guard_polys))
+        else {
+            return Ok(None);
+        };
+        let guard_polys = finalize_guard_polys(guard_polys, priv_arena);
+        let mut guard_exprs: Vec<(ExprId, usize)> = Vec::with_capacity(guard_polys.len());
+        for g in &guard_polys {
+            guard_exprs.push((g.to_dag(priv_arena, RegionKind::Base, &gens), g.len()));
+        }
+        let sol_exprs: Vec<ExprId> = solution
+            .iter()
+            .map(|v| v.to_expr(priv_arena, RegionKind::Base, &gens))
+            .collect();
+        let mut ids = sol_exprs.clone();
+        ids.extend(guard_exprs.iter().map(|(id, _)| *id));
+        let copied = copy_out(arena, priv_arena, &ids);
+        let solution = copied[..sol_exprs.len()].to_vec();
+        let guards = copied[sol_exprs.len()..]
+            .iter()
+            .copied()
+            .zip(guard_exprs.iter().map(|(_, n)| *n))
+            .collect();
+        Ok(Some((solution, guards)))
+    }
+
+    /// Enumerates the generic solution plus finitely many singular branches.
+    ///
+    /// Every returned branch carries the equations it assumes zero and the
+    /// expressions it assumes nonzero. Branching is bounded by
+    /// [`BranchConfig`]; budgets that would be exceeded are skipped, never
+    /// truncated silently inside a branch.
+    pub fn solve_branched(
+        &self,
+        arena: &Arena,
+        rhs: &[ExprId],
+        cfg: BranchConfig,
+    ) -> Result<Vec<SolveBranch>, LinalgError> {
+        if rhs.len() != self.rows || self.rows != self.cols {
+            return Err(LinalgError::Unsupported);
+        }
+        if !arena.has_headroom(1024) {
+            return Err(LinalgError::CapacityExceeded);
+        }
+        let Some((solution, guards)) = self.guarded_internal(arena, rhs)? else {
+            let (outcome, _) = classify_singular(arena, self, rhs);
+            return Ok(vec![SolveBranch {
+                equal_zero: Vec::new(),
+                nonzero: Vec::new(),
+                outcome,
+            }]);
+        };
+        let generic_nonzero: Vec<ExprId> = guards.iter().map(|(id, _)| *id).collect();
+        let mut branches = vec![SolveBranch {
+            equal_zero: Vec::new(),
+            nonzero: generic_nonzero.clone(),
+            outcome: BranchOutcome::Unique(solution),
+        }];
+        if cfg.max_depth == 0 || cfg.max_branches <= 1 {
+            return Ok(branches);
+        }
+        let mut stack = vec![BranchTask {
+            equal_zero: Vec::new(),
+            nonzero: generic_nonzero,
+            candidates: guards,
+            depth: 0,
+        }];
+        while let Some(task) = stack.pop() {
+            for (guard, terms) in task.candidates {
+                if branches.len() >= cfg.max_branches || !arena.has_headroom(1024) {
+                    return Ok(branches);
+                }
+                if terms > cfg.max_pivot_terms {
+                    continue;
+                }
+                let Some((sym, a, neg_b, _)) = guard_linear_param(arena, guard) else {
+                    // Not cleanly linear in one parameter: keep the generic
+                    // branch and the recorded condition, but do not invent a
+                    // branch that would require solving a curve.
+                    continue;
+                };
+                let replacement = if a == ExprId::ONE {
+                    neg_b
+                } else {
+                    let inv = arena.pow(RegionKind::Base, a, arena.int(RegionKind::Base, -1));
+                    arena.mul(RegionKind::Base, &[neg_b, inv])
+                };
+                let (sub_m, sub_b) = substitute_matrix(arena, self, rhs, sym, replacement);
+                let mut next_zero = task.equal_zero.clone();
+                push_expr_unique(&mut next_zero, guard);
+                let mut next_nonzero = task.nonzero.clone();
+                next_nonzero.retain(|&id| id != guard);
+                push_expr_unique(&mut next_nonzero, a);
+                match sub_m.guarded_internal(arena, &sub_b) {
+                    Ok(Some((sol, nested_guards))) => {
+                        let nested_ids: Vec<ExprId> =
+                            nested_guards.iter().map(|(id, _)| *id).collect();
+                        for &id in &nested_ids {
+                            push_expr_unique(&mut next_nonzero, id);
+                        }
+                        branches.push(SolveBranch {
+                            equal_zero: next_zero.clone(),
+                            nonzero: next_nonzero.clone(),
+                            outcome: BranchOutcome::Unique(sol),
+                        });
+                        if task.depth + 1 < cfg.max_depth && branches.len() < cfg.max_branches {
+                            let candidates: Vec<(ExprId, usize)> = nested_guards
+                                .into_iter()
+                                .filter(|(id, _)| !next_zero.contains(id))
+                                .collect();
+                            if !candidates.is_empty() {
+                                stack.push(BranchTask {
+                                    equal_zero: next_zero,
+                                    nonzero: next_nonzero,
+                                    candidates,
+                                    depth: task.depth + 1,
+                                });
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        let (outcome, _) = classify_singular(arena, &sub_m, &sub_b);
+                        branches.push(SolveBranch {
+                            equal_zero: next_zero,
+                            nonzero: next_nonzero,
+                            outcome,
+                        });
+                    }
+                    Err(LinalgError::CapacityExceeded) => {
+                        return Err(LinalgError::CapacityExceeded);
+                    }
+                    Err(LinalgError::Unsupported) => {}
+                }
+            }
+        }
+        Ok(branches)
+    }
+}
+
 /// Failure modes of [`gauss_jordan_solve`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GaussJordanError {
@@ -1657,6 +2175,7 @@ fn clear_denominators(
     a: &RatMat,
     b: &[RatFun],
     arena: &Arena,
+    mut guards: Option<&mut Vec<MPoly>>,
 ) -> Option<(SparsePolySystem, MPoly)> {
     let n = a.rows;
     debug_assert_eq!(a.cols, n);
@@ -1679,6 +2198,11 @@ fn clear_denominators(
         let factor = row_clear_factor(&dens, ctx, arena);
         if !(is_constant_poly(&factor) && factor.coeff_of(0).is_one(big)) {
             scale = mpoly_mul(&scale, &factor, arena);
+            if let Some(list) = guards.as_deref_mut() {
+                if !is_constant_poly(&factor) {
+                    list.push(factor.clone());
+                }
+            }
         }
         let mut row = BTreeMap::new();
         for j in 0..n {
@@ -1714,13 +2238,27 @@ fn clear_denominators(
 /// The solution is back-substituted in the polynomial domain and cancelled
 /// once per component at the very end.
 fn solve_rat_sparse(a: &RatMat, b: &[RatFun], arena: &Arena) -> Option<Vec<RatFun>> {
+    solve_rat_sparse_impl(a, b, arena, None)
+}
+
+/// Shared core of [`solve_rat_sparse`] and the pivot-guarded solver.
+///
+/// When `guards` is `Some`, every non-constant row denominator and pivot
+/// polynomial is recorded. Passing `None` keeps the hot path unchanged (one
+/// predictable branch per pivot).
+fn solve_rat_sparse_impl(
+    a: &RatMat,
+    b: &[RatFun],
+    arena: &Arena,
+    mut guards: Option<&mut Vec<MPoly>>,
+) -> Option<Vec<RatFun>> {
     let n = a.rows;
     if n == 0 {
         return Some(Vec::new());
     }
     let ctx = &a.data[0].num.ctx;
     let big = &arena.base_big;
-    let (mut system, row_scale) = clear_denominators(a, b, arena)?;
+    let (mut system, row_scale) = clear_denominators(a, b, arena, guards.as_deref_mut())?;
     let SparsePolySystem { rows, rhs } = &mut system;
 
     let mut active_rows: Vec<usize> = (0..n).collect();
@@ -1783,6 +2321,11 @@ fn solve_rat_sparse(a: &RatMat, b: &[RatFun], arena: &Arena) -> Option<Vec<RatFu
         let pivot_row = active_rows[k];
         let pivot_col = active_cols[k];
         let pivot = rows[pivot_row].get(&pivot_col)?.clone();
+        if let Some(list) = guards.as_deref_mut() {
+            if !is_constant_poly(&pivot) {
+                list.push(pivot.clone());
+            }
+        }
         let pivot_rhs = rhs[pivot_row].clone();
         let pivot_entries: Vec<(usize, MPoly)> = rows[pivot_row]
             .iter()
@@ -1911,6 +2454,11 @@ fn solve_rat_sparse(a: &RatMat, b: &[RatFun], arena: &Arena) -> Option<Vec<RatFu
                 }
                 det = reduced_det;
             }
+        }
+    }
+    if let Some(list) = guards.as_deref_mut() {
+        if !is_constant_poly(&det) {
+            list.push(det.clone());
         }
     }
     let mut x: Vec<RatFun> = vec![RatFun::zero(ctx); n];

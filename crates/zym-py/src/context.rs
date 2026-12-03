@@ -333,6 +333,70 @@ impl Context {
         }
     }
 
+    /// Batch-compiles expressions sharing `(vars, params)` with one shared
+    /// skeleton cache.
+    #[pyo3(signature = (exprs, vars=None, params=None))]
+    fn compile_batch(
+        &self,
+        py: Python<'_>,
+        exprs: &Bound<'_, PyAny>,
+        vars: Option<&Bound<'_, PyAny>>,
+        params: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let mut expr_ids = Vec::new();
+        for item in exprs.try_iter()? {
+            let item = item?;
+            let bound = item
+                .cast::<PyExpr>()
+                .map_err(|_| value("compile_batch() expressions must be Expr objects"))?;
+            let expr = bound.get();
+            if !Arc::ptr_eq(expr.state(), &self.state) {
+                return Err(value(
+                    "compile_batch() expressions must belong to this context",
+                ));
+            }
+            expr_ids.push(expr.id());
+        }
+        let collect_symbols = |obj: Option<&Bound<'_, PyAny>>| -> PyResult<Vec<SymbolId>> {
+            let Some(obj) = obj else {
+                return Ok(Vec::new());
+            };
+            let mut out = Vec::new();
+            for item in obj.try_iter()? {
+                let item = item?;
+                let bound = item
+                    .cast::<PyExpr>()
+                    .map_err(|_| value("compile_batch() symbol lists must contain Expr objects"))?;
+                let expr = bound.get();
+                if !Arc::ptr_eq(expr.state(), &self.state) {
+                    return Err(value("compile_batch() symbols must belong to this context"));
+                }
+                let arena = self.state.read()?;
+                out.push(crate::expr::expr_symbol(&arena, expr.id())?);
+            }
+            Ok(out)
+        };
+        let var_syms = collect_symbols(vars)?;
+        let param_syms = collect_symbols(params)?;
+        let (compiled, _stats) = {
+            let arena = self.state.read()?;
+            zym_circuit::compile_batch(
+                &arena,
+                &expr_ids,
+                &var_syms,
+                &param_syms,
+                zym_jit::CompileOptions::default(),
+            )
+        };
+        let out = pyo3::types::PyList::empty(py);
+        for result in compiled {
+            let expr = result.map_err(crate::error::from_jit)?;
+            let wrapped = crate::compiled::CompiledProgram::new(expr.program().clone());
+            out.append(Bound::new(py, wrapped)?)?;
+        }
+        Ok(out.into_any().unbind())
+    }
+
     /// Solves a parametric (possibly nonlinear) system by triangular
     /// elimination; returns one list of `(var, value)` pairs per branch.
     fn solve_parametric(
@@ -387,6 +451,80 @@ impl Context {
                 row.append(pair)?;
             }
             out.append(row)?;
+        }
+        Ok(out.into_any().unbind())
+    }
+
+    /// DM-decomposed parametric solve with non-degeneracy conditions.
+    ///
+    /// Returns one ``(dict[Expr, Expr], non_degeneracy)`` tuple per branch.
+    fn solve_parametric_guarded(
+        &self,
+        py: Python<'_>,
+        eqs: &Bound<'_, PyAny>,
+        vars: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let eqs = crate::poly::collect_items(eqs)?;
+        let vars = crate::poly::collect_items(vars)?;
+        let mut eq_ids = Vec::with_capacity(eqs.len());
+        let mut var_syms = Vec::with_capacity(vars.len());
+        for eq in &eqs {
+            let bound = eq.cast::<PyExpr>()?;
+            let expr = bound.get();
+            if !Arc::ptr_eq(expr.state(), &self.state) {
+                return Err(value(
+                    "solve_parametric_guarded() equations must belong to this context",
+                ));
+            }
+            eq_ids.push(expr.id());
+        }
+        for var in &vars {
+            let bound = var.cast::<PyExpr>()?;
+            let expr = bound.get();
+            if !Arc::ptr_eq(expr.state(), &self.state) {
+                return Err(value(
+                    "solve_parametric_guarded() variables must belong to this context",
+                ));
+            }
+            let arena = self.state.read()?;
+            var_syms.push(crate::expr::expr_symbol(&arena, expr.id())?);
+        }
+        let branches = {
+            let arena = self.state.read()?;
+            zym_rules::solve_system_parametric_guarded(&arena, &eq_ids, &var_syms).map_err(|e| {
+                match e {
+                    zym_rules::ParametricSolveError::CapacityExceeded => {
+                        value("parametric system exceeded the capacity budget")
+                    }
+                    zym_rules::ParametricSolveError::Unsupported => {
+                        value("parametric system is outside the supported DM router")
+                    }
+                }
+            })?
+        };
+        let out = pyo3::types::PyList::empty(py);
+        for branch in branches {
+            let dict = pyo3::types::PyDict::new(py);
+            for (var, value_id) in branch.assignments {
+                dict.set_item(
+                    Bound::new(py, PyExpr::new(Arc::clone(&self.state), var))?,
+                    Bound::new(py, PyExpr::new(Arc::clone(&self.state), value_id))?,
+                )?;
+            }
+            let guards: Vec<Py<PyAny>> = branch
+                .non_degeneracy
+                .into_iter()
+                .map(|id| {
+                    Bound::new(py, PyExpr::new(Arc::clone(&self.state), id))
+                        .map(|b| b.into_any().unbind())
+                })
+                .collect::<PyResult<_>>()?;
+            let guards = pyo3::types::PyList::new(py, guards)?;
+            let item = pyo3::types::PyTuple::new(
+                py,
+                [dict.into_any().unbind(), guards.into_any().unbind()],
+            )?;
+            out.append(item)?;
         }
         Ok(out.into_any().unbind())
     }

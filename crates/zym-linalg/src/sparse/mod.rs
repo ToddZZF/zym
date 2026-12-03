@@ -14,8 +14,8 @@ pub use etree::{
     SparseSolveScratch,
 };
 pub use mna_solver::{
-    solve_transfer_function, solve_transfer_function_with_report, MnaError, MnaReport, MnaSystem,
-    TransferFunction,
+    solve_transfer_function, solve_transfer_function_with_report, solve_with_plan,
+    solve_with_plan_cached, FourierPlan, MnaError, MnaPlan, MnaReport, MnaSystem, TransferFunction,
 };
 pub use ordering::{
     exact_min_degree_order, fill_for_order, markowitz_order, permutation_odd, Ordering,

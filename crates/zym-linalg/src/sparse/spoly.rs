@@ -178,6 +178,54 @@ impl SPoly {
             Some(v.num)
         }
     }
+
+    /// Exact Taylor shift `P(s + alpha)`.
+    ///
+    /// Coefficients are lifted to arbitrary-precision integers and the shift is
+    /// evaluated with Horner's rule over the symbolic `(t + alpha)` linear
+    /// factor, so the cost is `O(deg^2)` big-integer operations with no
+    /// binomial table. Returns `None` for non-integer coefficients or an
+    /// unreasonably large degree; callers treat that as "shift not available"
+    /// and fall back to a clean error instead of guessing.
+    pub fn taylor_shift(&self, alpha: i64, big: &BigArena) -> Option<Self> {
+        if self.terms.is_empty() || alpha == 0 {
+            return Some(self.clone());
+        }
+        let degree = self.degree()? as usize;
+        if degree > 4096 {
+            return None;
+        }
+        let mut dense: Vec<Integer> = vec![Integer::from(0u32); degree + 1];
+        for &(d, c) in &self.terms {
+            let v = c.to_bigval(big);
+            if v.den != 1 {
+                return None;
+            }
+            dense[d as usize] = v.num;
+        }
+        let a = Integer::from(alpha);
+        let mut res: Vec<Integer> = vec![Integer::from(0u32)];
+        for coeff in dense.iter().rev() {
+            // res = res * (t + alpha)
+            let mut next: Vec<Integer> = vec![Integer::from(0u32); res.len() + 1];
+            for (k, value) in res.iter().enumerate() {
+                next[k] += value * &a;
+                next[k + 1] += value;
+            }
+            next[0] += coeff;
+            while next.len() > 1 && next.last() == Some(&Integer::from(0u32)) {
+                next.pop();
+            }
+            res = next;
+        }
+        let terms = res
+            .into_iter()
+            .enumerate()
+            .filter(|(_, v)| *v != 0)
+            .map(|(d, v)| (d as u32, integer_to_coeff8(v, big)))
+            .collect();
+        Some(Self::from_terms(terms, big))
+    }
 }
 
 fn coeff_mod(c: Coeff8, p: u64, big: &BigArena) -> Option<u64> {

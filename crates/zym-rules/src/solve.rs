@@ -30,7 +30,7 @@ use zym_poly::Ordering;
 
 use crate::ac_matcher::{expr_eq, free_of};
 use crate::algebra::{cancel, expand, rat_normal};
-use crate::diff::{depends_on, diff, subs};
+use crate::diff::{depends_on, diff, free_symbols, subs};
 use crate::engine::{expr_rational, is_closed, simplify_fast};
 use crate::trig::trigsimp::simplify;
 
@@ -1140,6 +1140,37 @@ pub fn solve_system_parametric(
     eqs: &[ExprId],
     vars: &[SymbolId],
 ) -> Option<Vec<Vec<(SymbolId, ExprId)>>> {
+    match solve_system_parametric_guarded(arena, eqs, vars) {
+        Ok(branches) => Some(
+            branches
+                .into_iter()
+                .map(|branch| {
+                    branch
+                        .assignments
+                        .into_iter()
+                        .filter_map(|(var, value)| {
+                            if arena.op(var) == Op::Sym {
+                                Some((SymbolId(arena.node(var).payload), value))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect()
+                })
+                .collect(),
+        ),
+        // The DM router declines shapes it cannot certify (for example a
+        // symbolic 4x4 nonlinear core); the legacy triangular recursion still
+        // covers those cases exactly as before.
+        Err(_) => solve_system_parametric_legacy(arena, eqs, vars),
+    }
+}
+
+fn solve_system_parametric_legacy(
+    arena: &Arena,
+    eqs: &[ExprId],
+    vars: &[SymbolId],
+) -> Option<Vec<Vec<(SymbolId, ExprId)>>> {
     let mut equations: Vec<ExprId> = Vec::with_capacity(eqs.len());
     for &eq in eqs {
         let simplified = simplify(arena, eq);
@@ -1297,6 +1328,801 @@ fn solve_param_rec(
         return Some(Vec::new());
     }
     None
+}
+
+/// One solution branch of [`solve_system_parametric_guarded`].
+#[derive(Clone, Debug)]
+pub struct ParametricBranch {
+    /// `(variable, value)` assignments; every requested variable that the
+    /// decomposition could determine appears exactly once.
+    pub assignments: Vec<(ExprId, ExprId)>,
+    /// Denominators / leading coefficients assumed nonzero on this branch.
+    pub non_degeneracy: Vec<ExprId>,
+}
+
+/// Failure modes of the DM-based parametric solver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParametricSolveError {
+    /// A degree/term/branch/arena budget would be exceeded.
+    CapacityExceeded,
+    /// The system shape or algebraic structure is outside the supported
+    /// router (the caller may fall back to the legacy triangular solver).
+    Unsupported,
+}
+
+const MAX_DM_VARS: usize = 256;
+const MAX_DM_EQS: usize = 512;
+#[cfg(feature = "coupled")]
+const MAX_BLOCK_DEG: u64 = 32;
+#[cfg(feature = "coupled")]
+const MAX_BLOCK_TERMS: usize = 4096;
+const MAX_PARAM_BRANCHES: usize = 8;
+
+fn poly_is_constant(p: &MPoly) -> bool {
+    p.len() == 0 || (p.len() == 1 && p.exps_of(0).iter().all(|&e| e == 0))
+}
+
+#[cfg(feature = "coupled")]
+/// Gens are the block unknowns first, then every other symbol occurring in the
+/// equations (parameters and already-free variables).
+fn block_gens(arena: &Arena, exprs: &[ExprId], vars: &[SymbolId]) -> Vec<ExprId> {
+    let mut syms: Vec<SymbolId> = vars.to_vec();
+    for &e in exprs {
+        for s in free_symbols(arena, e) {
+            if !syms.contains(&s) {
+                syms.push(s);
+            }
+        }
+    }
+    syms.iter()
+        .map(|&s| arena.intern_sym(base_region(), s))
+        .collect()
+}
+
+#[cfg(feature = "coupled")]
+fn count_nodes(arena: &Arena, root: ExprId, cap: usize) -> usize {
+    let mut seen: hashbrown::HashSet<ExprId> = hashbrown::HashSet::new();
+    let mut stack = vec![root];
+    let mut count = 0usize;
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        count += 1;
+        if count > cap {
+            break;
+        }
+        stack.extend_from_slice(arena.children_of(id));
+    }
+    count
+}
+
+#[cfg(feature = "coupled")]
+/// Exact multivariate polynomials for a block, with every parameter kept as a
+/// coefficient variable.
+fn block_polys(
+    arena: &Arena,
+    exprs: &[ExprId],
+    vars: &[SymbolId],
+) -> Result<(Vec<MPoly>, Vec<ExprId>), ParametricSolveError> {
+    if exprs
+        .iter()
+        .any(|&e| count_nodes(arena, e, 20_000) > 20_000)
+    {
+        return Err(ParametricSolveError::CapacityExceeded);
+    }
+    let gens = block_gens(arena, exprs, vars);
+    let mut polys = Vec::with_capacity(exprs.len());
+    for &e in exprs {
+        let p = MPoly::from_dag(arena, e, &gens, Ordering::Lex)
+            .map_err(|_| ParametricSolveError::Unsupported)?;
+        if p.len() > MAX_BLOCK_TERMS {
+            return Err(ParametricSolveError::CapacityExceeded);
+        }
+        if p.max_per_var().iter().any(|&d| d > MAX_BLOCK_DEG) {
+            return Err(ParametricSolveError::CapacityExceeded);
+        }
+        polys.push(p);
+    }
+    Ok((polys, gens))
+}
+
+fn leading_coeff_in_var(p: &MPoly, var: usize) -> Option<MPoly> {
+    let degree = p.max_per_var_small().get(var).copied().unwrap_or(0);
+    if degree == 0 {
+        return None;
+    }
+    let mut exps = vec![0u64; p.ctx.nvars];
+    let mut out = MPoly::zero(&p.ctx);
+    for i in 0..p.len() {
+        p.ctx.unpack(p.exps_of(i), &mut exps);
+        if exps[var] == degree {
+            exps[var] = 0;
+            out.push_term(&p.ctx.pack(&exps), p.coeff_of(i));
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// Leading coefficient of `expr` as a polynomial in `var`, when it is
+/// non-constant in the remaining symbols. This is the condition a parametric
+/// univariate solve silently divides by.
+fn parametric_leading_guard(arena: &Arena, expr: ExprId, var: SymbolId) -> Option<ExprId> {
+    let mut syms = vec![var];
+    for s in free_symbols(arena, expr) {
+        if s != var && !syms.contains(&s) {
+            syms.push(s);
+        }
+    }
+    let gens: Vec<ExprId> = syms
+        .iter()
+        .map(|&s| arena.intern_sym(base_region(), s))
+        .collect();
+    let p = MPoly::from_dag(arena, expr, &gens, Ordering::Lex).ok()?;
+    let lc = leading_coeff_in_var(&p, 0)?;
+    if poly_is_constant(&lc) {
+        return None;
+    }
+    Some(lc.to_dag(arena, base_region(), &gens))
+}
+
+#[cfg(feature = "coupled")]
+/// Whether `expr` contains a `Fun`/`Ext` node (radicals, transcendental
+/// functions). The real-only expander cannot represent those safely.
+fn contains_fun_node(arena: &Arena, root: ExprId) -> bool {
+    let mut seen: hashbrown::HashSet<ExprId> = hashbrown::HashSet::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        if matches!(arena.op(id), Op::Fun | Op::Ext) {
+            return true;
+        }
+        stack.extend_from_slice(arena.children_of(id));
+    }
+    false
+}
+
+#[cfg(feature = "coupled")]
+/// Deterministic numerical fallback for residuals the symbolic rewriter cannot
+/// normalise (radical roots). Returns `None` when the sample cannot decide.
+fn numeric_residual_zero(arena: &Arena, expr: ExprId) -> Option<bool> {
+    let mut syms = free_symbols(arena, expr);
+    syms.sort_by_key(|s| arena.symbols.name(*s).to_string());
+    let pairs: Vec<(SymbolId, ExprId)> = syms
+        .iter()
+        .enumerate()
+        .map(|(i, &s)| (s, arena.int(base_region(), i as i64 + 2)))
+        .collect();
+    let value = subs(arena, expr, &pairs);
+    let v = zym_jit::eval_f64(arena, value).ok()?;
+    if !v.is_finite() {
+        return None;
+    }
+    Some(v.abs() <= 1e-7)
+}
+
+#[cfg(feature = "coupled")]
+/// Stronger residual check for candidate roots: simplify first, then expand
+/// and cancel. Candidate elimination routinely produces the same polynomial in
+/// a factored and an expanded form, which the plain simplify pass keeps apart.
+/// Radical residuals use a numeric sample: the real-only expander attaches no
+/// meaning to `sqrt(u)`, so a symbolic normal form may not exist.
+#[cfg(feature = "coupled")]
+fn exact_residual_zero(arena: &Arena, expr: ExprId) -> bool {
+    if param_is_zero(arena, expr, &[]) {
+        return true;
+    }
+    if contains_fun_node(arena, expr) {
+        return numeric_residual_zero(arena, expr).unwrap_or(true);
+    }
+    let Ok(expanded) =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| expand(arena, expr)))
+    else {
+        return numeric_residual_zero(arena, expr).unwrap_or(true);
+    };
+    if param_is_zero(arena, expanded, &[]) {
+        return true;
+    }
+    let Ok(cancelled) =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cancel(arena, expanded)))
+    else {
+        return numeric_residual_zero(arena, expr).unwrap_or(true);
+    };
+    if param_is_zero(arena, cancelled, &[]) {
+        return true;
+    }
+    numeric_residual_zero(arena, cancelled).unwrap_or(false)
+}
+
+fn push_guard(guards: &mut Vec<ExprId>, guard: ExprId) {
+    if !guards.contains(&guard) {
+        guards.push(guard);
+    }
+}
+
+/// Affine extraction over the block unknowns. Coefficients may depend on
+/// parameters and on variables solved by earlier blocks, never on another
+/// block unknown.
+fn block_affine(
+    arena: &Arena,
+    eqs: &[ExprId],
+    block_vars: &[SymbolId],
+) -> Option<(Vec<Vec<ExprId>>, Vec<ExprId>)> {
+    let zeros: Vec<(SymbolId, ExprId)> = block_vars.iter().map(|&v| (v, ExprId::ZERO)).collect();
+    let mut a = Vec::with_capacity(eqs.len());
+    let mut b = Vec::with_capacity(eqs.len());
+    for &eq in eqs {
+        let mut row = Vec::with_capacity(block_vars.len());
+        for &v in block_vars {
+            let derivative = diff(arena, eq, v);
+            let coeff = subs(arena, derivative, &zeros);
+            if block_vars.iter().any(|&s| depends_on(arena, coeff, s)) {
+                return None;
+            }
+            row.push(coeff);
+        }
+        let constant = subs(arena, eq, &zeros);
+        if block_vars.iter().any(|&s| depends_on(arena, constant, s)) {
+            return None;
+        }
+        // The derivative test alone accepts every *quadratic* whose linear
+        // coefficient is a parameter (`k*(v - Vth)^2` differentiates to a
+        // block-variable-free `2*k*Vth` at v = 0). Rebuilding the affine form
+        // and comparing against the original equation rejects those.
+        let mut rebuilt = vec![constant];
+        for (v, coeff) in block_vars.iter().zip(row.iter()) {
+            let var_expr = arena.intern_sym(base_region(), *v);
+            rebuilt.push(mk_mul(arena, &[*coeff, var_expr]));
+        }
+        if simplify(arena, mk_add(arena, &rebuilt)) != eq {
+            return None;
+        }
+        a.push(row);
+        b.push(mk_neg(arena, constant));
+    }
+    Some((a, b))
+}
+
+#[cfg(feature = "linalg")]
+fn solve_affine_block(
+    arena: &Arena,
+    a: &[Vec<ExprId>],
+    b: &[ExprId],
+) -> Result<Option<(Vec<ExprId>, Vec<ExprId>)>, ParametricSolveError> {
+    let n = a.len();
+    let mut entries = Vec::with_capacity(n * n);
+    for row in a {
+        if row.len() != n {
+            return Err(ParametricSolveError::Unsupported);
+        }
+        entries.extend_from_slice(row);
+    }
+    let matrix = zym_linalg::SymMatrix::new(n, n, entries);
+    match matrix.solve_guarded(arena, b) {
+        Ok(Some(result)) => Ok(Some((result.solution, result.non_degeneracy))),
+        Ok(None) => Ok(None),
+        Err(zym_linalg::LinalgError::CapacityExceeded) => {
+            Err(ParametricSolveError::CapacityExceeded)
+        }
+        Err(zym_linalg::LinalgError::Unsupported) => Err(ParametricSolveError::Unsupported),
+    }
+}
+
+#[cfg(not(feature = "linalg"))]
+fn solve_affine_block(
+    arena: &Arena,
+    a: &[Vec<ExprId>],
+    b: &[ExprId],
+) -> Result<Option<(Vec<ExprId>, Vec<ExprId>)>, ParametricSolveError> {
+    let n = a.len();
+    if n > 3 {
+        return Err(ParametricSolveError::Unsupported);
+    }
+    let det = det_expr(arena, a);
+    if det == ExprId::ZERO {
+        return Ok(None);
+    }
+    let mut out = Vec::with_capacity(n);
+    for col in 0..n {
+        let mut m = a.to_vec();
+        for (i, row) in m.iter_mut().enumerate() {
+            row[col] = b[i];
+        }
+        out.push(mk_div(arena, det_expr(arena, &m), det));
+    }
+    let guards = if depends_on_any_symbol(arena, det) {
+        vec![det]
+    } else {
+        Vec::new()
+    };
+    Ok(Some((out, guards)))
+}
+
+#[cfg(not(feature = "linalg"))]
+fn depends_on_any_symbol(arena: &Arena, e: ExprId) -> bool {
+    !free_symbols(arena, e).is_empty()
+}
+
+#[cfg(feature = "coupled")]
+/// Solves an even (biquadratic) univariate polynomial by substituting
+/// `u = x^2`. This is the common shape produced by symmetric two-variable
+/// eliminations such as the circle/hyperbola system.
+fn solve_biquadratic(
+    arena: &Arena,
+    r: &MPoly,
+    kept: usize,
+    gens: &[ExprId],
+) -> Option<(Vec<ExprId>, Vec<ExprId>)> {
+    let mut exps = vec![0u64; r.ctx.nvars];
+    let mut max_exp = 0u64;
+    for i in 0..r.len() {
+        r.ctx.unpack(r.exps_of(i), &mut exps);
+        if exps[kept] % 2 != 0 {
+            return None;
+        }
+        max_exp = max_exp.max(exps[kept]);
+    }
+    if max_exp < 4 || max_exp / 2 > MAX_BLOCK_DEG {
+        return None;
+    }
+    let mut counter = 0usize;
+    let u_sym = loop {
+        let name = format!("__zym_biquad_u{counter}");
+        counter += 1;
+        if arena.symbols.lookup(&name).is_none() {
+            break arena.symbol(&name);
+        }
+    };
+    let u_expr = arena.intern_sym(base_region(), u_sym);
+    let mut reduced = MPoly::zero(&r.ctx);
+    for i in 0..r.len() {
+        r.ctx.unpack(r.exps_of(i), &mut exps);
+        exps[kept] /= 2;
+        reduced.push_term(&r.ctx.pack(&exps), r.coeff_of(i));
+    }
+    let mut u_gens = gens.to_vec();
+    u_gens[kept] = u_expr;
+    let reduced_expr = reduced.to_dag(arena, base_region(), &u_gens);
+    let u_roots = solve_expr(arena, reduced_expr, u_sym);
+    if u_roots.is_empty() {
+        return None;
+    }
+    let mut guards = Vec::new();
+    if let Some(lc) = leading_coeff_in_var(&reduced, kept) {
+        if !poly_is_constant(&lc) {
+            guards.push(lc.to_dag(arena, base_region(), &u_gens));
+        }
+    }
+    let mut roots = Vec::new();
+    for u in u_roots {
+        let positive = mk_fun(arena, FunKind::Sqrt, u);
+        push_unique(arena, &mut roots, positive);
+        push_unique(arena, &mut roots, mk_neg(arena, positive));
+        if roots.len() > MAX_PARAM_BRANCHES {
+            break;
+        }
+    }
+    Some((roots, guards))
+}
+
+#[cfg(feature = "coupled")]
+/// Solves two coupled polynomial equations `{f(x,y)=0, g(x,y)=0}` by exact
+/// resultant elimination. Returns `(x, y, guards)` triples.
+fn solve_two_var_block(
+    arena: &Arena,
+    f: ExprId,
+    g: ExprId,
+    x: SymbolId,
+    y: SymbolId,
+) -> Result<Vec<(ExprId, ExprId, Vec<ExprId>)>, ParametricSolveError> {
+    let (polys, gens) = block_polys(arena, &[f, g], &[x, y])?;
+    let (fp, gp) = (&polys[0], &polys[1]);
+    let exps_f = fp.max_per_var_small();
+    let exps_g = gp.max_per_var_small();
+    let (fx, fy) = (exps_f[0], exps_f[1]);
+    let (gx, gy) = (exps_g[0], exps_g[1]);
+    if fx.max(gx) == 0 || fy.max(gy) == 0 {
+        return Err(ParametricSolveError::Unsupported);
+    }
+    // Eliminate the variable of lower maximum degree; solve the other one
+    // first. `elim`/`kept` are generator indices 0/1.
+    let eliminate_x = fx.max(gx) <= fy.max(gy);
+    let elim = if eliminate_x { 0usize } else { 1usize };
+    let kept = elim ^ 1;
+    let (kept_sym, elim_sym) = if eliminate_x { (y, x) } else { (x, y) };
+
+    let mut guards = Vec::new();
+    for p in [fp, gp] {
+        if let Some(lc) = leading_coeff_in_var(p, elim) {
+            if !poly_is_constant(&lc) {
+                push_guard(&mut guards, lc.to_dag(arena, base_region(), &gens));
+            }
+        }
+    }
+    let r = zym_poly::resultant(fp, gp, elim, arena);
+    if r.is_empty() {
+        return Err(ParametricSolveError::Unsupported);
+    }
+    if r.len() > MAX_BLOCK_TERMS || r.max_per_var().iter().any(|&d| d > MAX_BLOCK_DEG) {
+        return Err(ParametricSolveError::CapacityExceeded);
+    }
+    let r_expr = r.to_dag(arena, base_region(), &gens);
+    let mut kept_roots = solve_expr(arena, r_expr, kept_sym);
+    if kept_roots.is_empty() {
+        if let Some((roots, mut biquadratic_guards)) = solve_biquadratic(arena, &r, kept, &gens) {
+            kept_roots = roots;
+            for g in biquadratic_guards.drain(..) {
+                push_guard(&mut guards, g);
+            }
+        }
+    }
+    if kept_roots.is_empty() {
+        return Ok(Vec::new());
+    }
+    if kept_roots.len() > MAX_PARAM_BRANCHES {
+        return Err(ParametricSolveError::CapacityExceeded);
+    }
+    let mut out = Vec::new();
+    for root in kept_roots {
+        let f_sub = simplify(arena, subs(arena, f, &[(kept_sym, root)]));
+        let g_sub = simplify(arena, subs(arena, g, &[(kept_sym, root)]));
+        // Solve the lower-degree equation in the eliminated variable, then
+        // certify the candidate against both equations.
+        // Elimination degrees are known from the original polynomials: a
+        // substitution of the *other* variable cannot change the degree in the
+        // eliminated one. (Recomputing it from the substituted expression would
+        // fail whenever the kept root is a radical, because `MPoly` has no
+        // `Fun` coefficients.)
+        let (deg_f, deg_g) = (exps_f[elim], exps_g[elim]);
+        let first = match (deg_f, deg_g) {
+            (0, 0) => continue,
+            (0, _) => g_sub,
+            (_, 0) => f_sub,
+            _ if deg_f <= deg_g => f_sub,
+            _ => g_sub,
+        };
+        let mut branch_guards = guards.clone();
+        if let Some(lc) = parametric_leading_guard(arena, first, elim_sym) {
+            push_guard(&mut branch_guards, lc);
+        }
+        let other_roots = solve_expr(arena, first, elim_sym);
+        if other_roots.len() > MAX_PARAM_BRANCHES {
+            return Err(ParametricSolveError::CapacityExceeded);
+        }
+        for other in other_roots {
+            let fx = subs(arena, f, &[(kept_sym, root), (elim_sym, other)]);
+            let gx = subs(arena, g, &[(kept_sym, root), (elim_sym, other)]);
+            let ok_f = exact_residual_zero(arena, fx);
+            let ok_g = exact_residual_zero(arena, gx);
+            if !ok_f || !ok_g {
+                continue;
+            }
+            let (xr, yr) = if eliminate_x {
+                (other, root)
+            } else {
+                (root, other)
+            };
+            out.push((xr, yr, branch_guards.clone()));
+            if out.len() >= MAX_PARAM_BRANCHES {
+                return Ok(out);
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "coupled")]
+/// Three-variable blocks: sequential resultant elimination down to a 2-variable
+/// system, then back-substitute the eliminated variable.
+fn solve_three_var_block(
+    arena: &Arena,
+    eqs: &[ExprId],
+    vars: &[SymbolId],
+) -> Result<Vec<([ExprId; 3], Vec<ExprId>)>, ParametricSolveError> {
+    if eqs.len() != 3 || vars.len() != 3 {
+        return Err(ParametricSolveError::Unsupported);
+    }
+    let (polys, gens) = block_polys(arena, eqs, vars)?;
+    for elim in 0..3usize {
+        let max_deg = polys
+            .iter()
+            .map(|p| p.max_per_var_small()[elim])
+            .max()
+            .unwrap_or(0);
+        if max_deg == 0 || max_deg > 3 {
+            continue;
+        }
+        let r01 = zym_poly::resultant(&polys[0], &polys[1], elim, arena);
+        let r02 = zym_poly::resultant(&polys[0], &polys[2], elim, arena);
+        if r01.is_empty() || r02.is_empty() {
+            continue;
+        }
+        if r01.len() > MAX_BLOCK_TERMS || r02.len() > MAX_BLOCK_TERMS {
+            return Err(ParametricSolveError::CapacityExceeded);
+        }
+        let r01_expr = r01.to_dag(arena, base_region(), &gens);
+        let r02_expr = r02.to_dag(arena, base_region(), &gens);
+        // Keep the original order of the two remaining variables so the
+        // recursion reports them in a predictable order.
+        let rest: Vec<usize> = (0..3).filter(|&i| i != elim).collect();
+        let (a_var, b_var) = (vars[rest[0]], vars[rest[1]]);
+        let pairs = solve_two_var_block(arena, r01_expr, r02_expr, a_var, b_var)?;
+        let mut out = Vec::new();
+        for (a_val, b_val, guards) in pairs {
+            let substituted = simplify(
+                arena,
+                subs(arena, eqs[0], &[(a_var, a_val), (b_var, b_val)]),
+            );
+            let mut branch_guards = guards;
+            if let Some(lc) = parametric_leading_guard(arena, substituted, vars[elim]) {
+                push_guard(&mut branch_guards, lc);
+            }
+            let roots = solve_expr(arena, substituted, vars[elim]);
+            for root in roots {
+                let mut values = [ExprId::ZERO; 3];
+                values[rest[0]] = a_val;
+                values[rest[1]] = b_val;
+                values[elim] = root;
+                let ok = (0..3).all(|i| {
+                    let residual = subs(
+                        arena,
+                        eqs[i],
+                        &[
+                            (vars[0], values[0]),
+                            (vars[1], values[1]),
+                            (vars[2], values[2]),
+                        ],
+                    );
+                    exact_residual_zero(arena, residual)
+                });
+                if ok {
+                    out.push((values, branch_guards.clone()));
+                    if out.len() >= MAX_PARAM_BRANCHES {
+                        return Ok(out);
+                    }
+                }
+            }
+        }
+        if !out.is_empty() {
+            return Ok(out);
+        }
+    }
+    Err(ParametricSolveError::Unsupported)
+}
+
+/// DM-decomposed parametric solver with non-degeneracy tracking.
+///
+/// The system is split into fine Dulmage–Mendelsohn blocks, solved front to
+/// back, and every branch that survives the over-constrained consistency check
+/// is returned with the denominators/leading coefficients assumed nonzero.
+pub fn solve_system_parametric_guarded(
+    arena: &Arena,
+    eqs: &[ExprId],
+    vars: &[SymbolId],
+) -> Result<Vec<ParametricBranch>, ParametricSolveError> {
+    if !arena.has_headroom(256) {
+        return Err(ParametricSolveError::CapacityExceeded);
+    }
+    if vars.len() > MAX_DM_VARS || eqs.len() > MAX_DM_EQS {
+        return Err(ParametricSolveError::CapacityExceeded);
+    }
+    let mut equations: Vec<ExprId> = Vec::with_capacity(eqs.len());
+    for &eq in eqs {
+        let simplified = simplify(arena, eq);
+        if simplified != ExprId::ZERO {
+            equations.push(simplified);
+        }
+    }
+    if vars.is_empty() {
+        return if equations.is_empty() {
+            Ok(vec![ParametricBranch {
+                assignments: Vec::new(),
+                non_degeneracy: Vec::new(),
+            }])
+        } else {
+            Ok(Vec::new())
+        };
+    }
+    // Equations independent of every requested variable must vanish.
+    for &eq in &equations {
+        if free_of_all(arena, eq, vars) {
+            return Ok(Vec::new());
+        }
+    }
+    let incidence: Vec<Vec<usize>> = equations
+        .iter()
+        .map(|&e| {
+            vars.iter()
+                .enumerate()
+                .filter(|(_, &s)| depends_on(arena, e, s))
+                .map(|(i, _)| i)
+                .collect()
+        })
+        .collect();
+    let dm = crate::dm::decompose(&incidence, vars.len());
+
+    let mut branches: Vec<(Vec<(SymbolId, ExprId)>, Vec<ExprId>)> = vec![(Vec::new(), Vec::new())];
+    for block in &dm.blocks {
+        if !arena.has_headroom(256) {
+            return Err(ParametricSolveError::CapacityExceeded);
+        }
+        let block_eqs: Vec<ExprId> = block.iter().map(|&pi| equations[dm.pairs[pi].0]).collect();
+        let block_vars: Vec<SymbolId> = block.iter().map(|&pi| vars[dm.pairs[pi].1]).collect();
+        let k = block_vars.len();
+        let mut next: Vec<(Vec<(SymbolId, ExprId)>, Vec<ExprId>)> = Vec::new();
+        for (assignment, guards) in branches.drain(..) {
+            let substituted: Vec<ExprId> = block_eqs
+                .iter()
+                .map(|&eq| simplify(arena, subs(arena, eq, &assignment)))
+                .collect();
+            if substituted.iter().all(|&e| e == ExprId::ZERO) {
+                next.push((assignment, guards));
+                continue;
+            }
+            let affine = block_affine(arena, &substituted, &block_vars);
+            if let Some((a, b)) = affine {
+                match solve_affine_block(arena, &a, &b)? {
+                    Some((solution, mut linear_guards)) => {
+                        let mut next_assignment = assignment;
+                        let mut next_guards = guards;
+                        for g in linear_guards.drain(..) {
+                            push_guard(&mut next_guards, g);
+                        }
+                        for (v, value) in block_vars.iter().zip(solution.into_iter()) {
+                            next_assignment.push((*v, value));
+                        }
+                        next.push((next_assignment, next_guards));
+                    }
+                    None => {
+                        // Singular affine block: fall through to the
+                        // nonlinear routers for small blocks, otherwise the
+                        // block is outside this router's support.
+                        if k > 3 {
+                            return Err(ParametricSolveError::Unsupported);
+                        }
+                        solve_nonlinear_block(
+                            arena,
+                            &substituted,
+                            &block_vars,
+                            assignment,
+                            guards,
+                            &mut next,
+                        )?;
+                    }
+                }
+            } else {
+                solve_nonlinear_block(
+                    arena,
+                    &substituted,
+                    &block_vars,
+                    assignment,
+                    guards,
+                    &mut next,
+                )?;
+            }
+            if next.len() > MAX_PARAM_BRANCHES {
+                return Err(ParametricSolveError::CapacityExceeded);
+            }
+        }
+        if next.is_empty() {
+            return Ok(Vec::new());
+        }
+        branches = next;
+    }
+
+    // Over-constrained equations: substitute every branch and discard the ones
+    // that do not vanish identically.
+    let mut out = Vec::new();
+    for (assignment, guards) in branches {
+        let consistent = dm
+            .over_eqs
+            .iter()
+            .all(|&ei| param_is_zero(arena, subs(arena, equations[ei], &assignment), &[]));
+        if !consistent {
+            continue;
+        }
+        let assignments = assignment
+            .iter()
+            .map(|&(sym, value)| (arena.intern_sym(base_region(), sym), value))
+            .collect();
+        out.push(ParametricBranch {
+            assignments,
+            non_degeneracy: guards,
+        });
+    }
+    Ok(out)
+}
+
+fn solve_nonlinear_block(
+    arena: &Arena,
+    eqs: &[ExprId],
+    block_vars: &[SymbolId],
+    assignment: Vec<(SymbolId, ExprId)>,
+    guards: Vec<ExprId>,
+    out: &mut Vec<(Vec<(SymbolId, ExprId)>, Vec<ExprId>)>,
+) -> Result<(), ParametricSolveError> {
+    match block_vars.len() {
+        1 => {
+            let var = block_vars[0];
+            let eq = eqs[0];
+            let mut branch_guards = guards;
+            if let Some(lc) = parametric_leading_guard(arena, eq, var) {
+                push_guard(&mut branch_guards, lc);
+            }
+            let roots = solve_expr(arena, eq, var);
+            if roots.len() > MAX_PARAM_BRANCHES {
+                return Err(ParametricSolveError::CapacityExceeded);
+            }
+            for root in roots {
+                let mut next_assignment = assignment.clone();
+                next_assignment.push((var, root));
+                out.push((next_assignment, branch_guards.clone()));
+                if out.len() > MAX_PARAM_BRANCHES {
+                    return Err(ParametricSolveError::CapacityExceeded);
+                }
+            }
+            Ok(())
+        }
+        2 => {
+            #[cfg(not(feature = "coupled"))]
+            {
+                let _ = (eqs, block_vars);
+                return Err(ParametricSolveError::Unsupported);
+            }
+            #[cfg(feature = "coupled")]
+            {
+                let solutions =
+                    solve_two_var_block(arena, eqs[0], eqs[1], block_vars[0], block_vars[1])?;
+                for (x, y, mut block_guards) in solutions {
+                    let mut next_assignment = assignment.clone();
+                    next_assignment.push((block_vars[0], x));
+                    next_assignment.push((block_vars[1], y));
+                    let mut next_guards = guards.clone();
+                    for g in block_guards.drain(..) {
+                        push_guard(&mut next_guards, g);
+                    }
+                    out.push((next_assignment, next_guards));
+                    if out.len() > MAX_PARAM_BRANCHES {
+                        return Err(ParametricSolveError::CapacityExceeded);
+                    }
+                }
+                Ok(())
+            }
+        }
+        3 => {
+            #[cfg(not(feature = "coupled"))]
+            {
+                let _ = (eqs, block_vars);
+                return Err(ParametricSolveError::Unsupported);
+            }
+            #[cfg(feature = "coupled")]
+            {
+                let solutions = solve_three_var_block(arena, eqs, block_vars)?;
+                for (values, mut block_guards) in solutions {
+                    let mut next_assignment = assignment.clone();
+                    for (i, &v) in block_vars.iter().enumerate() {
+                        next_assignment.push((v, values[i]));
+                    }
+                    let mut next_guards = guards.clone();
+                    for g in block_guards.drain(..) {
+                        push_guard(&mut next_guards, g);
+                    }
+                    out.push((next_assignment, next_guards));
+                    if out.len() > MAX_PARAM_BRANCHES {
+                        return Err(ParametricSolveError::CapacityExceeded);
+                    }
+                }
+                Ok(())
+            }
+        }
+        _ => Err(ParametricSolveError::CapacityExceeded),
+    }
 }
 
 #[cfg(test)]
