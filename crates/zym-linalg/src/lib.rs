@@ -27,12 +27,14 @@ pub use modular_sparse::{sparse_echelon_mod, SparseEchelonRow};
 pub use sparse::{
     compile_sparse_lu, compile_with_ordering, exact_min_degree_order, fill_for_order,
     markowitz_order, permutation_odd, solve_transfer_function, solve_transfer_function_with_report,
-    Coeff8Csr, CsrMatrix, ExprIdCsr, MnaError, MnaReport, MnaSystem, Ordering, SPoly, SPolyCsr,
-    SparseElimOp, SparseLuPlan, SparseSolveMod, SparseSolveScratch, TransferFunction,
+    solve_with_plan, solve_with_plan_cached, Coeff8Csr, CsrMatrix, ExprIdCsr, FourierPlan,
+    MnaError, MnaPlan, MnaReport, MnaSystem, Ordering, SPoly, SPolyCsr, SparseElimOp, SparseLuPlan,
+    SparseSolveMod, SparseSolveScratch, TransferFunction,
 };
 pub use symbolic::{
     charpoly, charpoly_coeffs, det as sym_det, gauss_jordan_solve as sym_gauss_jordan_solve,
     gauss_jordan_solve_matrix as sym_gauss_jordan_solve_matrix, inv as sym_inv,
     is_zero_rational_expr, nullspace, rational_function_signature, rref as sym_rref,
-    simplify_rational_expr, solve as sym_solve, GaussJordanError, GaussJordanSolution, SymMatrix,
+    simplify_rational_expr, solve as sym_solve, BranchConfig, BranchOutcome, GaussJordanError,
+    GaussJordanSolution, GuardedSolveResult, LinalgError, SolveBranch, SymMatrix,
 };

@@ -386,6 +386,78 @@ impl ZymContext {
         Ok(ZymExpr::new(Arc::clone(&self.state), id))
     }
 
+    /// DM-decomposed parametric solve with non-degeneracy conditions.
+    ///
+    /// Returns one `[assignments, nonDegeneracy]` pair per branch, where
+    /// `assignments` is an array of `[variable, value]` expression pairs.
+    /// Available in the `circuit-lite` bundle: it never touches
+    /// `zym-groebner` or `zym-calculus`.
+    #[wasm_bindgen(js_name = solveParametricGuarded)]
+    pub fn solve_parametric_guarded(
+        &self,
+        eqs: &js_sys::Array,
+        vars: &js_sys::Array,
+    ) -> Result<JsValue> {
+        let (eq_ids, var_syms) =
+            {
+                let arena = self.state.read()?;
+                let mut eq_ids = Vec::with_capacity(eqs.length() as usize);
+                for item in eqs.iter() {
+                    eq_ids.push(crate::expr::coerce(
+                        &arena,
+                        &self.state,
+                        &item,
+                        "solveParametricGuarded() equation",
+                    )?);
+                }
+                let mut var_syms = Vec::with_capacity(vars.length() as usize);
+                for item in vars.iter() {
+                    let id = crate::expr::coerce(
+                        &arena,
+                        &self.state,
+                        &item,
+                        "solveParametricGuarded() variable",
+                    )?;
+                    var_syms.push(crate::expr::expr_symbol(&arena, id).map_err(|_| {
+                        invalid("solveParametricGuarded() variables must be symbols")
+                    })?);
+                }
+                (eq_ids, var_syms)
+            };
+        let branches = {
+            let arena = self.state.read()?;
+            zym_rules::solve_system_parametric_guarded(&arena, &eq_ids, &var_syms).map_err(|e| {
+                match e {
+                    zym_rules::ParametricSolveError::CapacityExceeded => {
+                        invalid("parametric system exceeded the capacity budget")
+                    }
+                    zym_rules::ParametricSolveError::Unsupported => {
+                        invalid("parametric system is outside the supported DM router")
+                    }
+                }
+            })?
+        };
+        let out = js_sys::Array::new();
+        for branch in branches {
+            let assignments = js_sys::Array::new();
+            for (var, value) in branch.assignments {
+                let pair = js_sys::Array::new();
+                pair.push(&ZymExpr::new(Arc::clone(&self.state), var).into());
+                pair.push(&ZymExpr::new(Arc::clone(&self.state), value).into());
+                assignments.push(&pair);
+            }
+            let guards = js_sys::Array::new();
+            for guard in branch.non_degeneracy {
+                guards.push(&ZymExpr::new(Arc::clone(&self.state), guard).into());
+            }
+            let tuple = js_sys::Array::new();
+            tuple.push(&assignments);
+            tuple.push(&guards);
+            out.push(&tuple);
+        }
+        Ok(out.into())
+    }
+
     /// Wraps a context-local raw expression id produced by `ZymExpr.rawId()`.
     ///
     /// The id is validated against this context's base region before use, so a

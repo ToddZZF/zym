@@ -91,10 +91,12 @@ use std::sync::OnceLock;
 pub use compiled::{
     CompiledProgram, ComplexSoaSweepSession, ComplexSweepSession, RealSweepSession, WgslPrecision,
 };
-pub use context::{AssumptionGuard, Context, ContextStats};
+pub use context::{AssumptionGuard, Context, ContextStats, ParametricBranch};
 pub use error::ZymError;
 pub use expr::Expr;
-pub use matrix::{IntMatrix, Matrix};
+pub use matrix::{BranchConfig, BranchOutcome, GuardedSolution, IntMatrix, Matrix, SolveBranch};
+/// Direct sparse circuit engine (netlists, three solver tiers, batch primitives).
+pub use zym_circuit as circuit;
 
 /// Exact arbitrary-precision integer used by [`IntMatrix`].
 pub use malachite_nz::integer::Integer as BigInt;

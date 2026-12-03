@@ -341,6 +341,7 @@ for (let i = 0; i < 7; i++) {
   times.push(performance.now() - t0);
 }
 const ms = median(times);
+console.log(`Micro-JIT 100k×3 SoA sweep: ${ms.toFixed(4)} ms`);
 check(ms < 0.75, `100k×3 JIT sweep ${ms.toFixed(4)} ms < 0.75 ms`);
 sess.close();
 

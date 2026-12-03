@@ -15,6 +15,7 @@ pub mod complex;
 pub mod cost;
 pub mod diff;
 pub mod discr_net;
+pub mod dm;
 pub mod engine;
 pub mod fingerprint;
 pub mod refine;
@@ -43,6 +44,7 @@ pub use complex::{arg_expr, as_real_imag, conjugate_expr, im_expr, re_expr};
 pub use cost::{best_cost, best_measure, CostKey, Measure, MeasureMode};
 pub use diff::{depends_on, diff, diff_in, free_symbols, jacobian, subs};
 pub use discr_net::{DiscriminationNet, Head, NodeKinds, RuleGate};
+pub use dm::{decompose as dm_decompose, maximum_matching, DmDecomposition};
 pub use engine::{
     engine_rule_db, fold_ground_exact, ground_table, is_closed, monotonic_trs, rebuild_node,
     simplify_fast, simplify_fast_batch, simplify_fast_batch_with_config, simplify_fast_with_config,
@@ -66,7 +68,8 @@ pub use skeleton::{
 };
 pub use solve::{
     free_of_all, invert, solve_expr, solve_inequality, solve_linear_system,
-    solve_system_parametric, solve_triangular_system,
+    solve_system_parametric, solve_system_parametric_guarded, solve_triangular_system,
+    ParametricBranch, ParametricSolveError,
 };
 pub use trig::fu::{fu, fu_with, FuDb, FuRuleIds};
 pub use trig::trigsimp::{

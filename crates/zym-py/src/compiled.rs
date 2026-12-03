@@ -220,6 +220,123 @@ impl Binding {
             }
         }
     }
+
+    /// Runs `n_corners` blocks of `n_freq` points with a per-corner parameter
+    /// vector, reusing the same bound spans and kernel.
+    fn eval_param_grid(
+        &self,
+        program: &FlatProgram,
+        param_grid: &[f64],
+        n_corners: usize,
+        n_freq: usize,
+    ) -> Result<(), zym_jit::JitError> {
+        if n_corners.checked_mul(n_freq) != Some(self.n) {
+            return Err(zym_jit::JitError::ColumnLength {
+                column: 0,
+                expected: n_freq,
+                got: self.n,
+            });
+        }
+        let n_params = program.n_params();
+        if param_grid.len() != n_corners * n_params {
+            return Err(zym_jit::JitError::ParamMismatch {
+                expected: n_corners * n_params,
+                got: param_grid.len(),
+            });
+        }
+        let item = match self.kind {
+            Kind::ComplexAos => 16,
+            Kind::Real | Kind::ComplexSoa => 8,
+        };
+        let stride = n_freq * item;
+        for corner in 0..n_corners {
+            let offset = corner * stride;
+            let shift = |spans: &SmallVec<[Span; INLINE_COLS]>| {
+                spans
+                    .iter()
+                    .map(|s| Span {
+                        ptr: unsafe { s.ptr.add(offset) },
+                        byte_len: stride,
+                    })
+                    .collect::<SmallVec<[Span; INLINE_COLS]>>()
+            };
+            let sub = Binding {
+                kind: self.kind,
+                n: n_freq,
+                vars: shift(&self.vars),
+                vars_im: shift(&self.vars_im),
+                outs: shift(&self.outs),
+                outs_im: shift(&self.outs_im),
+            };
+            let params = &param_grid[corner * n_params..(corner + 1) * n_params];
+            sub.eval(program, params, None)?;
+        }
+        Ok(())
+    }
+    /// Grid variant where the vector input planes hold one shared
+    /// `n_freq`-point block and only the output planes are corner-major.
+    fn eval_param_grid_shared_vars(
+        &self,
+        program: &FlatProgram,
+        param_grid: &[f64],
+        n_corners: usize,
+        n_freq: usize,
+    ) -> Result<(), zym_jit::JitError> {
+        if n_corners.checked_mul(n_freq) != Some(self.n) {
+            return Err(zym_jit::JitError::ColumnLength {
+                column: 0,
+                expected: n_freq,
+                got: self.n,
+            });
+        }
+        let n_params = program.n_params();
+        if param_grid.len() != n_corners * n_params {
+            return Err(zym_jit::JitError::ParamMismatch {
+                expected: n_corners * n_params,
+                got: param_grid.len(),
+            });
+        }
+        let stride = n_freq * 8;
+        let vars: SmallVec<[Span; INLINE_COLS]> = self
+            .vars
+            .iter()
+            .map(|s| Span {
+                ptr: s.ptr,
+                byte_len: stride,
+            })
+            .collect();
+        let vars_im: SmallVec<[Span; INLINE_COLS]> = self
+            .vars_im
+            .iter()
+            .map(|s| Span {
+                ptr: s.ptr,
+                byte_len: stride,
+            })
+            .collect();
+        for corner in 0..n_corners {
+            let offset = corner * stride;
+            let shift = |spans: &SmallVec<[Span; INLINE_COLS]>| {
+                spans
+                    .iter()
+                    .map(|s| Span {
+                        ptr: unsafe { s.ptr.add(offset) },
+                        byte_len: stride,
+                    })
+                    .collect::<SmallVec<[Span; INLINE_COLS]>>()
+            };
+            let sub = Binding {
+                kind: self.kind,
+                n: n_freq,
+                vars: vars.clone(),
+                vars_im: vars_im.clone(),
+                outs: shift(&self.outs),
+                outs_im: shift(&self.outs_im),
+            };
+            let params = &param_grid[corner * n_params..(corner + 1) * n_params];
+            sub.eval(program, params, None)?;
+        }
+        Ok(())
+    }
 }
 
 // ----------------------------------------------------------------------
@@ -274,6 +391,19 @@ fn collect_buffers(
         exports.push(item.unbind());
     }
     Ok((views, exports))
+}
+
+/// Collects a flat `f64` list (list, tuple or iterable of numbers).
+fn collect_f64_list(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<Vec<f64>> {
+    let mut out = Vec::new();
+    for item in obj.try_iter()? {
+        out.push(
+            item?
+                .extract::<f64>()
+                .map_err(|_| type_err(format!("{what} must contain floats")))?,
+        );
+    }
+    Ok(out)
 }
 
 /// Materializes a possibly-iterable argument exactly once into a stable list.
@@ -548,6 +678,69 @@ impl CompiledProgram {
         Ok((pinned, bound))
     }
 
+    /// Validates a grid call where vars are one shared block and outputs are
+    /// `n_corners` blocks.
+    fn prepare_grid(
+        &self,
+        kind: Kind,
+        n_corners: usize,
+        vars: Option<&Bound<'_, PyAny>>,
+        vars_im: Option<&Bound<'_, PyAny>>,
+        outs: &Bound<'_, PyAny>,
+        outs_im: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<(SmallVec<[PyUntypedBuffer; INLINE_COLS]>, Binding, usize)> {
+        let (in_bufs, in_exports) = collect_buffers(vars, self.program.n_vars(), "input")?;
+        let (in_im_bufs, in_im_exports) =
+            collect_buffers(vars_im, self.program.n_vars(), "imaginary input")?;
+        let (out_bufs, out_exports) =
+            collect_buffers(Some(outs), self.program.n_outputs(), "output")?;
+        let (out_im_bufs, out_im_exports) =
+            collect_buffers(outs_im, self.program.n_outputs(), "imaginary output")?;
+        let in_planes = expand_inputs(&in_bufs, self.program.n_vars(), Elem::F64, "input")?;
+        let in_planes_im = expand_inputs(
+            &in_im_bufs,
+            self.program.n_vars(),
+            Elem::F64,
+            "imaginary input",
+        )?;
+        let n_freq = in_planes.first().map(|p| p.n).unwrap_or(0);
+        if in_planes.iter().any(|p| p.n != n_freq) || in_planes_im.iter().any(|p| p.n != n_freq) {
+            return Err(value("all input planes must have the same point count"));
+        }
+        let n_total = n_freq
+            .checked_mul(n_corners)
+            .ok_or_else(|| value("corner point count overflow"))?;
+        let out_planes = expand_outputs(&out_bufs, self.program.n_outputs(), Elem::F64, "output")?;
+        let out_planes_im = expand_outputs(
+            &out_im_bufs,
+            self.program.n_outputs(),
+            Elem::F64,
+            "imaginary output",
+        )?;
+        if out_planes.iter().any(|p| p.n != n_total) || out_planes_im.iter().any(|p| p.n != n_total)
+        {
+            return Err(value(format!(
+                "output planes must hold {n_total} points (n_corners * n_freq)"
+            )));
+        }
+        let _ = kind;
+        let bound = Binding {
+            kind: Kind::ComplexSoa,
+            n: n_total,
+            vars: in_planes.iter().map(|p| Span::new(*p)).collect(),
+            vars_im: in_planes_im.iter().map(|p| Span::new(*p)).collect(),
+            outs: out_planes.iter().map(|p| Span::new(*p)).collect(),
+            outs_im: out_planes_im.iter().map(|p| Span::new(*p)).collect(),
+        };
+        let mut pinned: SmallVec<[PyUntypedBuffer; INLINE_COLS]> = SmallVec::new();
+        pinned.extend(in_bufs);
+        pinned.extend(in_im_bufs);
+        pinned.extend(out_bufs);
+        pinned.extend(out_im_bufs);
+        drop((in_exports, in_im_exports, out_exports, out_im_exports));
+        Ok((pinned, bound, n_freq))
+    }
+
     /// Collects the exporter objects for a [`SweepSession`] and validates the
     /// initial binding.
     ///
@@ -759,6 +952,39 @@ impl CompiledProgram {
         py.detach(move || {
             bound
                 .eval(&program, &params, params_im.as_deref())
+                .map_err(from_jit)
+        })
+    }
+
+    /// One-call multi-corner complex SoA grid.
+    ///
+    /// `vars_re` / `vars_im` are the shared frequency columns; `param_grid`
+    /// is corner-major `n_corners * n_params`; each output buffer is
+    /// `n_corners * n_freq`.
+    #[pyo3(signature = (vars_re, vars_im, out_re, out_im, param_grid, n_corners))]
+    fn sweep_param_grid_into(
+        &self,
+        py: Python<'_>,
+        vars_re: &Bound<'_, PyAny>,
+        vars_im: &Bound<'_, PyAny>,
+        out_re: &Bound<'_, PyAny>,
+        out_im: &Bound<'_, PyAny>,
+        param_grid: &Bound<'_, PyAny>,
+        n_corners: usize,
+    ) -> PyResult<()> {
+        let params = collect_f64_list(param_grid, "param_grid")?;
+        let (_pinned, bound, n_freq) = self.prepare_grid(
+            Kind::ComplexSoa,
+            n_corners,
+            Some(vars_re),
+            Some(vars_im),
+            out_re,
+            Some(out_im),
+        )?;
+        let program = Arc::clone(&self.program);
+        py.detach(move || {
+            bound
+                .eval_param_grid_shared_vars(&program, &params, n_corners, n_freq)
                 .map_err(from_jit)
         })
     }
@@ -1011,6 +1237,38 @@ impl SweepSession {
         self.closed = true;
         self.exporters.clear();
         Ok(())
+    }
+
+    /// One-call multi-corner grid over the bound planes.
+    ///
+    /// The pinned points are `n_corners` blocks of `n_freq` points and
+    /// `param_grid` is corner-major `n_corners * n_params`.
+    #[pyo3(signature = (param_grid, n_corners, n_freq))]
+    fn run_param_grid(
+        &mut self,
+        py: Python<'_>,
+        param_grid: &Bound<'_, PyAny>,
+        n_corners: usize,
+        n_freq: usize,
+    ) -> PyResult<()> {
+        self.ensure_open()?;
+        let params = collect_f64_list(param_grid, "param_grid")?;
+        let (in_vars, in_vars_im, out_vars, out_vars_im) = self.exporters.acquire(py)?;
+        let bound = validate(
+            &self.program,
+            self.bound.kind,
+            &in_vars,
+            &in_vars_im,
+            &out_vars,
+            &out_vars_im,
+        )?;
+        self.bound = bound.clone();
+        let program = Arc::clone(&self.program);
+        py.detach(move || {
+            bound
+                .eval_param_grid(&program, &params, n_corners, n_freq)
+                .map_err(from_jit)
+        })
     }
 
     /// Re-evaluates the bound buffers with a new parameter vector.

@@ -287,6 +287,45 @@ impl ZymMatrix {
         self.solve_native(&rhs)
     }
 
+    /// Pivot-guarded solve.
+    ///
+    /// Returns `{ solution: ZymMatrix, nonDegeneracy: ZymExpr[] }`, or `null`
+    /// when the generic system is singular/inconsistent.
+    #[wasm_bindgen(js_name = solveGuarded)]
+    pub fn solve_guarded(&self, b: &js_sys::Array) -> Result<JsValue> {
+        let rhs: Vec<ExprId> = {
+            let arena = self.ctx.read()?;
+            let mut items = Vec::with_capacity(b.length() as usize);
+            for item in b.iter() {
+                items.push(coerce(&arena, &self.ctx, &item, "solveGuarded() rhs")?);
+            }
+            items
+        };
+        let result = {
+            let arena = self.ctx.read()?;
+            self.m
+                .solve_guarded(&arena, &rhs)
+                .map_err(|e| invalid(format!("solveGuarded failed: {e:?}")))?
+        };
+        let Some(guarded) = result else {
+            return Ok(JsValue::NULL);
+        };
+        let solution = ZymMatrix::from_matrix(
+            Arc::clone(&self.ctx),
+            SymMatrix::new(guarded.solution.len(), 1, guarded.solution),
+        );
+        let obj = js_sys::Object::new();
+        js_sys::Reflect::set(&obj, &JsValue::from_str("solution"), &solution.into())
+            .map_err(|_| crate::error::err("engine error: cannot build solveGuarded result"))?;
+        let guards = js_sys::Array::new();
+        for id in guarded.non_degeneracy {
+            guards.push(&ZymExpr::new(Arc::clone(&self.ctx), id).into());
+        }
+        js_sys::Reflect::set(&obj, &JsValue::from_str("nonDegeneracy"), &guards)
+            .map_err(|_| crate::error::err("engine error: cannot build solveGuarded result"))?;
+        Ok(obj.into())
+    }
+
     /// Matrix inverse.
     pub fn inv(&self) -> Result<ZymMatrix> {
         let inv = {

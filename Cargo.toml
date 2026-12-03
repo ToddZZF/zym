@@ -8,6 +8,7 @@ members = [
     "crates/zym-linalg",
     "crates/zym-jit",
     "crates/zym-rules",
+    "crates/zym-circuit",
     "crates/zym-calculus",
     "crates/zym-groebner",
     "crates/zym-syntax",
@@ -32,6 +33,7 @@ zym-poly = { path = "crates/zym-poly" }
 zym-gpu = { path = "crates/zym-gpu" }
 zym-factor = { path = "crates/zym-factor" }
 zym-linalg = { path = "crates/zym-linalg" }
+zym-circuit = { path = "crates/zym-circuit" }
 zym-jit = { path = "crates/zym-jit" }
 zym-rules = { path = "crates/zym-rules" }
 zym-calculus = { path = "crates/zym-calculus" }
@@ -153,6 +155,11 @@ harness = false
 [[bench]]
 name = "p6c_multi_eval"
 path = "benches/p6c_multi_eval.rs"
+harness = false
+
+[[bench]]
+name = "c2_circuit_scale"
+path = "benches/c2_circuit_scale.rs"
 harness = false
 
 [[bench]]

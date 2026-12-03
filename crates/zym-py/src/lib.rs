@@ -40,6 +40,7 @@ use pyo3::types::{PyAny, PyDict, PyList, PyTuple};
 use zym_core::{ExtKind, ExtNode, FunKind, RegionKind, RelOp};
 
 mod buffer_check;
+mod circuit;
 mod compiled;
 mod context;
 mod error;
@@ -612,6 +613,8 @@ fn _zym(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<compiled::SweepSession>()?;
     m.add_class::<matrix::PyMatrix>()?;
     m.add_class::<matrix::PyIntMatrix>()?;
+    m.add_class::<circuit::PyNetlist>()?;
+    m.add_class::<circuit::PyAcPlan>()?;
 
     m.add_function(wrap_pyfunction!(symbols, m)?)?;
     m.add_function(wrap_pyfunction!(parse, m)?)?;

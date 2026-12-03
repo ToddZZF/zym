@@ -28,9 +28,9 @@
 //! cache-stats API make reuse observable.
 
 use hashbrown::{HashMap, HashSet};
-use zym_core::{Arena, ExprId, Op, RegionKind};
+use zym_core::{Arena, ExprId, Op, RegionKind, SymbolId};
 
-use crate::ir::{coeff_to_f64, compile, CompileOptions, FlatProgram};
+use crate::ir::{coeff_to_f64, CompileOptions, Compiler, FlatProgram};
 use crate::norm::{const_info, mix, ordered_children};
 use crate::{CompiledExpr, JitError};
 
@@ -48,6 +48,7 @@ struct Key {
     structure: u64,
     shape: u64,
     n_inputs: u16,
+    n_params: u16,
     n_outputs: u16,
     flags: u8,
 }
@@ -124,18 +125,61 @@ impl SkeletonCache {
         outputs: &[ExprId],
         opts: CompileOptions,
     ) -> Result<CompiledExpr, JitError> {
+        self.compile_roles(arena, inputs, &[], outputs, opts)
+    }
+
+    /// Multi-role variant: `inputs` are per-point variables and `params` are
+    /// per-sweep scalar parameters. Both participate in the skeleton key, so
+    /// isomorphic `[H, ∂H/∂p]` programmes reuse one lowered template.
+    pub fn compile_multi(
+        &mut self,
+        arena: &Arena,
+        inputs: &[ExprId],
+        params: &[ExprId],
+        outputs: &[ExprId],
+        opts: CompileOptions,
+    ) -> Result<CompiledExpr, JitError> {
+        self.compile_roles(arena, inputs, params, outputs, opts)
+    }
+
+    fn compile_roles(
+        &mut self,
+        arena: &Arena,
+        inputs: &[ExprId],
+        params: &[ExprId],
+        outputs: &[ExprId],
+        opts: CompileOptions,
+    ) -> Result<CompiledExpr, JitError> {
         if opts.fp30_prime.is_some() || outputs.is_empty() {
             self.fallbacks += 1;
-            return CompiledExpr::compile(arena, inputs, outputs, opts);
+            return if params.is_empty() {
+                CompiledExpr::compile(arena, inputs, outputs, opts)
+            } else {
+                Ok(CompiledExpr::from_program_with_options(
+                    lower_multi(arena, inputs, params, outputs, opts)?,
+                    opts,
+                ))
+            };
         }
-        let Some(quick) = quick_plan(arena, inputs, outputs) else {
+        let mut leaves: Vec<ExprId> = Vec::with_capacity(inputs.len() + params.len());
+        leaves.extend_from_slice(inputs);
+        leaves.extend_from_slice(params);
+        let Some(quick) = quick_plan(arena, &leaves, outputs) else {
             self.fallbacks += 1;
-            return CompiledExpr::compile(arena, inputs, outputs, opts);
+            return if params.is_empty() {
+                CompiledExpr::compile(arena, inputs, outputs, opts)
+            } else {
+                Ok(CompiledExpr::from_program_with_options(
+                    lower_multi(arena, inputs, params, outputs, opts)?,
+                    opts,
+                ))
+            };
         };
         let key = Key {
             structure: quick.structure,
             shape: quick.shape,
             n_inputs: inputs.len().min(u16::MAX as usize) as u16,
+            n_params: params.len().min(u16::MAX as usize) as u16,
             n_outputs: outputs.len().min(u16::MAX as usize) as u16,
             flags: option_flags(opts),
         };
@@ -150,17 +194,19 @@ impl SkeletonCache {
                 return Ok(CompiledExpr::from_program_with_options(program, opts)
                     .with_skeleton_key(Some(key_id(&key))));
             }
-            // A key collision with a different patchable-constant count cannot
-            // be patched safely; fall through to a fresh compile.
         }
 
-        let Some(plan) = build_plan(arena, inputs, outputs) else {
+        let Some(plan) = build_plan(arena, &leaves, outputs) else {
             self.fallbacks += 1;
-            return CompiledExpr::compile(arena, inputs, outputs, opts);
+            return if params.is_empty() {
+                CompiledExpr::compile(arena, inputs, outputs, opts)
+            } else {
+                Ok(CompiledExpr::from_program_with_options(
+                    lower_multi(arena, inputs, params, outputs, opts)?,
+                    opts,
+                ))
+            };
         };
-        // The normalized traversal must be identical on both sides; a
-        // mismatch means a future ordering change diverged from the lowering
-        // order, so fall back to a plain compile instead of patching by index.
         if quick.values.len() != plan.values.len()
             || !quick
                 .values
@@ -169,22 +215,35 @@ impl SkeletonCache {
                 .all(|(a, b)| a.to_bits() == b.to_bits())
         {
             self.fallbacks += 1;
-            return CompiledExpr::compile(arena, inputs, outputs, opts);
+            return if params.is_empty() {
+                CompiledExpr::compile(arena, inputs, outputs, opts)
+            } else {
+                Ok(CompiledExpr::from_program_with_options(
+                    lower_multi(arena, inputs, params, outputs, opts)?,
+                    opts,
+                ))
+            };
         }
 
-        // Fresh skeleton lowering.
-        let flat = compile(
+        // Fresh skeleton lowering. The placeholder list is ordered
+        // vars-then-params, matching the leaf order used above.
+        let flat = lower_multi(
             arena,
-            &plan.input_placeholders,
+            &plan.input_placeholders[..inputs.len()],
+            &plan.input_placeholders[inputs.len()..],
             &plan.output_placeholders,
             opts,
         )?;
         let Some(patch_slots) = locate_sentinels(&flat, &plan.sentinels) else {
-            // Sentinel collision or unexpected lowering shape. The lowered
-            // template still holds sentinel literals, so it cannot be
-            // returned as-is: recompile the real expression without caching.
             self.fallbacks += 1;
-            return CompiledExpr::compile(arena, inputs, outputs, opts);
+            return if params.is_empty() {
+                CompiledExpr::compile(arena, inputs, outputs, opts)
+            } else {
+                Ok(CompiledExpr::from_program_with_options(
+                    lower_multi(arena, inputs, params, outputs, opts)?,
+                    opts,
+                ))
+            };
         };
 
         let mut program = flat.clone();
@@ -193,8 +252,6 @@ impl SkeletonCache {
         }
 
         if self.entries.len() >= self.max_entries {
-            // Bounded memory: a simple reset is predictable and keeps the
-            // cache lock-free of an LRU clock.
             self.entries.clear();
         }
         self.misses += 1;
@@ -208,6 +265,24 @@ impl SkeletonCache {
         Ok(CompiledExpr::from_program_with_options(program, opts)
             .with_skeleton_key(Some(key_id(&key))))
     }
+}
+
+fn lower_multi(
+    arena: &Arena,
+    inputs: &[ExprId],
+    params: &[ExprId],
+    outputs: &[ExprId],
+    opts: CompileOptions,
+) -> Result<FlatProgram, JitError> {
+    let vars: Vec<SymbolId> = inputs
+        .iter()
+        .map(|&e| SymbolId(arena.node(e).payload))
+        .collect();
+    let params: Vec<SymbolId> = params
+        .iter()
+        .map(|&e| SymbolId(arena.node(e).payload))
+        .collect();
+    Compiler::new(opts).compile_multi(arena, outputs, &vars, &params)
 }
 
 fn key_id(key: &Key) -> u64 {

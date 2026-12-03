@@ -216,6 +216,47 @@ impl CompiledProgram {
             .map_err(ZymError::from)
     }
 
+    // ------------------------------------------------------------------
+    // Multi-corner parameter grids
+    // ------------------------------------------------------------------
+
+    /// One-call multi-corner real sweep.
+    ///
+    /// `param_grid` is `n_corners * n_params`; every output plane is
+    /// `n_corners * n_freq` (corner-major). No per-corner wrapper calls.
+    pub fn sweep_param_grid_real_into(
+        &self,
+        vars: &[&[f64]],
+        param_grid: &[f64],
+        n_corners: usize,
+        outs: &mut [&mut [f64]],
+    ) -> Result<(), ZymError> {
+        zym_circuit::sweep_param_grid_real(self.program.as_ref(), vars, param_grid, n_corners, outs)
+            .map_err(ZymError::from)
+    }
+
+    /// One-call multi-corner complex SoA sweep.
+    pub fn sweep_param_grid_complex_soa_into(
+        &self,
+        vars_re: &[&[f64]],
+        vars_im: &[&[f64]],
+        param_grid: &[f64],
+        n_corners: usize,
+        outs_re: &mut [&mut [f64]],
+        outs_im: &mut [&mut [f64]],
+    ) -> Result<(), ZymError> {
+        zym_circuit::sweep_param_grid_complex_soa(
+            self.program.as_ref(),
+            vars_re,
+            vars_im,
+            param_grid,
+            n_corners,
+            outs_re,
+            outs_im,
+        )
+        .map_err(ZymError::from)
+    }
+
     /// Tier-0 single-point real evaluation.
     pub fn eval_scalar(&self, vars: &[f64], params: &[f64]) -> Result<Vec<f64>, ZymError> {
         let mut outs = vec![0.0f64; self.num_outputs()];
@@ -387,6 +428,51 @@ impl RealSweepSession {
         self.run()
     }
 
+    /// Multi-corner × multi-frequency grid on the pinned planes.
+    pub fn run_param_grid(
+        &mut self,
+        param_grid: &[f64],
+        n_corners: usize,
+        n_freq: usize,
+    ) -> Result<(), ZymError> {
+        if n_corners.checked_mul(n_freq) != Some(self.n_pts) {
+            return Err(ZymError::value(format!(
+                "run_param_grid() needs n_corners*n_freq == {} pinned points",
+                self.n_pts
+            )));
+        }
+        if param_grid.len() != n_corners * self.num_params() {
+            return Err(ZymError::value(format!(
+                "param_grid has {} values, expected {}",
+                param_grid.len(),
+                n_corners * self.num_params()
+            )));
+        }
+        let n = self.n_pts;
+        let n_params = self.num_params();
+        for corner in 0..n_corners {
+            let range = corner * n_freq..(corner + 1) * n_freq;
+            let vars: SmallVec<[&[f64]; INLINE_COLS]> = self
+                .vars
+                .chunks_exact(n)
+                .map(|plane| &plane[range.clone()])
+                .collect();
+            let mut outs: SmallVec<[&mut [f64]; INLINE_COLS]> = self
+                .outs
+                .chunks_exact_mut(n)
+                .map(|plane| &mut plane[range.clone()])
+                .collect();
+            let params = &param_grid[corner * n_params..(corner + 1) * n_params];
+            self.program
+                .eval_multi_real_into(&vars, params, &mut outs)?;
+        }
+        if n_corners > 0 {
+            let last = &param_grid[(n_corners - 1) * n_params..];
+            self.params.copy_from_slice(last);
+        }
+        Ok(())
+    }
+
     /// Re-evaluates with the parameters already stored.
     pub fn run(&mut self) -> Result<(), ZymError> {
         if self.n_pts == 0 {
@@ -467,6 +553,51 @@ impl ComplexSweepSession {
         check_params(self.num_params(), params.len())?;
         self.params.copy_from_slice(params);
         self.run()
+    }
+
+    /// Multi-corner × multi-frequency grid on the pinned planes.
+    pub fn run_param_grid(
+        &mut self,
+        param_grid: &[f64],
+        n_corners: usize,
+        n_freq: usize,
+    ) -> Result<(), ZymError> {
+        if n_corners.checked_mul(n_freq) != Some(self.n_pts) {
+            return Err(ZymError::value(format!(
+                "run_param_grid() needs n_corners*n_freq == {} pinned points",
+                self.n_pts
+            )));
+        }
+        if param_grid.len() != n_corners * self.num_params() {
+            return Err(ZymError::value(format!(
+                "param_grid has {} values, expected {}",
+                param_grid.len(),
+                n_corners * self.num_params()
+            )));
+        }
+        let n = self.n_pts;
+        let n_params = self.num_params();
+        for corner in 0..n_corners {
+            let range = corner * n_freq..(corner + 1) * n_freq;
+            let vars: SmallVec<[&[[f64; 2]]; INLINE_COLS]> = self
+                .vars
+                .chunks_exact(n)
+                .map(|plane| &plane[range.clone()])
+                .collect();
+            let mut outs: SmallVec<[&mut [[f64; 2]]; INLINE_COLS]> = self
+                .outs
+                .chunks_exact_mut(n)
+                .map(|plane| &mut plane[range.clone()])
+                .collect();
+            let params = &param_grid[corner * n_params..(corner + 1) * n_params];
+            self.program
+                .eval_multi_complex_aos_into(&vars, params, &mut outs)?;
+        }
+        if n_corners > 0 {
+            let last = &param_grid[(n_corners - 1) * n_params..];
+            self.params.copy_from_slice(last);
+        }
+        Ok(())
     }
 
     /// Re-evaluates with the parameters already stored.
@@ -579,6 +710,72 @@ impl ComplexSoaSweepSession {
         self.params_im.iter_mut().for_each(|v| *v = 0.0);
         self.complex_params = false;
         self.run()
+    }
+
+    /// Multi-corner × multi-frequency grid on the pinned planes.
+    ///
+    /// The pinned points are interpreted as `n_corners` blocks of `n_freq`
+    /// points; `param_grid` is `n_corners * n_params` (corner-major). Every
+    /// corner reuses the same kernel and pre-allocated output planes.
+    pub fn run_param_grid(
+        &mut self,
+        param_grid: &[f64],
+        n_corners: usize,
+        n_freq: usize,
+    ) -> Result<(), ZymError> {
+        if n_corners.checked_mul(n_freq) != Some(self.n_pts) {
+            return Err(ZymError::value(format!(
+                "run_param_grid() needs n_corners*n_freq == {} pinned points",
+                self.n_pts
+            )));
+        }
+        if param_grid.len() != n_corners * self.num_params() {
+            return Err(ZymError::value(format!(
+                "param_grid has {} values, expected {}",
+                param_grid.len(),
+                n_corners * self.num_params()
+            )));
+        }
+        let n = self.n_pts;
+        let n_params = self.num_params();
+        for corner in 0..n_corners {
+            let range = corner * n_freq..(corner + 1) * n_freq;
+            let vars_re: SmallVec<[&[f64]; INLINE_COLS]> = self
+                .vars_re
+                .chunks_exact(n)
+                .map(|plane| &plane[range.clone()])
+                .collect();
+            let vars_im: SmallVec<[&[f64]; INLINE_COLS]> = self
+                .vars_im
+                .chunks_exact(n)
+                .map(|plane| &plane[range.clone()])
+                .collect();
+            let mut outs_re: SmallVec<[&mut [f64]; INLINE_COLS]> = self
+                .outs_re
+                .chunks_exact_mut(n)
+                .map(|plane| &mut plane[range.clone()])
+                .collect();
+            let mut outs_im: SmallVec<[&mut [f64]; INLINE_COLS]> = self
+                .outs_im
+                .chunks_exact_mut(n)
+                .map(|plane| &mut plane[range.clone()])
+                .collect();
+            let params = &param_grid[corner * n_params..(corner + 1) * n_params];
+            self.program.eval_multi_complex_soa_real_params_into(
+                &vars_re,
+                &vars_im,
+                params,
+                &mut outs_re,
+                &mut outs_im,
+            )?;
+        }
+        if n_corners > 0 {
+            let last = &param_grid[(n_corners - 1) * n_params..];
+            self.params.copy_from_slice(last);
+            self.params_im.iter_mut().for_each(|v| *v = 0.0);
+            self.complex_params = false;
+        }
+        Ok(())
     }
 
     /// Copies complex `(params_re, params_im)` in and re-evaluates with the

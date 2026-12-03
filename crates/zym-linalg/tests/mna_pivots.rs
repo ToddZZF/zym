@@ -107,8 +107,10 @@ fn mna_retries_after_frequency_point_zero_pivot() {
     assert!(report.fft_len >= 4);
 }
 
-/// A determinant that is identically zero can never verify, so the pipeline
-/// must report `VerificationFailed` rather than return a fabricated ratio.
+/// A determinant that is identically zero can never verify. Batch C1 upgrades
+/// the diagnosis from the generic `VerificationFailed` to the precise
+/// `StructurallySingular`: every prime (and every frequency shift) hits a zero
+/// pivot, so no exact ratio exists.
 #[test]
 fn mna_structurally_singular_fails_cleanly() {
     let arena = Arena::new(64);
@@ -123,7 +125,7 @@ fn mna_structurally_singular_fails_cleanly() {
     let sys = MnaSystem::from_entries(2, entries, j, big);
     assert_eq!(
         solve_transfer_function(&sys, 0, &arena).err(),
-        Some(MnaError::VerificationFailed)
+        Some(MnaError::StructurallySingular)
     );
 }
 

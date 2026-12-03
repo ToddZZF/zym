@@ -20,6 +20,45 @@ use crate::error::ZymError;
 use crate::expr::Expr;
 use crate::BigInt;
 
+pub use zym_linalg::BranchConfig;
+
+/// Generic solution with the nonzero conditions it relies on.
+#[derive(Clone, Debug)]
+pub struct GuardedSolution {
+    /// The generic solution column.
+    pub solution: Vec<Expr>,
+    /// Pivot/denominator conditions assumed nonzero.
+    pub non_degeneracy: Vec<Expr>,
+}
+
+/// Classification of one singular branch.
+#[derive(Clone, Debug)]
+pub enum BranchOutcome {
+    /// Unique solution under the branch assumptions.
+    Unique(Vec<Expr>),
+    /// Underdetermined: infinitely many solutions.
+    Underdetermined { rref: Matrix, rank: usize },
+    /// No solution on this branch.
+    Inconsistent,
+}
+
+/// One branch of [`Matrix::solve_branched`].
+#[derive(Clone, Debug)]
+pub struct SolveBranch {
+    pub equal_zero: Vec<Expr>,
+    pub nonzero: Vec<Expr>,
+    pub outcome: BranchOutcome,
+}
+
+fn map_linalg_error(e: zym_linalg::LinalgError) -> ZymError {
+    match e {
+        zym_linalg::LinalgError::CapacityExceeded => ZymError::CapacityExceeded,
+        zym_linalg::LinalgError::Unsupported => {
+            ZymError::value("guarded solve does not support this system shape")
+        }
+    }
+}
+
 /// A dense symbolic matrix: every entry belongs to one [`Context`].
 #[derive(Clone)]
 pub struct Matrix {
@@ -340,6 +379,92 @@ impl Matrix {
         Ok(solution
             .into_iter()
             .map(|id| self.ctx.make_expr(id))
+            .collect())
+    }
+
+    /// Solves `self * rhs = b` generically, returning the solution together
+    /// with every pivot/denominator condition it assumes nonzero.
+    ///
+    /// `rhs` must be an `n x 1` column. `Ok(None)` means the generic system is
+    /// singular or inconsistent; use [`Matrix::solve_branched`] to enumerate
+    /// the singular loci.
+    pub fn solve_guarded(&self, rhs: &Matrix) -> Result<Option<GuardedSolution>, ZymError> {
+        if rhs.rows != self.rows || rhs.cols != 1 {
+            return Err(ZymError::Shape(format!(
+                "solve_guarded() needs a {}x1 right-hand side, got {}x{}",
+                self.rows, rhs.rows, rhs.cols
+            )));
+        }
+        for r in 0..rhs.rows {
+            self.ctx.ensure_same(&rhs.get(r, 0))?;
+        }
+        let b: Vec<ExprId> = (0..rhs.rows).map(|r| rhs.get(r, 0).raw_id()).collect();
+        let m = self.sym();
+        let result = {
+            let arena = self.ctx.read();
+            m.solve_guarded(&arena, &b)
+        };
+        let result = result.map_err(map_linalg_error)?;
+        Ok(result.map(|guarded| GuardedSolution {
+            solution: guarded
+                .solution
+                .into_iter()
+                .map(|id| self.ctx.make_expr(id))
+                .collect(),
+            non_degeneracy: guarded
+                .non_degeneracy
+                .into_iter()
+                .map(|id| self.ctx.make_expr(id))
+                .collect(),
+        }))
+    }
+
+    /// Enumerates the generic solution and the finitely many singular branches.
+    pub fn solve_branched(
+        &self,
+        rhs: &Matrix,
+        cfg: BranchConfig,
+    ) -> Result<Vec<SolveBranch>, ZymError> {
+        if rhs.rows != self.rows || rhs.cols != 1 {
+            return Err(ZymError::Shape(format!(
+                "solve_branched() needs a {}x1 right-hand side, got {}x{}",
+                self.rows, rhs.rows, rhs.cols
+            )));
+        }
+        let b: Vec<ExprId> = (0..rhs.rows).map(|r| rhs.get(r, 0).raw_id()).collect();
+        let m = self.sym();
+        let branches = {
+            let arena = self.ctx.read();
+            m.solve_branched(&arena, &b, cfg)
+        };
+        let branches = branches.map_err(map_linalg_error)?;
+        let convert = |ids: Vec<ExprId>| -> Vec<Expr> {
+            ids.into_iter().map(|id| self.ctx.make_expr(id)).collect()
+        };
+        let wrap = |m: &SymMatrix| Matrix {
+            ctx: self.ctx.clone(),
+            rows: m.rows,
+            cols: m.cols,
+            entries: m.entries.iter().map(|&id| self.ctx.make_expr(id)).collect(),
+        };
+        Ok(branches
+            .into_iter()
+            .map(|branch| SolveBranch {
+                equal_zero: convert(branch.equal_zero),
+                nonzero: convert(branch.nonzero),
+                outcome: match branch.outcome {
+                    zym_linalg::BranchOutcome::Unique(values) => {
+                        BranchOutcome::Unique(convert(values))
+                    }
+                    zym_linalg::BranchOutcome::Underdetermined { rref, rank } => {
+                        BranchOutcome::Underdetermined {
+                            rref: wrap(&rref),
+                            rank,
+                        }
+                    }
+                    zym_linalg::BranchOutcome::Inconsistent => BranchOutcome::Inconsistent,
+                },
+            })
             .collect())
     }
 

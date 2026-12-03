@@ -77,14 +77,19 @@ fn main() {
         }
     }
 
-    // Warm-up (allocates the thread-local kernel scratch), then time a run.
+    // Warm-up (allocates the thread-local kernel scratch), then report the
+    // minimum of five timed runs: WSL host scheduling can add >2x outliers to
+    // a single sample, and "best of N" is the standard low-latency metric.
     session.run_params(&params).expect("the sweep runs");
-    let start = Instant::now();
-    session.run_params(&params).expect("the sweep runs");
-    let elapsed = start.elapsed();
+    let mut elapsed = std::time::Duration::MAX;
+    for _ in 0..5 {
+        let start = Instant::now();
+        session.run_params(&params).expect("the sweep runs");
+        elapsed = elapsed.min(start.elapsed());
+    }
 
     println!(
-        "sweep    : {N} points x {} output(s) in {:.3} ms ({:.1} M point-outputs/s)",
+        "sweep    : {N} points x {} output(s) in {:.3} ms best-of-5 ({:.1} M point-outputs/s)",
         program.num_outputs(),
         elapsed.as_secs_f64() * 1e3,
         (N * program.num_outputs()) as f64 / elapsed.as_secs_f64() / 1e6
