@@ -202,41 +202,44 @@ pub(crate) fn estimate_expanded_terms(arena: &Arena, root: ExprId, budget: u64) 
             Op::Zero | Op::Int | Op::Rat | Op::Sym | Op::Fun | Op::Ext => (1u64, 1u64),
             Op::Add => {
                 let children = arena.children_of(id);
+                let n = children.len();
+                let mut dens = Vec::with_capacity(n);
                 let mut den = 1u64;
                 for &c in children {
-                    den = den.saturating_mul(memo.get(&c).copied().unwrap_or((1, 1)).1);
-                    if den >= cap {
-                        break;
-                    }
+                    let d = memo.get(&c).copied().unwrap_or((1, 1)).1;
+                    dens.push(d);
+                    den = den.saturating_mul(d);
                 }
                 let mut num = 0u64;
-                if den == 1 {
+                if den >= cap {
+                    (cap, cap)
+                } else if den == 1 {
                     for &c in children {
                         num = num.saturating_add(memo.get(&c).copied().unwrap_or((1, 1)).0);
                         if num >= cap {
                             break;
                         }
                     }
+                    (num.min(cap), den)
                 } else {
+                    // Prefix/suffix products keep the common-denominator
+                    // estimate linear even for very wide sums.
+                    let mut suffix = vec![1u64; n + 1];
+                    for i in (0..n).rev() {
+                        suffix[i] = suffix[i + 1].saturating_mul(dens[i]);
+                    }
+                    let mut prefix = 1u64;
                     for (i, &c) in children.iter().enumerate() {
-                        let own = memo.get(&c).copied().unwrap_or((1, 1));
-                        let mut term = own.0;
-                        for (j, &other) in children.iter().enumerate() {
-                            if i != j {
-                                term = term
-                                    .saturating_mul(memo.get(&other).copied().unwrap_or((1, 1)).1);
-                                if term >= cap {
-                                    break;
-                                }
-                            }
-                        }
+                        let own = memo.get(&c).copied().unwrap_or((1, 1)).0;
+                        let term = own.saturating_mul(prefix).saturating_mul(suffix[i + 1]);
                         num = num.saturating_add(term);
                         if num >= cap {
                             break;
                         }
+                        prefix = prefix.saturating_mul(dens[i]);
                     }
+                    (num.min(cap), den.min(cap))
                 }
-                (num.min(cap), den.min(cap))
             }
             Op::Mul => {
                 let mut num = 1u64;
@@ -956,6 +959,11 @@ pub fn sag_simplify(
             "SAG needs one nominal value per parameter".into(),
         ));
     }
+    if params.contains(&freq) {
+        return Err(CircuitError::Shape(
+            "the frequency symbol cannot also be a SAG parameter".into(),
+        ));
+    }
     if !cfg.max_mag_err_db.is_finite() || cfg.max_mag_err_db < 0.0 {
         return Err(CircuitError::Shape(
             "max_mag_err_db must be finite and >= 0".into(),
@@ -1110,6 +1118,14 @@ pub fn sag_simplify(
         }
     }
 
+    // Precompute omega^k once for scoring.
+    let mut wpow = vec![0.0f64; n_powers * m];
+    for k in 0..n_powers {
+        for j in 0..m {
+            wpow[k * m + j] = if k == 0 { 1.0 } else { grid[j].powi(k as i32) };
+        }
+    }
+
     // Reference N(jw), D(jw), H(jw) tables.
     let mut ref_n_re = vec![0.0f64; n_corners * m];
     let mut ref_n_im = vec![0.0f64; n_corners * m];
@@ -1160,6 +1176,12 @@ pub fn sag_simplify(
             }
         }
     }
+    let mut ref_n_abs = vec![0.0f64; n_corners * m];
+    let mut ref_d_abs = vec![0.0f64; n_corners * m];
+    for idx in 0..n_corners * m {
+        ref_n_abs[idx] = ref_n_re[idx].hypot(ref_n_im[idx]);
+        ref_d_abs[idx] = ref_d_re[idx].hypot(ref_d_im[idx]);
+    }
     for c in 0..n_corners {
         let floor2 = (cfg.phase_mag_floor_rel * max_abs2[c].sqrt()).powi(2);
         for j in 0..m {
@@ -1187,9 +1209,9 @@ pub fn sag_simplify(
                     continue;
                 }
                 let p = if term.side == 0 {
-                    ref_n_re[idx].hypot(ref_n_im[idx])
+                    ref_n_abs[idx]
                 } else {
-                    ref_d_re[idx].hypot(ref_d_im[idx])
+                    ref_d_abs[idx]
                 };
                 if p <= 0.0 {
                     s = f64::INFINITY;

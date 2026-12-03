@@ -39,7 +39,7 @@ fn int_exponent(arena: &Arena, id: ExprId) -> Option<i64> {
     arena.coeff_to_i64(kind, coeff)
 }
 
-fn generator_list(arena: &Arena, roots: &[ExprId]) -> (Vec<ExprId>, usize) {
+fn generator_list(arena: &Arena, roots: &[ExprId]) -> (Vec<ExprId>, Vec<SymbolId>) {
     let symbols = zym_rules::collect_symbols(arena, roots);
     let mut atoms: Vec<ExprId> = Vec::new();
     let mut seen: HashSet<ExprId> = HashSet::new();
@@ -62,9 +62,8 @@ fn generator_list(arena: &Arena, roots: &[ExprId]) -> (Vec<ExprId>, usize) {
         .iter()
         .map(|&sym| arena.intern_sym(RegionKind::Base, sym))
         .collect();
-    let symbol_count = gens.len();
     gens.extend(atoms);
-    (gens, symbol_count)
+    (gens, symbols)
 }
 
 fn map_poly_error(e: zym_poly::PolyError) -> CircuitError {
@@ -182,14 +181,11 @@ pub fn asymptotic_dominant(
         return Ok(ExprId::ZERO);
     }
 
-    let (gens, symbol_count) = generator_list(arena, &[num, den]);
+    let (gens, symbols) = generator_list(arena, &[num, den]);
     let weight_map: HashMap<SymbolId, i32> = weights.iter().copied().collect();
-    let symbols = zym_rules::collect_symbols(arena, &[num, den]);
     let mut gen_weight = vec![0i64; gens.len()];
     for (i, &sym) in symbols.iter().enumerate() {
-        if i < symbol_count {
-            gen_weight[i] = weight_map.get(&sym).copied().unwrap_or(0) as i64;
-        }
+        gen_weight[i] = weight_map.get(&sym).copied().unwrap_or(0) as i64;
     }
 
     let pnum = MPoly::from_dag_atoms_in(arena, RegionKind::Base, num, &gens, Ordering::Lex)

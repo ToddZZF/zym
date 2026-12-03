@@ -79,14 +79,14 @@ drop_trials`; the total column is the full pipeline including decomposition,
 
 | Workload | Terms | Kept | Ops | µs/trial × trials (prune) | Total | Certified |
 |---|---:|---:|---:|---:|---:|---|
-| CMOS Miller (14 terms, 9 corners) | 14 | 3 (21.4 %) | 26 → 9 | 37.7 × 7 (264 µs) | **0.62 ms** | 0.3845 dB / 0.6205° |
-| RC ladder 4-stage (154 terms, 9 corners) | 154 | 35 (22.7 %) | 175 → 58 | 74.0 × 39 (2.89 ms) | **5.66 ms** | 0.0000 dB / 0.0001° |
-| RC ladder 5-stage (572 terms, 9 corners) | 572 | 90 (15.7 %) | 598 → 119 | 109.4 × 97 (10.6 ms) | **27.3 ms** | 0.0000 dB / 0.0001° |
-| Synthetic 504-term, degree 8 (1 corner) | 504 | 252 (50.0 %) | 301 → 188 | 5.0 × 260 (1.31 ms) | **6.39 ms** | 0.0000 dB / 0.0000° |
+| CMOS Miller (14 terms, 9 corners) | 14 | 3 (21.4 %) | 26 → 9 | 16.0 × 7 (112 µs) | **0.49 ms** | 0.3845 dB / 0.6205° |
+| RC ladder 4-stage (154 terms, 9 corners) | 154 | 35 (22.7 %) | 175 → 58 | 29.7 × 39 (1.16 ms) | **3.90 ms** | 0.0000 dB / 0.0001° |
+| RC ladder 5-stage (572 terms, 9 corners) | 572 | 90 (15.7 %) | 598 → 119 | 44.3 × 97 (4.30 ms) | **21.2 ms** | 0.0000 dB / 0.0001° |
+| Synthetic 504-term, degree 8 (1 corner) | 504 | 252 (50.0 %) | 301 → 188 | 2.6 × 260 (666 µs) | **5.81 ms** | 0.0000 dB / 0.0000° |
 
 Observations:
 
-* The pruning loop is **5–110 µs per drop trial** depending on corner count and
+* The pruning loop is **2–45 µs per drop trial** depending on corner count and
   polynomial degree; the number of trials stays `O(log T)` for the bulk drop
   plus at most one pass over the remaining terms.
 * The two ladders prune 77.3 % / 84.3 % of additive terms with *zero*
@@ -100,15 +100,15 @@ Observations:
 
 | Expression | Terms | Time / iter | Output terms |
 |---|---:|---:|---:|
-| RC ladder 4-stage, nested transfer | 154 | **781 µs** | 35 |
-| RC ladder 4-stage, pre-flattened `N/D` | 154 | **784 µs** | 35 |
-| RC ladder 4-stage, `order_keep = 1` | 154 | 1.78 ms | 154 |
-| Synthetic rational, degree 8 | 504 | 3.48 ms | 252 |
+| RC ladder 4-stage, nested transfer | 154 | **757 µs** | 35 |
+| RC ladder 4-stage, pre-flattened `N/D` | 154 | **762 µs** | 35 |
+| RC ladder 4-stage, `order_keep = 1` | 154 | 1.74 ms | 154 |
+| Synthetic rational, degree 8 | 504 | 3.39 ms | 252 |
 
 The 50–500 term target is met for the 154-term general rational (sub-ms). The
 504-term synthetic is slightly above the target band and is reported as a
 stress case: after filtering, the non-constant numerator forces the exact
-`rat_normal` GCD, which dominates the 3.5 ms. With `order_keep = 1` on the
+`rat_normal` GCD, which dominates the 3.4 ms. With `order_keep = 1` on the
 ladder every term is retained and the full 154-term normalization runs.
 
 ## 4. Post-SAG 100k-point Bode sweep
@@ -119,10 +119,12 @@ points with the Phase 7B AVX-512 kernel:
 
 | Program | Ops | 100k-point sweep | Speedup |
 |---|---:|---:|---:|
-| Original `H(s)` | 598 | 6.866 ms | — |
-| SAG-simplified `H'(s)` | 119 | **0.186 ms** | **36.9×** |
+| Original `H(s)` | 598 | 6.913 ms | — |
+| SAG-simplified `H'(s)` | 119 | **0.181 ms** | **38.1×** |
 
-The speedup exceeds the op-count ratio because the simplified expression is a
+Run-to-run spread on this WSL2 host is a few percent; the figures above are
+one best-of-N run of the command at the top of this document. The speedup
+exceeds the op-count ratio because the simplified expression is a
 shallow 35-term ratio that the native kernel evaluates with less scratch
 pressure and better lane utilization.
 
@@ -149,6 +151,12 @@ release):
 * **Pathological expansion** `(1 + (x0+...+x7)^32)^-1` is rejected with
   `CapacityExceeded` by both entry points.
 
+Facade:
+
+* `crates/zym/tests/c3_facade.rs` verifies that
+  `zym::circuit::{sag_simplify, asymptotic_dominant, SagConfig, SagReport,
+  SagResult}` are re-exported and run end-to-end through a `zym::Context`.
+
 Bindings:
 
 * `crates/zym-py/tests/test_c3_sag.py`: 6 tests pass.
@@ -169,16 +177,22 @@ Bindings:
 | `cargo tree -p zym --no-default-features` (wasm32) | `wgpu == 0`, `rayon == 0` |
 | `zym-wasm` 4 feature combos | pass, 0 warnings |
 | `circuit-lite` `zym-groebner` / `zym-calculus` | 0 each |
-| `circuit-lite` Micro-JIT 100k×3 SoA | **0.6393 ms** (< 0.75 ms) |
+| `circuit-lite` Micro-JIT 100k×3 SoA | **0.6387 ms** (< 0.75 ms) |
 | Wasm Node suites | full: 7/7; lite: 4/4 pass |
 | `cargo bench --bench p0_arena_intern` | 0-allocation assertions pass |
 | `cargo run --release -p zym --example circuit_bode` | **0.086 ms** (< 0.25 ms) |
-| Python `SweepSession.run_params` 100k RLC | **0.111 ms** (< 0.40 ms) |
+| Python `SweepSession.run_params` 100k RLC | **0.115 ms** (< 0.40 ms) |
 | Python zero-dependency subprocess (`sympy`/`mpmath` absent) | pass (in suite) |
 | `Cargo.lock` | unchanged |
 
-Wasm artifact sizes (telemetry only, no cap): `full` 5,066,375 bytes,
-`circuit-lite` 4,371,259 bytes (raw `wasm-bindgen --target nodejs` output).
+All latency gates use best-of-N sampling. This WSL2 host interleaves Windows
+work, so individual samples occasionally spike: a 50-iteration
+`SweepSession.run_params` probe measured min 0.0995 ms, median 0.2355 ms,
+p90 0.5026 ms, while the repository's best-of-5 test reports 0.11–0.16 ms in
+quiet runs.
+
+Wasm artifact sizes (telemetry only, no cap): `full` 5,067,871 bytes,
+`circuit-lite` 4,372,755 bytes (raw `wasm-bindgen --target nodejs` output).
 `size_of::<Node8>() == 8`, `size_of::<ExtNode>() == 16`,
 `size_of::<Instr8>() == 8` are asserted by `core_layout_unchanged`.
 

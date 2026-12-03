@@ -497,11 +497,14 @@ impl ZymContext {
                 }
                 let sym = expr_symbol(&arena, sym.id)
                     .map_err(|_| invalid("weights must contain single symbols"))?;
-                let value = pair
+                let raw = pair
                     .get(1)
                     .as_f64()
                     .ok_or_else(|| invalid("asymptotic weights must be integers"))?;
-                let value = i32::try_from(value as i64)
+                if !raw.is_finite() || raw.fract() != 0.0 {
+                    return Err(invalid("asymptotic weights must be integers"));
+                }
+                let value = i32::try_from(raw as i64)
                     .map_err(|_| invalid("asymptotic weight out of range"))?;
                 pairs.push((sym, value));
             }
