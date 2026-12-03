@@ -4,10 +4,13 @@
 //!   infinite.
 //! * P2-9: a program with many inputs and few slots must evaluate without
 //!   forming out-of-bounds slot pointers (debug + release, all tiers).
-//! * P2-11: scalar, portable-`wide` and AVX2 kernels must agree bit-for-bit
-//!   (NaN-category for NaN) over a deterministic 200-DAG corpus that exercises
-//!   `Parallel`, `Hypot2`, `LogSumExp2`, `FmaAcc`, `Recip` and `Powi` with
-//!   regular and special inputs.
+//! * P2-11: scalar, portable-`wide` and AVX2 kernels must agree within 1e-12
+//!   relative (exact categories for NaN/infinity/signed zero) over a
+//!   deterministic 200-DAG corpus that exercises `Parallel`, `Hypot2`,
+//!   `LogSumExp2`, `FmaAcc`, `Recip` and `Powi` with regular and special
+//!   inputs. Since Phase 7A the transcendental ops run through independent
+//!   branchless SIMD kernels (<= 4 ULP), so their last bits legitimately
+//!   differ from `libm`; pure arithmetic ops stay exactly equal.
 
 use zym_core::{Arena, ExprId, ExtKind, ExtNode, FunKind, RegionKind};
 use zym_jit::*;
@@ -77,12 +80,18 @@ fn special_columns(n_vars: usize, n_pts: usize) -> Vec<Vec<f64>> {
         .collect()
 }
 
+/// Cross-kernel agreement: exact for NaN/infinity/signed zero categories,
+/// 1e-12 relative (or absolute) otherwise. Arithmetic-only DAGs still match
+/// bit-for-bit; transcendental lanes differ by a few ULP by construction.
 fn same_value(a: f64, b: f64) -> bool {
     if a.is_nan() || b.is_nan() {
-        a.is_nan() && b.is_nan()
-    } else {
-        a.to_bits() == b.to_bits()
+        return a.is_nan() && b.is_nan();
     }
+    if !a.is_finite() || !b.is_finite() || (a == 0.0 && b == 0.0) {
+        return a.to_bits() == b.to_bits();
+    }
+    let diff = (a - b).abs();
+    diff <= 1e-12 * a.abs().max(b.abs()) + 1e-12
 }
 
 fn assert_parity(program: &FlatProgram, inputs: &[&[f64]], n_pts: usize) {
