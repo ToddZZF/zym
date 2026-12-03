@@ -941,6 +941,16 @@ pub struct SweepSession {
 
 impl SweepSession {
     fn new(program: Arc<FlatProgram>, exporters: Exporters, bound: Binding) -> Self {
+        // Long-lived session: compile the native kernel once at creation.
+        #[cfg(all(
+            target_arch = "x86_64",
+            any(target_os = "linux", target_os = "macos", target_os = "windows")
+        ))]
+        {
+            if bound.n >= 64 {
+                let _ = program.prepare_native_auto(bound.kind != Kind::Real);
+            }
+        }
         Self {
             program,
             exporters,

@@ -304,6 +304,23 @@ impl CompileOptions {
     }
 }
 
+/// Per-programme cache for the native x86-64 micro-kernels.
+///
+/// On non-x86 targets this is a zero-sized placeholder so `FlatProgram` keeps
+/// the same shape everywhere.
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+pub use crate::x86_codegen::NativeCache;
+#[cfg(not(all(
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+)))]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NativeCache;
+
 /// A compiled straight-line program in flat SSA form.
 ///
 /// The program is fully immutable after lowering (`Send + Sync`), so one
@@ -335,6 +352,11 @@ pub struct FlatProgram {
     pub fp30_consts: Vec<u32>,
     /// SSA ids of the outputs (used by the straight-line WGSL emitter).
     pub output_ssa: Vec<u32>,
+    /// Lazily compiled native x86-64 kernels (Phase 7B). Cloning a programme
+    /// shares the cache; mutating the cloned instruction stream afterwards is
+    /// not supported (programmes are immutable by contract).
+    #[doc(hidden)]
+    pub native: std::sync::Arc<NativeCache>,
 }
 
 impl FlatProgram {
@@ -1983,6 +2005,7 @@ impl<'a> Lowering<'a> {
             supports_fp30: self.supports_fp30,
             fp30_consts: self.fp30_consts,
             output_ssa,
+            native: std::sync::Arc::new(NativeCache::default()),
         })
     }
 }

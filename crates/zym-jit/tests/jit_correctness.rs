@@ -1424,6 +1424,7 @@ fn wgsl_fp30_records_zero_divisors_in_status_buffer() {
         supports_fp30: true,
         fp30_consts: vec![fp30_one(PRIME_998244353)],
         output_ssa: vec![2],
+        native: Default::default(),
     };
     let div_src = emit_wgsl_device(&manual, WgslProfile::Fp30(PRIME_998244353)).unwrap();
     assert!(

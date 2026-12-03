@@ -341,7 +341,7 @@ for (let i = 0; i < 7; i++) {
   times.push(performance.now() - t0);
 }
 const ms = median(times);
-check(ms < 0.85, `100k×3 JIT sweep ${ms.toFixed(4)} ms < 0.85 ms`);
+check(ms < 0.75, `100k×3 JIT sweep ${ms.toFixed(4)} ms < 0.75 ms`);
 sess.close();
 
 console.log(`\n${checks - failures}/${checks} checks passed`);

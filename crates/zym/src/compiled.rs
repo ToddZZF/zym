@@ -54,6 +54,29 @@ impl From<WgslPrecision> for WgslProfile {
     }
 }
 
+/// Eagerly compiles the native micro-JIT kernel for a long-lived session.
+///
+/// Sessions are created once and re-run many times, so paying the ~15-100 us
+/// emit/`mprotect` cost at creation is always amortized.
+fn prepare_native(program: &FlatProgram, complex: bool, n_pts: usize) {
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    {
+        if n_pts >= 64 {
+            let _ = program.prepare_native_auto(complex);
+        }
+    }
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    )))]
+    {
+        let _ = (program, complex, n_pts);
+    }
+}
+
 /// An immutable, fused multi-output numerical program.
 ///
 /// The same object can be evaluated concurrently from any number of threads
@@ -240,6 +263,7 @@ impl CompiledProgram {
 
     /// Pre-allocates `n_pts` real input/output planes.
     pub fn create_real_session(&self, n_pts: usize) -> RealSweepSession {
+        prepare_native(&self.program, false, n_pts);
         RealSweepSession {
             program: Arc::clone(&self.program),
             n_pts,
@@ -251,6 +275,7 @@ impl CompiledProgram {
 
     /// Pre-allocates `n_pts` interleaved `complex128` input/output planes.
     pub fn create_complex_session(&self, n_pts: usize) -> ComplexSweepSession {
+        prepare_native(&self.program, true, n_pts);
         ComplexSweepSession {
             program: Arc::clone(&self.program),
             n_pts,
@@ -262,6 +287,7 @@ impl CompiledProgram {
 
     /// Pre-allocates `n_pts` split real/imaginary input/output planes.
     pub fn create_complex_soa_session(&self, n_pts: usize) -> ComplexSoaSweepSession {
+        prepare_native(&self.program, true, n_pts);
         ComplexSoaSweepSession {
             program: Arc::clone(&self.program),
             n_pts,

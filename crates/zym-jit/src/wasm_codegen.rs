@@ -137,7 +137,7 @@ pub fn emit_wasm_module(
     let simd = cfg.simd128 && !(cfg.mode == WasmKernelMode::Real && has_function);
 
     let math = math_imports(prog, cfg.mode);
-    let (plans, final_inv) = analyze(prog);
+    let (plans, final_inv) = analyze_invariants(prog);
     let mut func = Func::new();
     let layout = Layout::new(&mut func, prog.num_slots as usize, cfg.mode, simd);
     let mut em = Emitter {
@@ -210,22 +210,22 @@ fn program_supported(prog: &FlatProgram, mode: WasmKernelMode) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct Plan {
-    inv: bool,
-    s0_inv: bool,
-    s1_inv: bool,
-    dst_inv: bool,
+pub(crate) struct InvariantPlan {
+    pub(crate) inv: bool,
+    pub(crate) s0_inv: bool,
+    pub(crate) s1_inv: bool,
+    pub(crate) dst_inv: bool,
 }
 
 /// Marks loop-invariant instructions and source-slot invariance at each
 /// program point. Physical slots can be reused, so this is a forward pass.
-fn analyze(prog: &FlatProgram) -> (Vec<Plan>, Vec<bool>) {
+pub(crate) fn analyze_invariants(prog: &FlatProgram) -> (Vec<InvariantPlan>, Vec<bool>) {
     let n = (prog.num_slots as usize).max(1);
     let mut slot_inv = vec![false; n];
     let mut plans = Vec::with_capacity(prog.instrs.len());
     for ins in &prog.instrs {
         let Some(op) = ins.op_kind() else {
-            plans.push(Plan::default());
+            plans.push(InvariantPlan::default());
             continue;
         };
         let (s0_inv, s1_inv, dst_inv) = match op {
@@ -283,7 +283,7 @@ fn analyze(prog: &FlatProgram) -> (Vec<Plan>, Vec<bool>) {
             Opcode::FmaAcc => s0_inv && s1_inv && dst_inv,
             _ => s0_inv && s1_inv,
         };
-        plans.push(Plan {
+        plans.push(InvariantPlan {
             inv,
             s0_inv,
             s1_inv,
@@ -571,7 +571,7 @@ impl Func {
 struct Emitter<'a> {
     prog: &'a FlatProgram,
     mode: WasmKernelMode,
-    plans: &'a [Plan],
+    plans: &'a [InvariantPlan],
     final_inv: &'a [bool],
     layout: &'a Layout,
     math: &'a MathImports,
@@ -873,7 +873,14 @@ impl Emitter<'_> {
 
     // -- arithmetic ---------------------------------------------------------
 
-    fn emit_binary(&mut self, op: Opcode, ins: Instr8, plan: Plan, ctx: Ctx, write_inv: bool) {
+    fn emit_binary(
+        &mut self,
+        op: Opcode,
+        ins: Instr8,
+        plan: InvariantPlan,
+        ctx: Ctx,
+        write_inv: bool,
+    ) {
         if self.layout.comps == 2 {
             self.emit_complex_binop(op, ins, plan, ctx, write_inv);
             return;
@@ -900,7 +907,7 @@ impl Emitter<'_> {
         &mut self,
         op: Opcode,
         ins: Instr8,
-        plan: Plan,
+        plan: InvariantPlan,
         ctx: Ctx,
         write_inv: bool,
     ) {
@@ -974,7 +981,7 @@ impl Emitter<'_> {
     }
 
     /// Complex division with a `max(|c|,|d|)` guard and scaled cold path.
-    fn emit_complex_div(&mut self, ins: Instr8, plan: Plan, ctx: Ctx, write_inv: bool) {
+    fn emit_complex_div(&mut self, ins: Instr8, plan: InvariantPlan, ctx: Ctx, write_inv: bool) {
         let (add, sub, mul, div) = self.arith_quad(ctx);
         let (abs, pmax, gt, lt) = self.guard_ops(ctx);
         let t = self.layout.temps(ctx);
@@ -1173,7 +1180,7 @@ impl Emitter<'_> {
         let _ = sub;
     }
 
-    fn emit_fma(&mut self, ins: Instr8, plan: Plan, ctx: Ctx, write_inv: bool) {
+    fn emit_fma(&mut self, ins: Instr8, plan: InvariantPlan, ctx: Ctx, write_inv: bool) {
         let (add, sub, mul) = self.arith_triplet(ctx);
         if self.layout.comps == 1 {
             self.get(ins.src0, 0, ctx, plan.s0_inv);
@@ -1213,7 +1220,14 @@ impl Emitter<'_> {
         self.set(ins.dst, 1, ctx, write_inv);
     }
 
-    fn emit_unary(&mut self, op: Opcode, ins: Instr8, plan: Plan, ctx: Ctx, write_inv: bool) {
+    fn emit_unary(
+        &mut self,
+        op: Opcode,
+        ins: Instr8,
+        plan: InvariantPlan,
+        ctx: Ctx,
+        write_inv: bool,
+    ) {
         if self.layout.comps == 2 {
             self.emit_complex_unary(op, ins, plan, ctx, write_inv);
             return;
@@ -1291,7 +1305,7 @@ impl Emitter<'_> {
         &mut self,
         op: Opcode,
         ins: Instr8,
-        plan: Plan,
+        plan: InvariantPlan,
         ctx: Ctx,
         write_inv: bool,
     ) {
@@ -1320,7 +1334,14 @@ impl Emitter<'_> {
         self.set(ins.dst, 1, ctx, write_inv);
     }
 
-    fn emit_math_unary(&mut self, op: Opcode, ins: Instr8, plan: Plan, ctx: Ctx, write_inv: bool) {
+    fn emit_math_unary(
+        &mut self,
+        op: Opcode,
+        ins: Instr8,
+        plan: InvariantPlan,
+        ctx: Ctx,
+        write_inv: bool,
+    ) {
         let (name, recip) = match op {
             Opcode::Sin => ("sin", false),
             Opcode::Csc => ("sin", true),
@@ -1358,7 +1379,7 @@ impl Emitter<'_> {
         self.set_value(ins.dst, ctx, write_inv);
     }
 
-    fn emit_powf(&mut self, ins: Instr8, plan: Plan, ctx: Ctx, write_inv: bool) {
+    fn emit_powf(&mut self, ins: Instr8, plan: InvariantPlan, ctx: Ctx, write_inv: bool) {
         let Some(idx) = self.math.func_index("pow") else {
             return;
         };
@@ -1368,7 +1389,7 @@ impl Emitter<'_> {
         self.set_value(ins.dst, ctx, write_inv);
     }
 
-    fn emit_powi(&mut self, ins: Instr8, plan: Plan, ctx: Ctx, write_inv: bool) {
+    fn emit_powi(&mut self, ins: Instr8, plan: InvariantPlan, ctx: Ctx, write_inv: bool) {
         let k = ins.exponent() as i32;
         let t = self.layout.temps(ctx);
         let dst_re = self.local_for(ins.dst, 0, ctx, write_inv);
@@ -1469,7 +1490,7 @@ impl Emitter<'_> {
         }
     }
 
-    fn emit_hypot2(&mut self, ins: Instr8, plan: Plan, ctx: Ctx, write_inv: bool) {
+    fn emit_hypot2(&mut self, ins: Instr8, plan: InvariantPlan, ctx: Ctx, write_inv: bool) {
         debug_assert!(ctx != Ctx::Pair, "hypot2 is emitted as a scalar kernel");
         let t = self.layout.temps(ctx);
         self.get(ins.src0, 0, ctx, plan.s0_inv);
@@ -1509,7 +1530,7 @@ impl Emitter<'_> {
         self.set_value(ins.dst, ctx, write_inv);
     }
 
-    fn emit_logsumexp2(&mut self, ins: Instr8, plan: Plan, ctx: Ctx, write_inv: bool) {
+    fn emit_logsumexp2(&mut self, ins: Instr8, plan: InvariantPlan, ctx: Ctx, write_inv: bool) {
         debug_assert!(ctx != Ctx::Pair, "logsumexp2 is emitted as a scalar kernel");
         let t = self.layout.temps(ctx);
         self.get(ins.src0, 0, ctx, plan.s0_inv);
