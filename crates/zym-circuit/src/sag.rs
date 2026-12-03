@@ -490,7 +490,14 @@ impl<'a> DropChecker<'a> {
     ) -> Self {
         let m = grid.len();
         let hi = 10f64.powf(max_mag_err_db / 20.0);
-        let tan_phase = (max_phase_err_deg * std::f64::consts::PI / 180.0).tan();
+        // `tan` flips sign past 90 degrees; a tolerance at/above 90 degrees
+        // cannot be expressed by the dot/cross test, so treat it as unbounded
+        // (a wrapped phase difference never exceeds 180 degrees).
+        let tan_phase = if max_phase_err_deg >= 90.0 {
+            f64::INFINITY
+        } else {
+            (max_phase_err_deg * std::f64::consts::PI / 180.0).tan()
+        };
         Self {
             grid,
             n_corners,

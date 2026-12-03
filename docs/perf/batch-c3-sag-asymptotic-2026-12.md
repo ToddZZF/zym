@@ -44,9 +44,11 @@ All numbers below are best-of-N wall-clock samples from that command.
    rebuilt once, normalized with `rat_normal`, optionally rewritten with
    `fold_parallel`, and certified by one fused `[H_orig, H_simp]` `FlatProgram`
    sweep at `s = j*omega` over every corner (Phase 7B AVX-512 when available).
-   Post-cancel/fold verification may fall back to the pre-fold or pre-cancel
-   form; if none passes, the exact input is returned rather than an
-   uncertified simplification.
+   Folded candidates are certified through their equivalent
+   `expand_parallel` form (the JIT has no `Parallel` opcode); post-cancel/fold
+   verification may fall back to the pre-fold or pre-cancel form, and if none
+   passes the exact input is returned rather than an uncertified
+   simplification.
 
 `SagReport` additionally exposes `drop_trials` and `prune_us` so the µs/trial
 figure is measured inside the engine (Stage 3 only). Wasm builds report
@@ -177,7 +179,7 @@ Bindings:
 | `cargo tree -p zym --no-default-features` (wasm32) | `wgpu == 0`, `rayon == 0` |
 | `zym-wasm` 4 feature combos | pass, 0 warnings |
 | `circuit-lite` `zym-groebner` / `zym-calculus` | 0 each |
-| `circuit-lite` Micro-JIT 100k×3 SoA | **0.6387 ms** (< 0.75 ms) |
+| `circuit-lite` Micro-JIT 100k×3 SoA | **0.64 ms** (< 0.75 ms) |
 | Wasm Node suites | full: 7/7; lite: 4/4 pass |
 | `cargo bench --bench p0_arena_intern` | 0-allocation assertions pass |
 | `cargo run --release -p zym --example circuit_bode` | **0.086 ms** (< 0.25 ms) |
@@ -191,8 +193,9 @@ work, so individual samples occasionally spike: a 50-iteration
 p90 0.5026 ms, while the repository's best-of-5 test reports 0.11–0.16 ms in
 quiet runs.
 
-Wasm artifact sizes (telemetry only, no cap): `full` 5,067,871 bytes,
-`circuit-lite` 4,372,755 bytes (raw `wasm-bindgen --target nodejs` output).
+Wasm artifact sizes (telemetry only, no cap): `full` ≈ 5.07 MB, `circuit-lite` ≈ 4.37 MB (raw
+`wasm-bindgen --target nodejs` output; build-to-build size spread is tens of
+bytes).
 `size_of::<Node8>() == 8`, `size_of::<ExtNode>() == 16`,
 `size_of::<Instr8>() == 8` are asserted by `core_layout_unchanged`.
 
