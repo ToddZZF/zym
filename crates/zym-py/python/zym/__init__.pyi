@@ -527,6 +527,24 @@ def solve_system(
     polys: Sequence[Expr],
     vars: Optional[Sequence[Union[Expr, str]]] = ...,
 ) -> Tuple[Tuple[Expr, ...], ...]: ...
+def sag_simplify(
+    expr: Expr,
+    freq_var: Expr,
+    params: Sequence[Expr],
+    nominal: Sequence[float],
+    omegas: Any,
+    max_mag_err_db: float = ...,
+    max_phase_err_deg: float = ...,
+    extra_corners: Optional[Sequence[Sequence[float]]] = ...,
+    fold_parallel: bool = ...,
+    cancel_common: bool = ...,
+) -> Tuple[Expr, dict]: ...
+def asymptotic_dominant(
+    expr: Expr,
+    weights: Union[Mapping[Expr, int], Sequence[Tuple[Expr, int]]],
+    order_keep: int = ...,
+    fold_parallel: bool = ...,
+) -> Expr: ...
 def compile(
     outputs: Union[Expr, Sequence[Expr]],
     vars: Optional[Sequence[Union[Expr, str]]] = ...,

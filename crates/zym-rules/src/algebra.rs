@@ -2301,6 +2301,11 @@ fn cancel_flat_pair(
         // `(x + 1)^2 - x^2 - 2*x - 1` normalises to the canonical zero node.
         return (expand(arena, num), ExprId::ONE);
     }
+    // A nonzero numeric numerator is a unit over Q, so the pair is already
+    // coprime; `1 / D` and `c / D` skip the whole factor/GCD pipeline.
+    if arena.coeff_of(num).is_some() {
+        return (num, den);
+    }
     // 1. Structural monomial strip: `a*eps / (eps*(b + c*eps))`.
     let quotient = arena.mul(
         region,

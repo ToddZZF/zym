@@ -340,3 +340,183 @@ impl ZymAcPlan {
 fn _coerce(ctx: &Arc<CtxState>, arena: &zym_core::Arena, v: &JsValue) -> Result<ExprId> {
     coerce(arena, ctx, v, "value")
 }
+
+// ======================================================================
+// Batch C3: SAG + asymptotic dominant-term truncation
+// ======================================================================
+
+fn read_float_rows(value: &JsValue, what: &str) -> Result<Vec<Vec<f64>>> {
+    if value.is_undefined() || value.is_null() {
+        return Ok(Vec::new());
+    }
+    let rows = value
+        .dyn_ref::<js_sys::Array>()
+        .ok_or_else(|| invalid(format!("{what} must be an array of number arrays")))?;
+    let mut out = Vec::with_capacity(rows.length() as usize);
+    for row in rows.iter() {
+        if let Some(typed) = row.dyn_ref::<js_sys::Float64Array>() {
+            out.push(typed.to_vec());
+            continue;
+        }
+        if let Some(list) = row.dyn_ref::<js_sys::Array>() {
+            let mut values = Vec::with_capacity(list.length() as usize);
+            for item in list.iter() {
+                values.push(
+                    item.as_f64()
+                        .ok_or_else(|| invalid(format!("{what} values must be numbers")))?,
+                );
+            }
+            out.push(values);
+            continue;
+        }
+        return Err(invalid(format!("{what} rows must be number arrays")));
+    }
+    Ok(out)
+}
+
+fn symbol_list(ctx: &Arc<CtxState>, items: &js_sys::Array, what: &str) -> Result<Vec<SymbolId>> {
+    let arena = ctx.read()?;
+    let mut out = Vec::with_capacity(items.length() as usize);
+    for item in items.iter() {
+        let expr = borrow(&item).ok_or_else(|| invalid(format!("{what} must contain ZymExpr")))?;
+        if !Arc::ptr_eq(&expr.ctx, ctx) {
+            return Err(invalid(format!("{what} must belong to this ZymContext")));
+        }
+        out.push(
+            expr_symbol(&arena, expr.id)
+                .map_err(|_| invalid(format!("{what} must contain single symbols")))?,
+        );
+    }
+    Ok(out)
+}
+
+fn set_report(obj: &js_sys::Object, report: &zym_circuit::SagReport) -> Result<()> {
+    let set = |key: &str, value: f64| {
+        js_sys::Reflect::set(obj, &JsValue::from_str(key), &value.into())
+            .map_err(|_| invalid("cannot build SAG report"))
+    };
+    set("originalTerms", report.original_terms as f64)?;
+    set("keptTerms", report.kept_terms as f64)?;
+    set("droppedTerms", report.dropped_terms as f64)?;
+    set("originalOps", report.original_ops as f64)?;
+    set("simplifiedOps", report.simplified_ops as f64)?;
+    set("maxMagErrDb", report.max_mag_err_db)?;
+    set("maxPhaseErrDeg", report.max_phase_err_deg)?;
+    set("worstOmega", report.worst_omega)?;
+    set("verifiedCorners", report.verified_corners as f64)?;
+    set("dropTrials", report.drop_trials as f64)?;
+    set("pruneUs", report.prune_us)?;
+    Ok(())
+}
+
+#[wasm_bindgen]
+impl ZymContext {
+    /// Error-bounded simplification after generation.
+    ///
+    /// Returns `{ expr, report }`; `extraCorners` is optional.
+    #[wasm_bindgen(js_name = sagSimplify)]
+    pub fn sag_simplify(
+        &self,
+        expr: &ZymExpr,
+        freq_var: &ZymExpr,
+        params: &js_sys::Array,
+        nominal: &js_sys::Float64Array,
+        omegas: &js_sys::Float64Array,
+        max_mag_err_db: Option<f64>,
+        max_phase_err_deg: Option<f64>,
+        extra_corners: JsValue,
+        fold_parallel: Option<bool>,
+        cancel_common: Option<bool>,
+    ) -> Result<JsValue> {
+        if !Arc::ptr_eq(&expr.ctx, &self.state) || !Arc::ptr_eq(&freq_var.ctx, &self.state) {
+            return Err(invalid(
+                "sagSimplify expressions must belong to this ZymContext",
+            ));
+        }
+        let freq = {
+            let arena = self.state.read()?;
+            expr_symbol(&arena, freq_var.id)
+                .map_err(|_| invalid("freqVar must be a single symbol"))?
+        };
+        let params = symbol_list(&self.state, params, "params")?;
+        let cfg = zym_circuit::SagConfig {
+            max_mag_err_db: max_mag_err_db.unwrap_or(0.5),
+            max_phase_err_deg: max_phase_err_deg.unwrap_or(2.0),
+            omegas: omegas.to_vec(),
+            extra_corners: read_float_rows(&extra_corners, "extraCorners")?,
+            fold_parallel: fold_parallel.unwrap_or(true),
+            cancel_common: cancel_common.unwrap_or(true),
+            ..zym_circuit::SagConfig::default()
+        };
+        let result = {
+            let arena = self.state.read()?;
+            zym_circuit::sag_simplify(&arena, expr.id, freq, &params, &nominal.to_vec(), &cfg)
+                .map_err(|e| invalid(e.to_string()))?
+        };
+        let obj = js_sys::Object::new();
+        let out = ZymExpr::new(Arc::clone(&self.state), result.expr);
+        js_sys::Reflect::set(&obj, &JsValue::from_str("expr"), &out.into())
+            .map_err(|_| invalid("cannot build SAG result"))?;
+        let report = js_sys::Object::new();
+        set_report(&report, &result.report)?;
+        js_sys::Reflect::set(&obj, &JsValue::from_str("report"), &report)
+            .map_err(|_| invalid("cannot build SAG result"))?;
+        Ok(obj.into())
+    }
+
+    /// Exact leading-order (or `orderKeep`-corrected) asymptotic truncation.
+    ///
+    /// `weights` is an array of `[symbol, integer]` pairs.
+    #[wasm_bindgen(js_name = asymptoticDominant)]
+    pub fn asymptotic_dominant(
+        &self,
+        expr: &ZymExpr,
+        weights: &js_sys::Array,
+        order_keep: Option<u32>,
+        fold_parallel: Option<bool>,
+    ) -> Result<ZymExpr> {
+        if !Arc::ptr_eq(&expr.ctx, &self.state) {
+            return Err(invalid(
+                "asymptoticDominant expression must belong to this ZymContext",
+            ));
+        }
+        let mut pairs: Vec<(SymbolId, i32)> = Vec::with_capacity(weights.length() as usize);
+        {
+            let arena = self.state.read()?;
+            for item in weights.iter() {
+                let pair = item
+                    .dyn_ref::<js_sys::Array>()
+                    .ok_or_else(|| invalid("weights must be [symbol, integer] pairs"))?;
+                if pair.length() != 2 {
+                    return Err(invalid("weights must be [symbol, integer] pairs"));
+                }
+                let sym = borrow(&pair.get(0))
+                    .ok_or_else(|| invalid("weights must contain ZymExpr symbols"))?;
+                if !Arc::ptr_eq(&sym.ctx, &self.state) {
+                    return Err(invalid("weights must belong to this ZymContext"));
+                }
+                let sym = expr_symbol(&arena, sym.id)
+                    .map_err(|_| invalid("weights must contain single symbols"))?;
+                let value = pair
+                    .get(1)
+                    .as_f64()
+                    .ok_or_else(|| invalid("asymptotic weights must be integers"))?;
+                let value = i32::try_from(value as i64)
+                    .map_err(|_| invalid("asymptotic weight out of range"))?;
+                pairs.push((sym, value));
+            }
+        }
+        let out = {
+            let arena = self.state.read()?;
+            zym_circuit::asymptotic_dominant(
+                &arena,
+                expr.id,
+                &pairs,
+                order_keep.unwrap_or(0),
+                fold_parallel.unwrap_or(true),
+            )
+            .map_err(|e| invalid(e.to_string()))?
+        };
+        Ok(ZymExpr::new(Arc::clone(&self.state), out))
+    }
+}

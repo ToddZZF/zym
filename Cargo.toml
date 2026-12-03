@@ -171,3 +171,8 @@ harness = false
 name = "r1_rational_perf"
 path = "benches/r1_rational_perf.rs"
 harness = false
+
+[[bench]]
+name = "c3_sag_asymptotic"
+path = "benches/c3_sag_asymptotic.rs"
+harness = false

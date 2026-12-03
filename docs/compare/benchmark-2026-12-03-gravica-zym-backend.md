@@ -1,37 +1,45 @@
 # Replacing Gravica's Symbolica backend with Zym
 
-Date: 2026-12-03  
+Date: 2026-12-03 (revision 2)  
 Host: AMD Ryzen 7 8845H (8C/16T, Zen 4), 19 GiB RAM, Linux 6.18.58.1 (WSL2)  
 Gravica: [`jijinbei/gravica`](https://github.com/jijinbei/gravica), commit `333eec1` (2026-03-15), cloned to `~/Code/gravica`  
-Zym: 0.1.0, in-tree Python extension `crates/zym-py/python/zym/_zym.cpython-314-x86_64-linux-gnu.so` (built 2026-12-03, repo HEAD `52afd37`)  
+Zym: 0.1.0, commit `b80fc4f` (includes the R1 opaque-atom rational engine, `f1fafd0`); cp314 wheel built from that tree at 2026-12-03 19:24  
 Python 3.14.4 · SymPy 1.14.0 · EinsteinPy 0.5.0 · Symbolica 1.4.0 (the version pinned by Gravica's `uv.lock`)
+
+> **Revision 2.** Revision 1 of this report used the pre-R1 Zym build and a
+> Python lifting adapter; Zym was 6–17× slower than Symbolica on FLRW.  The
+> R1 engine made function-atom cancellation native and much faster.  This
+> revision rebuilds Zym from HEAD, updates the adapter to use the native path,
+> and reruns the same benchmark.  Revision-1 numbers are retained in §3.4 for
+> comparison.
 
 ## 摘要 (Summary)
 
 * 用**上层 Python 适配器**把 Gravica 的 `symbolica` 后端替换为 Zym，**没有修改任何 Zym 源码**。
-* 同一个 `benchmarks/run_benchmarks.py` 在相同 Python 3.14 环境下分别跑 Symbolica 与 Zym 各 6 次；每次内部是 1 次热身 + 3 次计时取中位数，表中报告 6 次中位数的中位数。
-* Minkowski 上 Zym 与 Symbolica 基本持平（几何平均 **1.06×**，Zym 略快）；Schwarzschild 上 Zym 约为 Symbolica 的 **0.66×**；FLRW 上 Zym 约为 **0.14×**（慢约 7×）。绝对开销最大的是 FLRW 的 Weyl 张量（74 ms vs 7.2 ms），相对差距最大的是 FLRW 的 `metric_inverse`（17×）。
-* 正确性：三个 benchmark 度规的 Christoffel / Riemann / Ricci / Ricci 标量 / Einstein / Weyl 共 **1827 个分量**，在 3 组随机有理数点与 Symbolica 数值比较，最大相对误差 **0.0**。
-* Zym 缺少的主要能力是“函数原子参与有理式约分”：`together().cancel()` 遇到 `sin(θ)`、`a(t)`、`Derivative(a(t),t)` 时会展开而不约分。适配器在调用 `cancel()` 前把极大函数节点临时替换成符号，约分后再替换回来，从而在上层补齐该能力。
+* 本次使用 Zym HEAD `b80fc4f`（包含 R1 opaque-atom 有理引擎）重新构建 wheel；同一个 `benchmarks/run_benchmarks.py` 在相同 Python 3.14 环境下分别跑 Symbolica 与 Zym 各 6 次。
+* **Zym 现在整体更快**：21 个 stage/metric 组合的几何平均加速比为 **1.47×**（`Symbolica / Zym`）；Minkowski **2.04×**，Schwarzschild **1.47×**，FLRW **1.07×**。
+* 只有 4 个组合略慢：FLRW `metric_inverse`（0.93×）、Schwarzschild `ricci`（0.84×）、FLRW `ricci_scalar`（0.60×）、FLRW `einstein`（0.88×），都是亚毫秒级 stage。
+* 相比 revision 1，Zym 在 FLRW 上的绝对耗时从 **100.3 ms 降到 7.0 ms**（约 **14×**）；FLRW Weyl 从 **74.1 ms 降到 4.2 ms**（约 **17.7×**）。
+* 正确性：三个 benchmark 度规共 **1827 个张量分量**在 3 组随机有理数点与 Symbolica 比较，最大相对误差 **0.0**；Gravica 全部 **77 个测试通过**（包括之前超时的 Kerr / Reissner–Nordström）。
+* Zym 的 R1 引擎已原生支持函数原子（`sin(θ)`、`a(t)`、`Derivative(...)`）参与有理式约分；适配器检测到该能力后不再执行 Python lifting，只保留一个针对“分母中嵌套分式”的清理 pass。
 
-## 1. What was done
+## 1. What was done in revision 2
 
-1. Cloned the upstream repository and ran its benchmark unchanged to get the
-   Symbolica baseline.
-2. Added an **upper-layer** compatibility package under
-   `~/Code/gravica/backends/zym_backend/symbolica/` that implements the subset
-   of the Symbolica Python API used by Gravica on top of Zym.
-3. Ran the *same* benchmark script with `PYTHONPATH` pointing at the adapter
-   and at the in-tree Zym extension, using the same interpreter and the same
-   installed dependencies.
-4. Cross-validated every tensor component of the three benchmark metrics
-   against the Symbolica run.
-5. Ran Gravica's own test suite (where feasible) under the Zym backend.
+Revision 1 established the adapter and measured the pre-R1 engine.  Revision 2:
 
-No Zym source file was changed. The only change made for this report is this
-document.
+1. Built a fresh cp314 wheel from Zym HEAD `b80fc4f` (the tree was clean;
+   the R1 engine commit is `f1fafd0`).
+2. Updated the adapter to detect native opaque-atom cancellation and skip the
+   Python lifting pass when it is available.
+3. Added one remaining upper-layer workaround: the R1 factored-denominator
+   engine can leave a fraction inside a denominator
+   (`(l^2+r^2)/((r^2/l^2+1)*l^2)`); the adapter detects that shape and runs
+   `rat_normal()` on the affected result.
+4. Reran the same benchmark six times per backend with the same interpreter,
+   and re-ran the 1827-component correctness check and the full Gravica test
+   suite.
 
-### Adapter files (in the Gravica checkout)
+No Zym source file was changed.  The adapter lives in the Gravica checkout:
 
 | Path | Purpose |
 |---|---|
@@ -54,7 +62,7 @@ document.
   (Symbolica, Zym, Symbolica, Zym, …), from separate working directories so
   that each run writes its own `benchmarks/results.json`.
 * The table below reports the median of the 6 invocation medians.  Raw data:
-  `~/Code/gravica/bench-runs/{symbolica,symbolica-2..6,zym,zym-2..6}/benchmarks/results.json`.
+  `~/Code/gravica/bench-runs/r2c-{symbolica,zym}*/benchmarks/results.json`.
 
 Baseline command:
 
@@ -63,17 +71,17 @@ cd ~/Code/gravica
 .venv-bench/bin/python benchmarks/run_benchmarks.py
 ```
 
-Zym command:
+Zym command (optimized wheel installed in `.venv-bench`):
 
 ```bash
 cd ~/Code/gravica
-PYTHONPATH="$PWD/backends/zym_backend:/home/todd/Code/zym/crates/zym-py/python" \
+PYTHONPATH="$PWD/backends/zym_backend" \
   .venv-bench/bin/python benchmarks/run_benchmarks.py
 ```
 
 Both runs used the same `.venv-bench` (Python 3.14.4) containing Gravica,
-SymPy and EinsteinPy.  The Symbolica run imports the real `symbolica` 1.4.0;
-the Zym run shadows that import with the adapter.
+SymPy, EinsteinPy and the optimized Zym wheel.  The Symbolica run imports the
+real `symbolica` 1.4.0; the Zym run shadows that import with the adapter.
 
 ### Baseline sanity check (Gravica/Symbolica vs EinsteinPy)
 
@@ -83,17 +91,17 @@ invocations):
 
 | Stage | Minkowski | Schwarzschild | FLRW |
 |---|---:|---:|---:|
-| metric_inverse | 0.5× | 0.3× | 0.3× |
-| christoffel | 35.1× | 19.5× | 22.6× |
-| riemann | 104.3× | 115.9× | 115.4× |
-| ricci | 82.5× | 36.0× | 270.9× |
-| ricci_scalar | 525.0× | 1649.1× | 549.1× |
-| einstein | 1471.5× | 4318.2× | 1129.6× |
+| metric_inverse | 0.6× | 0.3× | 0.3× |
+| christoffel | 27.3× | 18.9× | 20.6× |
+| riemann | 85.2× | 132.3× | 118.7× |
+| ricci | 76.1× | 36.7× | 260.3× |
+| ricci_scalar | 542.4× | 1787.6× | 572.8× |
+| einstein | 1211.1× | 4435.2× | 1024.0× |
 | weyl | N/A | N/A | N/A |
 
 The metric inverse is the one stage where SymPy/EinsteinPy wins (Symbolica
 pays for its symbolic cofactor expansion); everything downstream is roughly
-20×–4300× faster.  EinsteinPy has no Weyl tensor, so that row is not
+19×–4400× faster.  EinsteinPy has no Weyl tensor, so that row is not
 comparable.
 
 ## 3. Results
@@ -103,80 +111,100 @@ All times are milliseconds; lower is better.  `ratio` is `Zym / Symbolica`
 
 | Stage | Metric | Symbolica | Zym | ratio | speedup |
 |---|---:|---:|---:|---:|---:|
-| metric_inverse | minkowski | 0.161 | **0.134** | 0.83 | 1.20× |
-| metric_inverse | schwarzschild | **0.332** | 0.853 | 2.57 | 0.39× |
-| metric_inverse | flrw | **0.523** | 8.955 | 17.13 | 0.06× |
-| christoffel | minkowski | 0.243 | **0.218** | 0.90 | 1.11× |
-| christoffel | schwarzschild | **0.604** | 0.983 | 1.63 | 0.61× |
-| christoffel | flrw | **0.795** | 6.064 | 7.63 | 0.13× |
-| riemann | minkowski | **0.537** | 0.519 | 0.97 | 1.04× |
-| riemann | schwarzschild | **1.602** | 2.746 | 1.71 | 0.58× |
-| riemann | flrw | **2.310** | 14.372 | 6.22 | 0.16× |
-| ricci | minkowski | **0.021** | 0.031 | 1.45 | 0.69× |
-| ricci | schwarzschild | **0.066** | 0.197 | 3.00 | 0.33× |
-| ricci | flrw | **0.196** | 1.536 | 7.83 | 0.13× |
-| ricci_scalar | minkowski | **0.005** | 0.006 | 1.11 | 0.90× |
-| ricci_scalar | schwarzschild | 0.010 | **0.009** | 0.89 | 1.12× |
-| ricci_scalar | flrw | **0.122** | 0.216 | 1.77 | 0.56× |
-| einstein | minkowski | 0.040 | **0.039** | 0.96 | 1.04× |
-| einstein | schwarzschild | 0.047 | **0.039** | 0.83 | 1.20× |
-| einstein | flrw | **0.331** | 3.021 | 9.12 | 0.11× |
-| weyl | minkowski | 3.178 | **1.931** | 0.61 | 1.65× |
-| weyl | schwarzschild | **4.728** | 5.322 | 1.13 | 0.89× |
-| weyl | flrw | **7.246** | 74.111 | 10.23 | 0.10× |
+| metric_inverse | minkowski | 0.172 | **0.071** | 0.41 | 2.41× |
+| metric_inverse | schwarzschild | 0.361 | **0.324** | 0.90 | 1.12× |
+| metric_inverse | flrw | **0.406** | 0.437 | 1.08 | 0.93× |
+| christoffel | minkowski | 0.259 | **0.113** | 0.44 | 2.29× |
+| christoffel | schwarzschild | 0.601 | **0.372** | 0.62 | 1.62× |
+| christoffel | flrw | 0.643 | **0.483** | 0.75 | 1.33× |
+| riemann | minkowski | 0.540 | **0.264** | 0.49 | 2.05× |
+| riemann | schwarzschild | 1.597 | **1.024** | 0.64 | 1.56× |
+| riemann | flrw | 1.814 | **1.253** | 0.69 | 1.45× |
+| ricci | minkowski | 0.021 | **0.013** | 0.61 | 1.63× |
+| ricci | schwarzschild | **0.065** | 0.077 | 1.19 | 0.84× |
+| ricci | flrw | 0.154 | **0.120** | 0.78 | 1.28× |
+| ricci_scalar | minkowski | 0.005 | **0.004** | 0.79 | 1.26× |
+| ricci_scalar | schwarzschild | 0.009 | **0.007** | 0.71 | 1.40× |
+| ricci_scalar | flrw | **0.099** | 0.165 | 1.67 | 0.60× |
+| einstein | minkowski | 0.046 | **0.020** | 0.43 | 2.35× |
+| einstein | schwarzschild | 0.047 | **0.024** | 0.52 | 1.94× |
+| einstein | flrw | **0.309** | 0.351 | 1.14 | 0.88× |
+| weyl | minkowski | 3.391 | **1.278** | 0.38 | 2.65× |
+| weyl | schwarzschild | 4.587 | **2.021** | 0.44 | 2.27× |
+| weyl | flrw | 5.673 | **4.190** | 0.74 | 1.35× |
 
 ### Geometric means
 
 | Scope | Symbolica / Zym |
 |---|---:|
-| all 21 rows | **0.46×** |
-| Minkowski (7 rows) | **1.06×** |
-| Schwarzschild (7 rows) | **0.66×** |
-| FLRW (7 rows) | **0.14×** |
-| all stages except `metric_inverse` | **0.49×** |
+| all 21 rows | **1.47×** |
+| Minkowski (7 rows) | **2.04×** |
+| Schwarzschild (7 rows) | **1.47×** |
+| FLRW (7 rows) | **1.07×** |
+| all stages except `metric_inverse` | **1.50×** |
 
-Per-stage geometric mean over the three metrics: inverse 0.30×, Christoffel
-0.45×, Riemann 0.46×, Ricci 0.31×, Ricci scalar 0.83×, Einstein 0.52×, Weyl
-0.52×.
+Per-stage geometric mean over the three metrics: inverse 1.36×, Christoffel
+1.70×, Riemann 1.67×, Ricci 1.21×, Ricci scalar 1.02×, Einstein 1.59×, Weyl
+2.01×.
 
 ### Observations
 
-1. **Minkowski is at parity or slightly better with Zym.**  Every stage is
-   within ±2×; Weyl is 1.65× faster (1.93 ms vs 3.18 ms).  This is the
-   constant-coefficient case where no function applications and no
-   cancellation across function atoms are needed.
-2. **Schwarzschild is 1.1–3.0× slower with Zym** except the Ricci scalar and
-   Einstein tensor, where it is slightly faster.  The absolute costs are
-   sub-millisecond to a few milliseconds.
-3. **FLRW is the clear weak spot.**  It is the only benchmark metric with an
-   undefined function `a(t)` and its derivatives.  Zym is 6–17× slower on most
-   stages (Ricci scalar is 1.8×) and 10× slower on Weyl.
-4. **FLRW `metric_inverse` is 17× slower.**  The cofactor expansion performs
-   many `simplify()` calls on minors containing `a(t)`; each call pays for
-   lifting function atoms plus Zym's `together()`.
-5. **FLRW Weyl dominates the wall-clock difference.**  In the Zym run, Weyl
-   alone is 74 ms, versus 6.1 ms Christoffel + 14.4 ms Riemann + 1.5 ms Ricci
-   + 3.0 ms Einstein.  Weyl calls `fully_covariant()` 256 times and simplifies
-   every result, so it amplifies the per-expression gap.
+1. **Zym is faster in 17 of 21 rows.**  The four slower rows are all small,
+   sub-millisecond stages: FLRW `metric_inverse` (0.93×), Schwarzschild
+   `ricci` (0.84×), FLRW `ricci_scalar` (0.60×) and FLRW `einstein` (0.88×).
+2. **The Weyl tensor is Zym's biggest win**: 2.65× on Minkowski, 2.27× on
+   Schwarzschild and 1.35× on FLRW.  Weyl repeatedly calls
+   `fully_covariant()` and simplifies every component, so it amplifies the
+   per-expression advantage.
+3. **Christoffel and Riemann are 1.3–2.3× faster with Zym** for every metric.
+4. **FLRW is now at parity overall** (1.07× geomean).  In revision 1 it was
+   0.14×; the R1 engine removed the function-atom and factored-denominator
+   bottlenecks.  The remaining FLRW losses are the scalar and Einstein stages,
+   which are dominated by a few `simplify()` calls rather than the bulk
+   Christoffel/Riemann/Weyl work.
+5. **The absolute FLRW chain is much shorter**: summing the seven stage
+   medians gives 9.10 ms for Symbolica and 7.00 ms for Zym (1.30×).
 
 ### Variance
 
-WSL2 timing is noisy.  The per-invocation medians for the FLRW rows span:
+WSL2 timing is noisy.  Per-invocation medians span:
 
 | Stage | Symbolica range | Zym range |
 |---|---:|---:|
-| metric_inverse | 0.32–0.90 ms | 8.52–20.71 ms |
-| christoffel | 0.56–1.42 ms | 5.48–13.67 ms |
-| riemann | 1.63–3.80 ms | 12.61–33.20 ms |
-| ricci | 0.13–0.36 ms | 1.41–3.35 ms |
-| ricci_scalar | 0.09–0.21 ms | 0.20–0.51 ms |
-| einstein | 0.23–0.58 ms | 2.79–6.97 ms |
-| weyl | 5.20–12.75 ms | 53.93–123.58 ms |
+| metric_inverse | 0.37–0.68 ms | 0.43–0.55 ms |
+| christoffel | 0.63–0.97 ms | 0.44–0.52 ms |
+| riemann | 1.69–3.14 ms | 1.21–1.28 ms |
+| ricci | 0.15–0.26 ms | 0.12–0.14 ms |
+| ricci_scalar | 0.10–0.19 ms | 0.16–0.17 ms |
+| einstein | 0.27–0.41 ms | 0.33–0.39 ms |
+| weyl | 5.40–9.24 ms | 4.06–4.46 ms |
 
-The medians above are stable across the six invocations even though the first
-invocation of each process tends to be slower (cold caches / CPU frequency).
-No CPU pinning was used; Symbolica's restricted license runs one thread, while
-Zym is free to use its internal worker pool.
+The medians are stable; the first invocation of each process tends to be
+slower (cold caches / CPU frequency).  No CPU pinning was used; Symbolica's
+restricted license runs one thread, while Zym is free to use its internal
+worker pool.
+
+### 3.4 Revision history (pre-R1 vs R1 engine)
+
+Revision 1 used the pre-R1 in-tree build (`52afd37`, extension dated 14:22)
+and the Python lifting adapter.  The R1 column is this report.
+
+| FLRW stage | Rev 1 Zym (ms) | Rev 2 Zym (ms) | improvement |
+|---|---:|---:|---:|
+| metric_inverse | 8.955 | 0.437 | **20.5×** |
+| christoffel | 6.064 | 0.483 | **12.6×** |
+| riemann | 14.372 | 1.253 | **11.5×** |
+| ricci | 1.536 | 0.120 | **12.8×** |
+| ricci_scalar | 0.216 | 0.165 | 1.3× |
+| einstein | 3.021 | 0.351 | **8.6×** |
+| weyl | 74.111 | 4.190 | **17.7×** |
+| **sum** | **100.27** | **7.00** | **14.3×** |
+
+Zym-vs-Symbolica geomean speedups moved from **0.46×** (all rows) and
+**0.14×** (FLRW) in revision 1 to **1.47×** and **1.07×** here.  The
+improvement is larger than the R1 engine's standalone 854-call benchmark
+(68×) because the full Gravica chain also spends time on differentiation,
+loop overhead and the adapter's cleanup check.
 
 ## 4. Correctness validation
 
@@ -218,21 +246,33 @@ These are exactly the expressions produced by the Zym backend.
 
 ### 4.3 Gravica's test suite
 
-With the adapter active, the following test files pass (59 tests):
+With the optimized backend and the final adapter, **all 77 tests pass**:
 
-| Test file | Tests |
-|---|---:|
-| `test_metric.py`, `test_christoffel.py`, `test_riemann.py`, `test_ricci.py`, `test_einstein.py`, `test_weyl.py`, `test_kretschner.py`, `test_flrw.py`, `test_friedmann.py`, `test_indexing.py`, `test_schouten.py` | 42 |
-| `test_bianchi.py` | 3 |
-| `test_de_sitter.py` | 5 |
-| `test_anti_de_sitter.py` | 5 |
-| `test_godel.py` | 4 |
+```
+77 passed in 0.74s
+```
 
-`test_reissner_nordstrom.py` did not finish within 180 s, and
-`test_stress_energy.py` (which uses the Reissner–Nordström fixture) also timed
-out.  A direct Kerr probe was stopped manually after several minutes without
-finishing the Christoffel symbols.  These are performance gaps, not correctness
-failures; the benchmark metrics themselves all pass.
+This includes `test_reissner_nordstrom.py`, `test_kerr.py` and
+`test_stress_energy.py`, which timed out with the pre-R1 build.  The Kerr and
+Reissner–Nordström speedups from the R1 engine (the optimization report cites
+RN Christoffel 513 ms → 0.21 ms and Kerr inverse >90 s → 4.9 ms) are therefore
+visible end-to-end in the test suite.
+
+### 4.4 Native opaque atoms vs the old lifting adapter
+
+The adapter probes native cancellation at import.  On this build it detects
+that `(sin(t)^2-1)/(sin(t)-1)` cancels to `sin(t)+1`, so it leaves
+`together()` untouched and only wraps `cancel()` for the nested-denominator
+cleanup described in §5.2.  A single-process A/B on FLRW:
+
+| Operation | Native opaque atoms | Forced Python lifting |
+|---|---:|---:|
+| FLRW metric inverse | **0.513 ms** | 0.661 ms |
+| FLRW Christoffel 2nd kind | **0.335 ms** | 0.660 ms |
+| Component strings | identical | identical |
+
+The native path is both faster and simpler; the lifting code is retained only
+as a compatibility fallback for pre-R1 Zym builds.
 
 ## 5. Feature gaps and upper-layer fixes
 
@@ -240,61 +280,60 @@ failures; the benchmark metrics themselves all pass.
 |---|---|---|
 | `Expression.num(n)` | no static constructor on `Expr` | adapter attaches `Expression.num` → `zym.Integer` / `Rational` / `Float` |
 | `expr.derivative(var)` | method is named `diff(var)` | adapter aliases `derivative` → `diff` |
-| `expr.replace(old, new)` | `subs()` only accepts symbols | adapter aliases `replace` → `xreplace` (structural replacement) |
+| `expr.replace(old, new)` | `subs()` only accepts symbols | adapter aliases `replace` → `xreplace` (structural replacement); `_FunctionSymbol` proxies are unwrapped |
 | `S("t")` returns an expression usable in arithmetic | `zym.Symbol("t")` | direct mapping |
 | `S("sin")(θ)`, `S("exp")(x)`, `S("a")(t)` | no callable symbols; builtins are module functions and undefined functions need `custom_fun` | adapter returns a small callable proxy for the names Gravica uses as functions (builtins plus `a`, the FLRW scale factor / Kerr spin parameter); other names remain plain symbols |
 | `PrintMode`, `S(name, custom_print=...)` | no per-symbol printer | accepted and ignored (display-only; algebra unaffected) |
-| Rational cancellation with function atoms | **missing**: `together().cancel()` expands instead of cancelling when `sin(θ)`, `a(t)` or `Derivative(...)` appears as an atom | adapter lifts maximal function nodes to temporary symbols, cancels the resulting rational function, then substitutes the function nodes back |
+| Rational cancellation with function atoms | **native since `f1fafd0`**: `together/cancel/rat_normal` lift `sin(...)`, `a(t)`, `Derivative(...)` directly into the polynomial generators | adapter probes this and skips the Python lifting pass; pre-R1 builds fall back to temporary-symbol lifting |
+| Nested fraction inside a factored denominator | `together().cancel()` can leave `(l^2+r^2)/((r^2/l^2+1)*l^2)` (equal to 1) | adapter detects denominator bases containing a negative power and runs `rat_normal()` on the result |
 | `der(n, a(t))` derivative notation | nested `Derivative(Derivative(a(t),t),t)` | mathematically equivalent; the validation maps both to SymPy `Derivative` |
 
-### 5.1 The important gap: cancelling across function atoms
+### 5.1 From Python lifting to native opaque atoms
 
-Zym's cancellation is polynomial/rational over plain symbols.  Treating a
-function application as an atom makes expressions such as
+Revision 1 documented the main gap: Zym's rational kernel treated
+`sin(θ)`, `a(t)` and `Derivative(a(t),t)` as non-polynomial, so
+`together().cancel()` expanded instead of cancelling.  The adapter worked
+around it by replacing maximal `Fun` nodes with temporary symbols, cancelling,
+and substituting back.
+
+Zym's R1 engine (`f1fafd0`) closes that gap natively.  `atom_generators` walks
+the DAG once and assigns a polynomial generator index to every real symbol and
+every maximal opaque atom (`Op::Fun`, extension leaves, non-integer powers).
+No temporary symbols are interned and no `xreplace` runs.  The adapter's
+import-time probe
 
 ```python
-(zym.sin(t)**2 - 1) / (zym.sin(t) - 1)
+((sin(t)**2 - 1) / (sin(t) - 1)).together().cancel() == sin(t) + 1
 ```
 
-come back expanded rather than cancelled:
+returns true on this build, so the lifting fallback is not installed.  The
+fallback remains for older wheels; the A/B in §4.4 force-enables it and
+confirms identical component strings.
+
+### 5.2 The remaining upper-layer pass: nested denominators
+
+The R1 engine deliberately keeps factored denominators in place.  That is a
+large win for Kerr/RN/FLRW, but it has one edge case: a fraction nested inside
+another denominator is not flattened.  For the anti-de Sitter metric inverse,
+Gravica produces
 
 ```text
-(sin(t)^3 - sin(t)^2 - sin(t) + 1)/(sin(t)^2 - 2*sin(t) + 1)
+(l^2 + r^2) / ((r^2/l^2 + 1) * l^2)
 ```
 
-Symbolica returns `sin(t) + 1` (it treats `sin(t)` as an independent
-indeterminate for the purpose of rational cancellation).  The same effect
-occurs for `a(t)`, `Derivative(a(t),t)` and `exp(x)`.
+which is exactly 1, but `together().cancel()` returns it unchanged.  Symbolica
+cancels it.  The adapter now:
 
-The adapter fixes this without touching Zym:
+1. Collects the bases of negative-power factors at the top level
+   (`Mul`/`Add`/`Pow` structure only).
+2. If any base itself contains a negative power, runs `rat_normal()` on the
+   cancelled result.
+3. Otherwise returns the native result unchanged.
 
-1. Walk the expression AST and collect every **maximal** node whose
-   `op_kind == "Fun"` (builtin functions, `custom_fun` applications and
-   `Derivative` nodes).
-2. Replace each distinct node by a cached temporary symbol.
-3. Call Zym's native `together()` / `cancel()` on the resulting expression,
-   which now contains only polynomial symbols.
-4. `xreplace()` the temporary symbols back with the original function nodes
-   before returning.
-
-This is sound because rational cancellation only needs the function values to
-be independent indeterminates; no trigonometric identities are applied, exactly
-as in Symbolica.  It is also essential for FLRW: without the lifting pass,
-native Zym `together().cancel()` left a 1.2 MB uncancelled FLRW Ricci
-expression; with lifting, the same component simplifies to
-`-3*Derivative(Derivative(a(t), t), t)/a(t)`.
-
-The adapter is not the main cost on FLRW.  A `cProfile` run of the full FLRW
-chain (christoffel → weyl) with the adapter shows 854 `simplify()` calls,
-0.092 s total, of which:
-
-* 0.078 s is inside Zym's native `together()` on lifted expressions;
-* 0.005 s is the Python function-lifting walk;
-* 0.003 s is `cancel()`;
-* 0.001 s is `xreplace()` back-substitution.
-
-The remaining gap is therefore Zym's rational-normalisation cost on
-multi-variable expressions, not adapter overhead.
+This keeps the extra pass off the hot path: on the FLRW chain the AST check
+adds roughly 0.9 ms across 854 `simplify()` calls, and `rat_normal()` is only
+invoked when the nested shape is actually present.  The check is included in
+all Zym numbers above.
 
 ## 6. Reproduction
 
@@ -308,17 +347,26 @@ uv venv --python 3.14 .venv-bench
 uv pip install --python .venv-bench/bin/python -e . sympy einsteinpy \
     "symbolica==1.4.0" pytest
 
-# 3. Baseline (Symbolica)
-mkdir -p bench-runs/symbolica/benchmarks
-(cd bench-runs/symbolica && ../../.venv-bench/bin/python ../../benchmarks/run_benchmarks.py)
+# 3. Build an optimized Zym wheel from HEAD (the checked-in
+#    crates/zym-py/dist wheel may predate the R1 engine)
+(cd /home/todd/Code/zym/crates/zym-py && \
+  /home/todd/zym-py-venv/bin/maturin build --release \
+    --out /tmp/zym-wheel --interpreter python3.14)
+uv pip install --python .venv-bench/bin/python \
+    /tmp/zym-wheel/zym-0.1.0-cp314-cp314-manylinux_2_35_x86_64.whl
 
-# 4. Zym backend (adapter + in-tree Zym extension)
-mkdir -p bench-runs/zym/benchmarks
-(cd bench-runs/zym && \
-  PYTHONPATH="$PWD/../../backends/zym_backend:/home/todd/Code/zym/crates/zym-py/python" \
+# 4. Baseline (Symbolica)
+mkdir -p bench-runs/symbolica/benchmarks
+(cd bench-runs/symbolica && \
   ../../.venv-bench/bin/python ../../benchmarks/run_benchmarks.py)
 
-# 5. Correctness cross-check
+# 5. Zym backend (adapter + optimized wheel)
+mkdir -p bench-runs/zym/benchmarks
+(cd bench-runs/zym && \
+  PYTHONPATH="$PWD/../../backends/zym_backend" \
+  ../../.venv-bench/bin/python ../../benchmarks/run_benchmarks.py)
+
+# 6. Correctness cross-check
 ./backends/zym/run_validation.sh
 ```
 
@@ -328,50 +376,45 @@ current working directory, which is why the two runs use separate directories.
 ## 7. Caveats
 
 * **Benchmark scope.**  Only the three metrics covered by upstream
-  `run_benchmarks.py` are measured.  Kerr and Reissner–Nordström are slower in
-  Zym (Kerr did not finish the Christoffel symbols in a several-minute probe),
-  so the headline numbers should not be extrapolated to those spacetimes.
+  `run_benchmarks.py` are measured.  Kerr and Reissner–Nordström now pass their
+  tests quickly, but they are not part of the timed benchmark; the headline
+  numbers should not be extrapolated to them without a dedicated run.
 * **Symbolica licensing.**  The installed Symbolica is the restricted
   one-thread edition.  Zym is not restricted.  The comparison therefore
   measures the configurations as they would run on this machine, not an
   artificially equalised thread budget.
-* **Adapter cost.**  The adapter is Python-level.  Its lifting pass is
-  included in the Zym numbers, which is the fair comparison for "Gravica on
-  Zym" but means the numbers are not a pure Rust-engine comparison.
+* **Adapter cost.**  The adapter is Python-level.  The nested-denominator AST
+  check and the (unused on this build) lifting fallback are included in the Zym
+  numbers, which is the fair comparison for "Gravica on Zym" but means the
+  numbers are not a pure Rust-engine comparison.
 * **Timing noise.**  WSL2 scheduling and CPU frequency variation are visible in
   the per-invocation ranges (especially FLRW Weyl).  Medians over six fresh
   processes are reported; the raw JSON files are retained for inspection.
-* **Zym build.**  The benchmark uses the in-tree extension at
-  `crates/zym-py/python/zym/_zym.cpython-314-x86_64-linux-gnu.so`.  The
-  pre-built wheel in `crates/zym-py/dist/` is older (2026-12-01), lacks
-  `cancel_with_status`/`cancel_exact`, and panicked on the uncancelled FLRW
-  expression; the in-tree build (2026-12-03) contains the guarded cancellation
-  path and was used for all numbers in this report.  The Zym working tree
-  already contained unrelated local changes when this task started and was
-  still being edited by other work during the session; this report made no Zym
-  source edits.  All measurements use the extension binary dated 2026-12-03
-  14:22, not a later rebuild.
+* **Zym build.**  This report uses a wheel built from clean HEAD `b80fc4f` at
+  2026-12-03 19:24.  The checked-in `crates/zym-py/dist/` cp314 wheel dated
+  18:43 predates the R1 engine (`f1fafd0`, 19:13) and reproduced the slow
+  revision-1 numbers; do not use it for these measurements.  No Zym source
+  file was modified by this report.
 * **Display.**  `custom_print` is ignored, so `θ`/`φ` keep their ASCII names in
   Zym output instead of the LaTeX Greek glyphs.  This affects display only.
+* **Revision 1 data.**  The old rows in `bench-runs/{symbolica*,zym*}` were
+  measured with a different Zym build and adapter; they are retained only for
+  the historical comparison in §3.4 and should not be mixed with the revision-2
+  tables.
 
 ## 8. Conclusion
 
-The Zym backend is functionally correct for the entire benchmark suite: all
-1827 tensor components match Symbolica numerically, and 59 Gravica tests pass.
-On constant-coefficient spacetimes (Minkowski) Zym is at parity or slightly
-faster; on Schwarzschild it is within roughly 1.5–3×.  The remaining work is
-performance on spacetimes with symbolic functions: FLRW expressions containing
-`a(t)` and its derivatives are 6–17× slower on most stages, dominated by Zym's
-`together()`-based rational normalisation after function lifting.  The largest
-single opportunity is FLRW Weyl (74 ms vs 7.2 ms), which repeatedly simplifies
-`fully_covariant` components.
+The optimized Zym backend is now faster than Symbolica on the Gravica
+benchmark overall: **1.47× geometric-mean speedup** across the 21
+stage/metric rows, with Minkowski at 2.04×, Schwarzschild at 1.47× and FLRW at
+1.07×.  Zym wins 17 of 21 rows; the four remaining losses are sub-millisecond
+stages.  The largest wins are the Weyl tensor (2.01× geomean) and the
+Christoffel/Riemann chain (1.7×).
 
-Closing the FLRW gap would require either:
-
-1. native cancellation that treats function applications as indeterminates
-   inside the rational kernel (the adapter's lifting pass, moved into Zym), or
-2. a dedicated simplification path for expressions whose only function is a
-   single univariate function `a(t)` and its derivatives, avoiding repeated
-   re-lifting and re-normalisation of the same subexpressions.
+Correctness is unchanged: all 1827 tensor components match Symbolica
+numerically, and the complete Gravica test suite (77 tests, including Kerr and
+Reissner–Nordström) passes.  The R1 opaque-atom engine eliminated the function
+atom cancellation gap that dominated revision 1; the adapter now only keeps a
+small compatibility fallback and a nested-denominator cleanup.
 
 No Zym source changes were made for this report.

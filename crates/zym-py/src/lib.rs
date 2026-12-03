@@ -664,6 +664,8 @@ fn _zym(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_limit, m)?)?;
     m.add_function(wrap_pyfunction!(py_order, m)?)?;
     m.add_function(wrap_pyfunction!(py_rel, m)?)?;
+    m.add_function(wrap_pyfunction!(circuit::sag_simplify, m)?)?;
+    m.add_function(wrap_pyfunction!(circuit::asymptotic_dominant, m)?)?;
     m.add("CANCEL_MAX_OPS", zym_rules::CANCEL_MAX_OPS)?;
     m.add("CANCEL_MAX_TERMS", zym_rules::CANCEL_MAX_TERMS)?;
 

@@ -127,6 +127,12 @@ pub fn expand_parallel(arena: &mut Arena, expr: ExprId) -> ExprId {
     expand_impl(arena, expr)
 }
 
+/// [`expand_parallel`] for callers that only hold a shared [`Arena`]
+/// reference.
+pub fn expand_parallel_ref(arena: &Arena, expr: ExprId) -> ExprId {
+    expand_impl(arena, expr)
+}
+
 /// [`expand_parallel`] followed by [`cancel`], returning a canonical rational
 /// form.
 pub fn expand_parallel_cancel(arena: &mut Arena, expr: ExprId) -> ExprId {
@@ -202,12 +208,25 @@ pub fn fold_parallel(arena: &mut Arena, expr: ExprId) -> ExprId {
     fold_parallel_with_config(arena, expr, &ParallelConfig::default())
 }
 
+/// [`fold_parallel`] for callers that only hold a shared [`Arena`] reference.
+///
+/// This is the same implementation as [`fold_parallel`]; the `&mut` in the
+/// historical signature is not required because every arena mutation goes
+/// through the interior-mutability constructors.
+pub fn fold_parallel_ref(arena: &Arena, expr: ExprId) -> ExprId {
+    fold_parallel_impl(arena, expr, &ParallelConfig::default())
+}
+
 /// [`fold_parallel`] with an explicit [`ParallelConfig`].
 pub fn fold_parallel_with_config(
     arena: &mut Arena,
     expr: ExprId,
     config: &ParallelConfig,
 ) -> ExprId {
+    fold_parallel_impl(arena, expr, config)
+}
+
+fn fold_parallel_impl(arena: &Arena, expr: ExprId, config: &ParallelConfig) -> ExprId {
     let _scratch = ScratchScope::enter(arena);
     let db = RuleDb::new();
     let mut rw = Rewriter::new(arena, &db);

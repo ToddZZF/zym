@@ -10,7 +10,7 @@ use zym_core::{ExprId, SymbolId};
 
 use crate::buffer_check::{self, Checked, Elem, Role};
 use crate::context::{global_state, Context as PyContext, CtxState};
-use crate::error::{type_err, value};
+use crate::error::{expect_expr, type_err, value};
 use crate::expr::{prepare, Coerced, PyExpr};
 
 fn map_error(e: zym_circuit::CircuitError) -> PyErr {
@@ -525,4 +525,147 @@ impl PyAcPlan {
         };
         copy_to_spans(&values, re, im)
     }
+}
+
+// ======================================================================
+// Batch C3: SAG + asymptotic dominant-term truncation
+// ======================================================================
+
+fn read_symbol_list(
+    items: &Bound<'_, PyAny>,
+    ctx: &Arc<CtxState>,
+    what: &str,
+) -> PyResult<Vec<SymbolId>> {
+    let mut out = Vec::new();
+    for item in items.try_iter()? {
+        let item = item?;
+        let expr = item.cast::<PyExpr>().map_err(|_| expect_expr(what))?.get();
+        if !Arc::ptr_eq(expr.state(), ctx) {
+            return Err(value(format!("{what} must belong to the same zym.Context")));
+        }
+        out.push(symbol_of(expr)?);
+    }
+    Ok(out)
+}
+
+fn read_corners(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<f64>>> {
+    let mut out = Vec::new();
+    for row in obj.try_iter()? {
+        out.push(read_f64s(&row?)?);
+    }
+    Ok(out)
+}
+
+/// Error-bounded simplification after generation.
+///
+/// Returns `(simplified_expr, report_dict)`.
+#[pyfunction]
+#[pyo3(signature = (expr, freq_var, params, nominal, omegas, max_mag_err_db=0.5, max_phase_err_deg=2.0, extra_corners=None, fold_parallel=true, cancel_common=true))]
+pub fn sag_simplify(
+    py: Python<'_>,
+    expr: &PyExpr,
+    freq_var: &PyExpr,
+    params: &Bound<'_, PyAny>,
+    nominal: &Bound<'_, PyAny>,
+    omegas: &Bound<'_, PyAny>,
+    max_mag_err_db: f64,
+    max_phase_err_deg: f64,
+    extra_corners: Option<&Bound<'_, PyAny>>,
+    fold_parallel: bool,
+    cancel_common: bool,
+) -> PyResult<Py<PyAny>> {
+    let ctx = Arc::clone(expr.state());
+    if !Arc::ptr_eq(freq_var.state(), &ctx) {
+        return Err(value("freq_var must belong to the same zym.Context"));
+    }
+    let freq = symbol_of(freq_var)?;
+    let params = read_symbol_list(params, &ctx, "params")?;
+    let nominal = read_f64s(nominal)?;
+    let omegas = read_f64s(omegas)?;
+    let extra_corners = match extra_corners {
+        Some(obj) if !obj.is_none() => read_corners(obj)?,
+        _ => Vec::new(),
+    };
+    let cfg = zym_circuit::SagConfig {
+        max_mag_err_db,
+        max_phase_err_deg,
+        omegas,
+        extra_corners,
+        fold_parallel,
+        cancel_common,
+        ..zym_circuit::SagConfig::default()
+    };
+    let expr_id = expr.id();
+    let run_ctx = Arc::clone(&ctx);
+    let (expr_out, report) = py.detach(move || -> PyResult<_> {
+        let arena = run_ctx.read()?;
+        let result = zym_circuit::sag_simplify(&arena, expr_id, freq, &params, &nominal, &cfg)
+            .map_err(map_error)?;
+        Ok((result.expr, result.report))
+    })?;
+    let out_expr = Bound::new(py, PyExpr::new(Arc::clone(&ctx), expr_out))?;
+    let dict = PyDict::new(py);
+    dict.set_item("original_terms", report.original_terms)?;
+    dict.set_item("kept_terms", report.kept_terms)?;
+    dict.set_item("dropped_terms", report.dropped_terms)?;
+    dict.set_item("original_ops", report.original_ops)?;
+    dict.set_item("simplified_ops", report.simplified_ops)?;
+    dict.set_item("max_mag_err_db", report.max_mag_err_db)?;
+    dict.set_item("max_phase_err_deg", report.max_phase_err_deg)?;
+    dict.set_item("worst_omega", report.worst_omega)?;
+    dict.set_item("verified_corners", report.verified_corners)?;
+    dict.set_item("drop_trials", report.drop_trials)?;
+    dict.set_item("prune_us", report.prune_us)?;
+    let tuple = pyo3::types::PyTuple::new(py, [out_expr.into_any(), dict.into_any()])?;
+    Ok(tuple.into_any().unbind())
+}
+
+fn read_weights(obj: &Bound<'_, PyAny>, ctx: &Arc<CtxState>) -> PyResult<Vec<(SymbolId, i32)>> {
+    let items = if obj.hasattr("items")? {
+        obj.call_method0("items")?
+    } else {
+        obj.clone()
+    };
+    let mut out = Vec::new();
+    for item in items.try_iter()? {
+        let item = item?;
+        let pair: Vec<Bound<'_, PyAny>> = item.try_iter()?.collect::<PyResult<_>>()?;
+        if pair.len() != 2 {
+            return Err(value("weights must be (symbol, integer) pairs"));
+        }
+        let expr = pair[0]
+            .cast::<PyExpr>()
+            .map_err(|_| expect_expr("weights keys"))?
+            .get();
+        if !Arc::ptr_eq(expr.state(), ctx) {
+            return Err(value("weights must belong to the same zym.Context"));
+        }
+        let weight: i64 = pair[1].extract()?;
+        let weight = i32::try_from(weight)
+            .map_err(|_| value("asymptotic weight must fit in a signed 32-bit integer"))?;
+        out.push((symbol_of(expr)?, weight));
+    }
+    Ok(out)
+}
+
+/// Exact leading-order (or `order_keep`-corrected) asymptotic truncation.
+#[pyfunction]
+#[pyo3(signature = (expr, weights, order_keep=0, fold_parallel=true))]
+pub fn asymptotic_dominant(
+    py: Python<'_>,
+    expr: &PyExpr,
+    weights: &Bound<'_, PyAny>,
+    order_keep: u32,
+    fold_parallel: bool,
+) -> PyResult<PyExpr> {
+    let ctx = Arc::clone(expr.state());
+    let weights = read_weights(weights, &ctx)?;
+    let expr_id = expr.id();
+    let run_ctx = Arc::clone(&ctx);
+    let out = py.detach(move || -> PyResult<ExprId> {
+        let arena = run_ctx.read()?;
+        zym_circuit::asymptotic_dominant(&arena, expr_id, &weights, order_keep, fold_parallel)
+            .map_err(map_error)
+    })?;
+    Ok(PyExpr::new(ctx, out))
 }

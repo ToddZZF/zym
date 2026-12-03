@@ -12,14 +12,19 @@
 //!   reuse for 1,000+ devices.
 //! * [`batch`] — parallel batch solving/compilation and multi-corner ×
 //!   multi-frequency parameter grids.
+//! * [`sag`] — error-bounded simplification after generation with Phase 7B
+//!   Micro-JIT certification.
+//! * [`asymptotic`] — exact weighted dominant-order truncation.
 //!
 //! The crate never constructs Arena nodes on the semi-symbolic or compiled AC
 //! paths: numeric values stay in `SPoly` / `f64` form from stamping through
 //! solving.
 
 pub mod ac_plan;
+pub mod asymptotic;
 pub mod batch;
 pub mod netlist;
+pub mod sag;
 pub mod semi_symbolic;
 pub mod stamp;
 pub mod symbolic;
@@ -106,11 +111,13 @@ impl From<zym_jit::JitError> for CircuitError {
 }
 
 pub use ac_plan::{AcPlanOptions, AcSweepError, SparseAcPlan};
+pub use asymptotic::asymptotic_dominant;
 pub use batch::{
     compile_batch, compile_batch_parallel, solve_mna_batch, solve_semi_symbolic_batch,
     sweep_param_grid_complex_soa, sweep_param_grid_real, BatchCompileStats,
 };
 pub use netlist::{BranchId, ElemValue, Element, Netlist, NodeId, Subcircuit, GND};
+pub use sag::{sag_simplify, SagConfig, SagReport, SagResult};
 pub use semi_symbolic::{solve_semi_symbolic, SemiSymbolicPlan, SemiSymbolicTransfer};
 pub use stamp::ResistorStamp;
 pub use symbolic::{
