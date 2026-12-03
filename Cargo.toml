@@ -159,3 +159,8 @@ harness = false
 name = "p7a_simd_math"
 path = "benches/p7a_simd_math.rs"
 harness = false
+
+[[bench]]
+name = "r1_rational_perf"
+path = "benches/r1_rational_perf.rs"
+harness = false

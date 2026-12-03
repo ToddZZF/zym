@@ -427,6 +427,224 @@ impl MPoly {
         Ok(result)
     }
 
+    /// Converts a polynomial DAG whose generators may include **opaque atom**
+    /// expressions (`sin(x)`, `a(t)`, `x^(1/2)`, `pi`, ...).
+    ///
+    /// Symbol generator entries are still matched by symbol identity. Every
+    /// non-`Sym` generator is matched by its hash-consed [`ExprId`]: the atom
+    /// node becomes one indeterminate and its descendants are not inspected,
+    /// so no temporary symbols are ever registered in the arena. Inside an
+    /// atom, nodes that are also reachable from outside are still converted
+    /// when they are rational; anything non-rational is marked skipped and
+    /// only fails the conversion if a parent outside the atom actually needs
+    /// it.
+    ///
+    /// This is the native opaque-atom lift used by the rational engine:
+    /// `MPoly::to_dag` already accepts arbitrary generator expressions, so the
+    /// round trip maps each atom straight back to its original `ExprId`.
+    pub fn from_dag_atoms_in(
+        arena: &Arena,
+        region: RegionKind,
+        root: ExprId,
+        gens: &[ExprId],
+        ord: Ordering,
+    ) -> Result<MPoly, PolyError> {
+        if gens.iter().all(|&g| arena.op(g) == Op::Sym) {
+            // No opaque atoms: keep the original fast path (and its error
+            // semantics) unchanged.
+            return Self::from_dag_in(arena, region, root, gens, ord);
+        }
+        let ctx = MPolyCtx::new_in(region, gens.len(), ord);
+        let big = arena.big_for(region);
+        let mut gen_index: StdHashMap<u32, usize, FixedState> =
+            StdHashMap::with_hasher(FixedState::default());
+        let mut atom_index: StdHashMap<ExprId, usize, FixedState> =
+            StdHashMap::with_hasher(FixedState::default());
+        for (i, &g) in gens.iter().enumerate() {
+            let n = arena.node(g);
+            if n.op() == Op::Sym {
+                gen_index.insert(n.payload, i);
+            } else {
+                atom_index.insert(g, i);
+            }
+        }
+        // Every node strictly inside an atom. Only consulted for nodes that
+        // are not themselves generators.
+        let mut covered: StdHashMap<ExprId, (), FixedState> =
+            StdHashMap::with_hasher(FixedState::default());
+        {
+            let mut stack: Vec<ExprId> = Vec::new();
+            for &g in gens.iter() {
+                if atom_index.contains_key(&g) {
+                    stack.extend(arena.children_of(g).iter().copied());
+                }
+            }
+            while let Some(id) = stack.pop() {
+                if covered.insert(id, ()).is_some() {
+                    continue;
+                }
+                let n = arena.node(id);
+                if !n.is_leaf() {
+                    stack.extend(arena.children_of(id).iter().copied());
+                }
+            }
+        }
+
+        enum Entry {
+            Poly(MPoly),
+            Skipped,
+        }
+        let mut memo: Vec<Entry> = Vec::new();
+        let mut slot_of: StdHashMap<ExprId, u32, FixedState> =
+            StdHashMap::with_hasher(FixedState::default());
+        let mut vars = vec![0u64; gens.len()];
+        for item in arena.post_order(root) {
+            let id = match item {
+                Ok((id, _)) => id,
+                Err(_) => return Err(PolyError::ExponentTooLarge),
+            };
+            if slot_of.contains_key(&id) {
+                continue;
+            }
+            let mut skipped = false;
+            let p = if let Some(&gi) = atom_index.get(&id) {
+                vars.fill(0);
+                vars[gi] = 1;
+                MPoly::term_from_vars(&ctx, &vars, Coeff8::ONE)
+            } else if covered.contains_key(&id)
+                && !matches!(arena.op(id), Op::Zero | Op::Int | Op::Rat | Op::Sym)
+            {
+                // Strictly inside an atom and opaque from the polynomial
+                // point of view: do not evaluate the subtree at all. A parent
+                // outside the atom that needs this node reports NonPolynomial
+                // (value-preserving fallback), never a wrong polynomial.
+                skipped = true;
+                MPoly::zero(&ctx)
+            } else {
+                let n = arena.node(id);
+                match n.op() {
+                    Op::Zero => MPoly::zero(&ctx),
+                    Op::Int | Op::Rat => {
+                        let c = arena.coeff_of(id).unwrap();
+                        MPoly::constant(&ctx, arena.coeff_for(region, c))
+                    }
+                    Op::Sym => match gen_index.get(&n.payload) {
+                        Some(&gi) => {
+                            vars.fill(0);
+                            vars[gi] = 1;
+                            MPoly::term_from_vars(&ctx, &vars, Coeff8::ONE)
+                        }
+                        None => {
+                            skipped = true;
+                            MPoly::zero(&ctx)
+                        }
+                    },
+                    Op::Add => {
+                        let mut acc: Option<MPoly> = None;
+                        for &c in arena.children_of(id) {
+                            let cp = match slot_of.get(&c).and_then(|&s| match &memo[s as usize] {
+                                Entry::Poly(p) => Some(p),
+                                Entry::Skipped => None,
+                            }) {
+                                Some(p) => p,
+                                None => {
+                                    skipped = true;
+                                    break;
+                                }
+                            };
+                            acc = Some(match acc {
+                                Some(a) => add_polys_move(a, cp, arena),
+                                None => cp.clone(),
+                            });
+                        }
+                        if skipped {
+                            MPoly::zero(&ctx)
+                        } else {
+                            acc.unwrap_or_else(|| MPoly::zero(&ctx))
+                        }
+                    }
+                    Op::Mul => {
+                        let mut acc: Option<MPoly> = None;
+                        for &c in arena.children_of(id) {
+                            let cp = match slot_of.get(&c).and_then(|&s| match &memo[s as usize] {
+                                Entry::Poly(p) => Some(p),
+                                Entry::Skipped => None,
+                            }) {
+                                Some(p) => p,
+                                None => {
+                                    skipped = true;
+                                    break;
+                                }
+                            };
+                            acc = Some(match acc {
+                                Some(a) => crate::mul::mul(&a, cp, arena),
+                                None => cp.clone(),
+                            });
+                        }
+                        if skipped {
+                            MPoly::zero(&ctx)
+                        } else {
+                            acc.unwrap_or_else(|| MPoly::one(&ctx))
+                        }
+                    }
+                    Op::Pow => {
+                        let ch = arena.children_of(id);
+                        let e = match arena
+                            .coeff_of(ch[1])
+                            .and_then(|c| c.to_i64(big))
+                            .filter(|&e| e >= 0)
+                        {
+                            Some(e) if e <= u32::MAX as i64 => e as u64,
+                            _ => {
+                                skipped = true;
+                                0
+                            }
+                        };
+                        if skipped {
+                            MPoly::zero(&ctx)
+                        } else {
+                            match slot_of.get(&ch[0]).and_then(|&s| match &memo[s as usize] {
+                                Entry::Poly(p) => Some(p),
+                                Entry::Skipped => None,
+                            }) {
+                                Some(base) => pow_monomial(base, e, arena)
+                                    .unwrap_or_else(|| pow_poly(base, e, arena)),
+                                None => {
+                                    skipped = true;
+                                    MPoly::zero(&ctx)
+                                }
+                            }
+                        }
+                    }
+                    // Not an atom generator: the node is only legal if it is
+                    // inside one (or otherwise reachable only from skipped
+                    // parents), so record it as skipped and let the lookup
+                    // decide.
+                    Op::Fun | Op::Ext => {
+                        skipped = true;
+                        MPoly::zero(&ctx)
+                    }
+                }
+            };
+            memo.push(if skipped {
+                Entry::Skipped
+            } else {
+                Entry::Poly(p)
+            });
+            slot_of.insert(id, (memo.len() - 1) as u32);
+        }
+        let slot = *slot_of.get(&root).ok_or(PolyError::NonPolynomial)?;
+        let mut result = match &mut memo[slot as usize] {
+            Entry::Poly(p) => std::mem::replace(p, MPoly::zero(&ctx)),
+            Entry::Skipped => return Err(PolyError::NonPolynomial),
+        };
+        // A covered node that is reachable from outside also participates in
+        // the polynomial; if it is non-rational the lookup above has already
+        // reported the failure honestly.
+        result.normalize(arena);
+        Ok(result)
+    }
+
     pub fn to_dag(&self, arena: &Arena, kind: RegionKind, gens: &[ExprId]) -> ExprId {
         let nvars = self.ctx.nvars;
         let mut vars = vec![0u64; nvars];

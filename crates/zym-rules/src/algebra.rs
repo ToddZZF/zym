@@ -133,30 +133,6 @@ fn expand_pow(arena: &Arena, region: RegionKind, base: ExprId, exp: ExprId) -> E
     acc
 }
 
-fn expand_node(arena: &Arena, region: RegionKind, id: ExprId) -> Option<ExprId> {
-    match arena.op(id) {
-        Op::Mul => Some(expand_mul(arena, region, arena.children_of(id))),
-        Op::Pow => {
-            let ch = arena.children_of(id);
-            if ch.len() == 2 {
-                // `0^negative` is undefined; leave it alone instead of
-                // materializing an invalid reciprocal.
-                if arena.op(ch[0]) == Op::Zero {
-                    if let Some((n, _)) = crate::engine::expr_rational(arena, ch[1]) {
-                        if n <= 0 {
-                            return None;
-                        }
-                    }
-                }
-                Some(expand_pow(arena, region, ch[0], ch[1]))
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
 /// Returns the region of a whole-expression polynomial, or `None` when the
 /// expression is not a pure `Add`/`Mul`/`Pow` tree over numbers and symbols
 /// with small non-negative integer exponents.
@@ -195,6 +171,1241 @@ fn pure_poly_region(arena: &Arena, root: ExprId) -> Option<RegionKind> {
     region
 }
 
+// ----------------------------------------------------------------------
+// Opaque atoms and structural fast paths
+// ----------------------------------------------------------------------
+
+/// Small exponent of a `Pow`/coefficient leaf, resolved from its own region.
+#[inline]
+fn int_exp(arena: &Arena, id: ExprId) -> Option<i64> {
+    let coeff = arena.coeff_of(id)?;
+    arena.coeff_to_i64(region_of(id), coeff)
+}
+
+/// A maximal non-polynomial node that participates as an independent
+/// indeterminate: any function/extension application, a power with a
+/// non-integer exponent, or a non-numeric extension leaf.
+#[inline]
+fn is_opaque_atom(arena: &Arena, id: ExprId) -> bool {
+    match arena.op(id) {
+        Op::Fun | Op::Ext => true,
+        Op::Pow => {
+            let ch = arena.children_of(id);
+            ch.len() != 2 || int_exp(arena, ch[1]).is_none()
+        }
+        _ => false,
+    }
+}
+
+/// Visited-set with a stack-resident fast path; upgrades to a hash set only
+/// for expressions that exceed the inline capacity.
+enum Seen {
+    Small(smallvec::SmallVec<[ExprId; 32]>),
+    Large(HashSet<ExprId>),
+}
+
+impl Seen {
+    #[inline]
+    fn new() -> Self {
+        Seen::Small(smallvec::SmallVec::new())
+    }
+
+    /// Returns `true` when `id` was not present before.
+    #[inline]
+    fn insert(&mut self, id: ExprId) -> bool {
+        match self {
+            Seen::Small(ids) => {
+                if ids.contains(&id) {
+                    return false;
+                }
+                if ids.len() == 32 {
+                    let mut set = HashSet::with_capacity(64);
+                    set.extend(ids.iter().copied());
+                    set.insert(id);
+                    *self = Seen::Large(set);
+                    return true;
+                }
+                ids.push(id);
+                true
+            }
+            Seen::Large(set) => set.insert(id),
+        }
+    }
+}
+
+/// The generators of the native rational engine: every real symbol (sorted by
+/// name) followed by every maximal opaque atom (sorted by `ExprId`).
+///
+/// Atoms are mapped directly to `MPoly` variable indices. No temporary symbol
+/// is ever interned and no `xreplace` pass runs.
+struct AtomGens {
+    gens: Vec<ExprId>,
+    atom_count: usize,
+}
+
+impl AtomGens {
+    #[inline]
+    fn convert(
+        &self,
+        arena: &Arena,
+        region: RegionKind,
+        expr: ExprId,
+        ord: Ordering,
+    ) -> Result<MPoly, zym_poly::mpoly::PolyError> {
+        if self.atom_count == 0 {
+            MPoly::from_dag_in(arena, region, expr, &self.gens, ord)
+        } else {
+            MPoly::from_dag_atoms_in(arena, region, expr, &self.gens, ord)
+        }
+    }
+}
+
+/// Collects the symbols and maximal opaque atoms reachable from `roots`.
+fn atom_generators(arena: &Arena, roots: &[ExprId], region: RegionKind) -> AtomGens {
+    let mut syms: Vec<SymbolId> = Vec::new();
+    let mut atoms: Vec<ExprId> = Vec::new();
+    let mut seen = Seen::new();
+    let mut stack: Vec<ExprId> = roots.to_vec();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        if is_opaque_atom(arena, id) {
+            atoms.push(id);
+            continue;
+        }
+        match arena.op(id) {
+            Op::Sym => {
+                let payload = arena.node(id).payload;
+                if !syms.iter().any(|s| s.0 == payload) {
+                    syms.push(SymbolId(payload));
+                }
+            }
+            Op::Zero | Op::Int | Op::Rat => {}
+            _ => stack.extend(arena.children_of(id).iter().copied()),
+        }
+    }
+    syms.zym_stable_by(|a, b| arena.symbols.name(*a).cmp(arena.symbols.name(*b)));
+    atoms.zym_stable_by_key(|a| a.0);
+    let atom_count = atoms.len();
+    let mut gens: Vec<ExprId> = syms.iter().map(|&s| arena.intern_sym(region, s)).collect();
+    gens.extend(atoms);
+    AtomGens { gens, atom_count }
+}
+
+/// Node budget for the shape scans behind the no-op fast paths.
+///
+/// The scans are deliberately allocation-free. Hash-consed expressions may
+/// share subtrees, so the budget bounds the work on pathological DAGs; each
+/// scan falls back to the conservative answer (do the real work / not flat)
+/// when exceeded.
+const SHAPE_SCAN_BUDGET: usize = 512;
+
+/// `true` when the expression contains a negative integer power outside any
+/// opaque atom, i.e. a denominator that `together` / `cancel` may handle.
+fn contains_negative_power(arena: &Arena, root: ExprId) -> bool {
+    let mut stack: smallvec::SmallVec<[ExprId; 16]> = smallvec::smallvec![root];
+    let mut budget = SHAPE_SCAN_BUDGET;
+    while let Some(id) = stack.pop() {
+        budget = budget.saturating_sub(1);
+        if budget == 0 {
+            // Unknown shape: run the exact pathway rather than miss work.
+            return true;
+        }
+        if is_opaque_atom(arena, id) {
+            continue;
+        }
+        match arena.op(id) {
+            Op::Pow => {
+                let ch = arena.children_of(id);
+                if let Some(e) = ch.get(1).and_then(|&e| int_exp(arena, e)) {
+                    if e < 0 {
+                        return true;
+                    }
+                    stack.push(ch[0]);
+                }
+            }
+            Op::Add | Op::Mul => stack.extend(arena.children_of(id).iter().copied()),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// One-pass summary of the shape facts the no-op fast paths need.
+#[derive(Clone, Copy)]
+struct Shape {
+    /// Already an expanded polynomial tree (no distribution needed).
+    flat: bool,
+    /// A rational coefficient leaf occurs outside an opaque atom.
+    has_rat: bool,
+    /// A negative integer power occurs outside an opaque atom.
+    has_neg_pow: bool,
+}
+
+/// Computes [`Shape`] in a single budgeted traversal.
+fn poly_shape(arena: &Arena, root: ExprId) -> Shape {
+    let mut shape = Shape {
+        flat: true,
+        has_rat: false,
+        has_neg_pow: false,
+    };
+    let mut stack: smallvec::SmallVec<[ExprId; 16]> = smallvec::smallvec![root];
+    let mut budget = SHAPE_SCAN_BUDGET;
+    while let Some(id) = stack.pop() {
+        budget = budget.saturating_sub(1);
+        if budget == 0 {
+            // Unknown shape: conservatively run the full pathway.
+            return Shape {
+                flat: false,
+                has_rat: true,
+                has_neg_pow: true,
+            };
+        }
+        match arena.op(id) {
+            Op::Zero | Op::Int | Op::Sym => {}
+            Op::Rat => shape.has_rat = true,
+            Op::Fun | Op::Ext | Op::Add => {
+                stack.extend(arena.children_of(id).iter().copied());
+            }
+            Op::Mul => {
+                for &c in arena.children_of(id) {
+                    match arena.op(c) {
+                        Op::Add | Op::Mul => shape.flat = false,
+                        Op::Pow => {
+                            let ch = arena.children_of(c);
+                            if ch.len() != 2 {
+                                shape.flat = false;
+                            } else {
+                                match int_exp(arena, ch[1]) {
+                                    Some(e) if e > 0 => {
+                                        if matches!(arena.op(ch[0]), Op::Add | Op::Mul | Op::Pow) {
+                                            shape.flat = false;
+                                        }
+                                    }
+                                    Some(_) => shape.flat = false,
+                                    None => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    stack.push(c);
+                }
+            }
+            Op::Pow => {
+                let ch = arena.children_of(id);
+                if ch.len() != 2 {
+                    shape.flat = false;
+                } else {
+                    match int_exp(arena, ch[1]) {
+                        Some(e) if e > 0 => {
+                            if !matches!(arena.op(ch[0]), Op::Sym | Op::Fun | Op::Ext) {
+                                // A positive power of a sum or product needs
+                                // the distribution pass.
+                                shape.flat = false;
+                            }
+                            stack.push(ch[0]);
+                        }
+                        Some(e) => {
+                            shape.flat = false;
+                            if e < 0 {
+                                shape.has_neg_pow = true;
+                                // Nothing else matters once a denominator is
+                                // present: both callers take their working
+                                // path.
+                                return shape;
+                            }
+                        }
+                        None => stack.push(ch[0]),
+                    }
+                }
+            }
+        }
+    }
+    shape
+}
+
+/// `true` when the expression is already an expanded polynomial tree.
+fn poly_is_flat(arena: &Arena, root: ExprId) -> bool {
+    poly_shape(arena, root).flat
+}
+
+/// A single multiplicative factor that `together` can keep without expanding.
+fn is_flat_factor(arena: &Arena, id: ExprId) -> bool {
+    match arena.op(id) {
+        Op::Zero | Op::Int | Op::Rat | Op::Sym | Op::Fun | Op::Ext => true,
+        Op::Add => poly_is_flat(arena, id),
+        Op::Pow => {
+            let ch = arena.children_of(id);
+            if ch.len() != 2 {
+                return false;
+            }
+            match int_exp(arena, ch[1]) {
+                Some(e) if e > 0 => matches!(arena.op(ch[0]), Op::Sym | Op::Fun | Op::Ext),
+                Some(_) => false,
+                None => true,
+            }
+        }
+        Op::Mul => false,
+    }
+}
+
+/// Splits a flat quotient into `(numerator, denominator)` without the
+/// memoised recursive `rat_parts` traversal. `None` for shapes with nested
+/// fractions, which need the full pass.
+fn flat_quotient_parts(
+    arena: &Arena,
+    region: RegionKind,
+    root: ExprId,
+) -> Option<(ExprId, ExprId)> {
+    match arena.op(root) {
+        Op::Mul => {
+            let mut nums: smallvec::SmallVec<[ExprId; 8]> = smallvec::SmallVec::new();
+            let mut dens: smallvec::SmallVec<[ExprId; 8]> = smallvec::SmallVec::new();
+            for &c in arena.children_of(root) {
+                if arena.op(c) == Op::Pow {
+                    let ch = arena.children_of(c);
+                    if ch.len() == 2 {
+                        if let Some(e) = int_exp(arena, ch[1]).filter(|&e| e < 0) {
+                            if contains_negative_power(arena, ch[0]) {
+                                return None;
+                            }
+                            let k = e.checked_neg()?;
+                            dens.push(if k == 1 {
+                                ch[0]
+                            } else {
+                                arena.pow(region, ch[0], arena.int(region, k))
+                            });
+                            continue;
+                        }
+                    }
+                }
+                if !is_flat_factor(arena, c) {
+                    return None;
+                }
+                nums.push(c);
+            }
+            Some((arena.mul(region, &nums), arena.mul(region, &dens)))
+        }
+        Op::Pow => {
+            let ch = arena.children_of(root);
+            if ch.len() != 2 {
+                return None;
+            }
+            let e = int_exp(arena, ch[1]).filter(|&e| e < 0)?;
+            if contains_negative_power(arena, ch[0]) {
+                return None;
+            }
+            let k = e.checked_neg()?;
+            let den = if k == 1 {
+                ch[0]
+            } else {
+                arena.pow(region, ch[0], arena.int(region, k))
+            };
+            Some((ExprId::ONE, den))
+        }
+        _ => None,
+    }
+}
+
+/// Top-level multiplicative split without any shape checks. Used by the
+/// pre-scratch `cancel` pass, whose consumers treat an `Add` factor as opaque
+/// and never descend into it.
+fn quotient_parts_structural(
+    arena: &Arena,
+    region: RegionKind,
+    root: ExprId,
+) -> Option<(ExprId, ExprId)> {
+    match arena.op(root) {
+        Op::Mul => {
+            let mut nums: smallvec::SmallVec<[ExprId; 8]> = smallvec::SmallVec::new();
+            let mut dens: smallvec::SmallVec<[ExprId; 8]> = smallvec::SmallVec::new();
+            for &c in arena.children_of(root) {
+                if arena.op(c) == Op::Pow {
+                    let ch = arena.children_of(c);
+                    if ch.len() == 2 {
+                        if let Some(e) = int_exp(arena, ch[1]).filter(|&e| e < 0) {
+                            let k = e.checked_neg()?;
+                            dens.push(if k == 1 {
+                                ch[0]
+                            } else {
+                                arena.pow(region, ch[0], arena.int(region, k))
+                            });
+                            continue;
+                        }
+                    }
+                }
+                nums.push(c);
+            }
+            Some((arena.mul(region, &nums), arena.mul(region, &dens)))
+        }
+        Op::Pow => {
+            let ch = arena.children_of(root);
+            if ch.len() != 2 {
+                return None;
+            }
+            let e = int_exp(arena, ch[1]).filter(|&e| e < 0)?;
+            let k = e.checked_neg()?;
+            let den = if k == 1 {
+                ch[0]
+            } else {
+                arena.pow(region, ch[0], arena.int(region, k))
+            };
+            Some((ExprId::ONE, den))
+        }
+        _ => None,
+    }
+}
+
+/// A quotient already in `together` normal form: fractions only occur as
+/// top-level reciprocal factors, and no rational base hides a nested fraction.
+fn is_flat_quotient(arena: &Arena, root: ExprId) -> bool {
+    match arena.op(root) {
+        Op::Mul => {
+            for &c in arena.children_of(root) {
+                let is_negative_pow = if arena.op(c) == Op::Pow {
+                    let ch = arena.children_of(c);
+                    ch.len() == 2 && matches!(int_exp(arena, ch[1]), Some(e) if e < 0)
+                } else {
+                    false
+                };
+                if is_negative_pow {
+                    let ch = arena.children_of(c);
+                    if contains_negative_power(arena, ch[0]) {
+                        return false;
+                    }
+                } else if !is_flat_factor(arena, c) {
+                    return false;
+                }
+            }
+            true
+        }
+        Op::Pow => {
+            let ch = arena.children_of(root);
+            ch.len() == 2
+                && matches!(int_exp(arena, ch[1]), Some(e) if e < 0)
+                && !contains_negative_power(arena, ch[0])
+        }
+        _ => false,
+    }
+}
+
+// ----------------------------------------------------------------------
+// Factored denominators
+// ----------------------------------------------------------------------
+
+/// Inline capacity for a factored denominator (Kerr/RN rarely exceed four
+/// distinct factors; `SmallVec` keeps the hot path allocation-free).
+const DEN_INLINE: usize = 8;
+type FactorVec = smallvec::SmallVec<[(ExprId, u32); DEN_INLINE]>;
+
+#[inline]
+fn factor_bump(out: &mut FactorVec, key: ExprId, e: u32) -> Option<()> {
+    if let Some(entry) = out.iter_mut().find(|(k, _)| *k == key) {
+        entry.1 = entry.1.checked_add(e)?;
+    } else {
+        out.push((key, e));
+    }
+    Some(())
+}
+
+#[inline]
+fn factor_max(out: &mut FactorVec, key: ExprId, e: u32) -> Option<()> {
+    if let Some(entry) = out.iter_mut().find(|(k, _)| *k == key) {
+        entry.1 = entry.1.max(e);
+    } else {
+        out.push((key, e));
+    }
+    Some(())
+}
+
+#[inline]
+fn factor_get(factors: &[(ExprId, u32)], key: ExprId) -> u32 {
+    factors
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, e)| *e)
+        .unwrap_or(0)
+}
+
+/// Cheap deterministic negative-leading test used to normalise `1 - x` and
+/// `x - 1` to the same structural factor key.
+fn term_is_negative(arena: &Arena, id: ExprId) -> bool {
+    match arena.op(id) {
+        Op::Int | Op::Rat => arena
+            .coeff_of(id)
+            .map(|c| arena.coeff_is_negative(region_of(id), c))
+            .unwrap_or(false),
+        Op::Mul => match arena.children_of(id).first() {
+            Some(&c) if matches!(arena.op(c), Op::Int | Op::Rat) => term_is_negative(arena, c),
+            _ => false,
+        },
+        Op::Pow => {
+            let ch = arena.children_of(id);
+            match ch.get(1).and_then(|&e| int_exp(arena, e)) {
+                Some(e) if e.rem_euclid(2) == 1 => term_is_negative(arena, ch[0]),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// `true` when `id` is best represented with a negated key (`1 - x` -> sign
+/// `-1`, key `x - 1`). The result is always exact: a caller that flips the key
+/// also multiplies the numerator by the same sign.
+fn is_negative_leading(arena: &Arena, id: ExprId) -> bool {
+    if arena.op(id) != Op::Add {
+        return term_is_negative(arena, id);
+    }
+    let mut has_nonconstant = false;
+    let mut all_nonconstant_negative = true;
+    let mut all_constant_negative = true;
+    for &c in arena.children_of(id) {
+        let constant = matches!(arena.op(c), Op::Int | Op::Rat);
+        let negative = term_is_negative(arena, c);
+        if constant {
+            if !negative {
+                all_constant_negative = false;
+            }
+        } else {
+            has_nonconstant = true;
+            if !negative {
+                all_nonconstant_negative = false;
+            }
+        }
+    }
+    if has_nonconstant {
+        all_nonconstant_negative
+    } else {
+        all_constant_negative
+    }
+}
+
+/// Exact structural negation that stays in canonical form: negation is
+/// distributed over a sum so `-(1 - x)` becomes `x - 1` (not `-1*(1 - x)`).
+fn negate_normalized(arena: &Arena, region: RegionKind, id: ExprId) -> ExprId {
+    match arena.op(id) {
+        Op::Int | Op::Rat => arena.neg(region, id),
+        Op::Add => {
+            let terms: Vec<ExprId> = arena
+                .children_of(id)
+                .iter()
+                .map(|&c| negate_normalized(arena, region, c))
+                .collect();
+            arena.add(region, &terms)
+        }
+        Op::Pow => {
+            let ch = arena.children_of(id);
+            if ch.len() != 2 {
+                return arena.neg(region, id);
+            }
+            match int_exp(arena, ch[1]) {
+                Some(e) if e.rem_euclid(2) == 0 => id,
+                Some(_) => arena.neg(region, arena.pow(region, ch[0], ch[1])),
+                None => arena.neg(region, id),
+            }
+        }
+        _ => arena.neg(region, id),
+    }
+}
+
+/// `sqrt(id)` when `id` is a visible perfect square (`x^2`, `4*x^2`, `1`).
+fn visible_sqrt(arena: &Arena, region: RegionKind, id: ExprId) -> Option<ExprId> {
+    match arena.op(id) {
+        Op::Int => {
+            let v = int_exp(arena, id)?;
+            if v < 0 {
+                return None;
+            }
+            let r = (v as f64).sqrt() as i64;
+            if r * r == v {
+                Some(arena.int(region, r))
+            } else {
+                None
+            }
+        }
+        Op::Pow => {
+            let ch = arena.children_of(id);
+            if ch.len() == 2 && int_exp(arena, ch[1]) == Some(2) {
+                Some(ch[0])
+            } else {
+                None
+            }
+        }
+        Op::Mul => {
+            let mut coeff = 1i64;
+            let mut rest: Vec<ExprId> = Vec::new();
+            for &c in arena.children_of(id) {
+                match arena.op(c) {
+                    Op::Int => {
+                        let v = int_exp(arena, c)?;
+                        if v < 0 {
+                            return None;
+                        }
+                        coeff = coeff.checked_mul(v)?;
+                    }
+                    Op::Pow => {
+                        let ch = arena.children_of(c);
+                        if ch.len() == 2 && int_exp(arena, ch[1]) == Some(2) {
+                            rest.push(ch[0]);
+                        } else {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            let r = (coeff as f64).sqrt() as i64;
+            if r * r != coeff {
+                return None;
+            }
+            rest.push(arena.int(region, r));
+            Some(arena.mul(region, &rest))
+        }
+        _ => None,
+    }
+}
+
+/// Factors a two-term difference of squares `a^2 - b^2` into `(a-b)(a+b)`.
+///
+/// This is the one factorization `together` performs structurally: it is
+/// cheap, exact, and covers `x^2 - 1`, `r^2 - a^2`, ... without ever invoking
+/// the multivariate factorizer on an expanded denominator.
+fn split_difference_of_squares(
+    arena: &Arena,
+    region: RegionKind,
+    add: ExprId,
+) -> Option<(ExprId, ExprId)> {
+    let terms = arena.children_of(add);
+    if terms.len() != 2 {
+        return None;
+    }
+    let (mut pos, mut neg) = (terms[0], terms[1]);
+    if term_is_negative(arena, pos) {
+        std::mem::swap(&mut pos, &mut neg);
+    }
+    if !term_is_negative(arena, neg) {
+        return None;
+    }
+    let neg_abs = negate_normalized(arena, region, neg);
+    let a = visible_sqrt(arena, region, pos)?;
+    let b = visible_sqrt(arena, region, neg_abs)?;
+    if a == b || a == ExprId::ZERO || b == ExprId::ZERO {
+        return None;
+    }
+    let diff = arena.sub(region, a, b);
+    let sum = arena.add(region, &[a, b]);
+    Some((diff, sum))
+}
+
+/// Accumulates a factored denominator.
+struct DenSplit {
+    factors: FactorVec,
+    coeff: i128,
+    negative: bool,
+}
+
+impl DenSplit {
+    fn new() -> Self {
+        Self {
+            factors: FactorVec::new(),
+            coeff: 1,
+            negative: false,
+        }
+    }
+
+    fn push_factor(
+        &mut self,
+        arena: &Arena,
+        region: RegionKind,
+        base: ExprId,
+        mult: u32,
+        normalize_sign: bool,
+        factor_squares: bool,
+    ) -> Option<()> {
+        let (key, flip) = if normalize_sign && is_negative_leading(arena, base) {
+            (negate_normalized(arena, region, base), true)
+        } else {
+            (base, false)
+        };
+        if flip && mult % 2 == 1 {
+            self.negative = !self.negative;
+        }
+        if factor_squares && arena.op(key) == Op::Add {
+            if let Some((f1, f2)) = split_difference_of_squares(arena, region, key) {
+                factor_bump(&mut self.factors, f1, mult)?;
+                factor_bump(&mut self.factors, f2, mult)?;
+                return Some(());
+            }
+        }
+        factor_bump(&mut self.factors, key, mult)
+    }
+
+    fn add_numeric(&mut self, value: i64, mult: u32) -> Option<()> {
+        if value == 0 {
+            return None;
+        }
+        if value < 0 && mult % 2 == 1 {
+            self.negative = !self.negative;
+        }
+        let v = (value.unsigned_abs() as i128).checked_pow(mult)?;
+        self.coeff = self.coeff.checked_mul(v)?;
+        Some(())
+    }
+
+    /// Splits `den` into prime structural factors. Returns `false` for shapes
+    /// that need the generic path (e.g. a rational leaf inside the
+    /// denominator).
+    fn consume(
+        &mut self,
+        arena: &Arena,
+        region: RegionKind,
+        den: ExprId,
+        normalize_sign: bool,
+        factor_squares: bool,
+    ) -> bool {
+        let mut stack: smallvec::SmallVec<[(ExprId, u32); 16]> = smallvec::smallvec![(den, 1)];
+        while let Some((id, mult)) = stack.pop() {
+            match arena.op(id) {
+                Op::Zero => return false,
+                Op::Int => {
+                    let Some(v) = int_exp(arena, id) else {
+                        return false;
+                    };
+                    if self.add_numeric(v, mult).is_none() {
+                        return false;
+                    }
+                }
+                Op::Rat => return false,
+                Op::Mul => {
+                    for &c in arena.children_of(id) {
+                        stack.push((c, mult));
+                    }
+                }
+                Op::Pow => {
+                    let ch = arena.children_of(id);
+                    if ch.len() != 2 {
+                        return false;
+                    }
+                    let Some(e) = int_exp(arena, ch[1]) else {
+                        return false;
+                    };
+                    if e <= 0 {
+                        return false;
+                    }
+                    let Some(m) = (e as u32).checked_mul(mult) else {
+                        return false;
+                    };
+                    if arena.op(ch[0]) == Op::Mul {
+                        for &c in arena.children_of(ch[0]) {
+                            stack.push((c, m));
+                        }
+                    } else if matches!(arena.op(ch[0]), Op::Int | Op::Rat) {
+                        // A numeric power on its own: fold it.
+                        let Some(v) = int_exp(arena, ch[0]) else {
+                            return false;
+                        };
+                        if self.add_numeric(v, m).is_none() {
+                            return false;
+                        }
+                    } else if self
+                        .push_factor(arena, region, ch[0], m, normalize_sign, factor_squares)
+                        .is_none()
+                    {
+                        return false;
+                    }
+                }
+                _ => {
+                    if self
+                        .push_factor(arena, region, id, mult, normalize_sign, factor_squares)
+                        .is_none()
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+fn coeff_from_i128(arena: &Arena, region: RegionKind, v: i128) -> Coeff8 {
+    Coeff8::from_i128(v, arena.big_for(region))
+}
+
+fn coeff_lcm(a: Coeff8, b: Coeff8, big: &BigArena) -> Option<Coeff8> {
+    let g = a.gcd(b, big)?;
+    let q = a.div_exact(g, big)?;
+    Some(q.mul(b, big))
+}
+
+/// Flattens one numerator term into a monomial factor map over the same
+/// `ExprId` keys the denominator split uses. Non-multiplicative nodes (sums,
+/// functions, symbolic powers) are opaque factors.
+fn term_monomial(
+    arena: &Arena,
+    term: ExprId,
+    out: &mut smallvec::SmallVec<[(ExprId, u32); 8]>,
+) -> bool {
+    let mut stack: smallvec::SmallVec<[(ExprId, u32); 16]> = smallvec::smallvec![(term, 1)];
+    while let Some((id, mult)) = stack.pop() {
+        match arena.op(id) {
+            Op::Zero => return false,
+            Op::Int | Op::Rat | Op::Sym | Op::Fun | Op::Ext | Op::Add => {
+                if factor_bump(out, id, mult).is_none() {
+                    return false;
+                }
+            }
+            Op::Mul => {
+                for &c in arena.children_of(id) {
+                    stack.push((c, mult));
+                }
+            }
+            Op::Pow => {
+                let ch = arena.children_of(id);
+                if ch.len() != 2 {
+                    return false;
+                }
+                match int_exp(arena, ch[1]) {
+                    Some(e) if e > 0 => {
+                        let Some(m) = (e as u32).checked_mul(mult) else {
+                            return false;
+                        };
+                        if arena.op(ch[0]) == Op::Mul {
+                            for &c in arena.children_of(ch[0]) {
+                                stack.push((c, m));
+                            }
+                        } else if factor_bump(out, ch[0], m).is_none() {
+                            return false;
+                        }
+                    }
+                    Some(_) => return false,
+                    None => {
+                        if factor_bump(out, id, mult).is_none() {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Cancels a denominator that is a pure monomial over symbols / opaque atoms
+/// directly against every numerator term.
+///
+/// Returns `Some` exactly when the denominator has this shape; the returned
+/// pair is then fully reduced with respect to it (a zero minimum exponent means
+/// the monomial is coprime and no polynomial GCD can find anything). This is
+/// the `a(t)^2 * r^2 * sin(theta)^2` fast path: no `MPoly` conversion, no
+/// `zym_factor::gcd`, no expansion.
+fn try_monomial_cancel(
+    arena: &Arena,
+    region: RegionKind,
+    num: ExprId,
+    den: ExprId,
+) -> Option<(ExprId, ExprId, bool)> {
+    if num == ExprId::ZERO {
+        return Some((ExprId::ZERO, ExprId::ONE, true));
+    }
+    let mut split = DenSplit::new();
+    if !split.consume(arena, region, den, false, false) {
+        return None;
+    }
+    // A numeric scale is handled by the polynomial route; sums are not
+    // monomials and must keep their factored/GCD treatment.
+    if split.coeff != 1 || split.negative {
+        return None;
+    }
+    if split
+        .factors
+        .iter()
+        .any(|&(b, _)| matches!(arena.op(b), Op::Add | Op::Mul))
+    {
+        return None;
+    }
+    if split.factors.is_empty() {
+        return Some((num, ExprId::ONE, true));
+    }
+    let terms: smallvec::SmallVec<[ExprId; 16]> = if arena.op(num) == Op::Add {
+        arena.children_of(num).iter().copied().collect()
+    } else {
+        smallvec::smallvec![num]
+    };
+    let mut monos: Vec<smallvec::SmallVec<[(ExprId, u32); 8]>> = Vec::with_capacity(terms.len());
+    for &t in &terms {
+        let mut m = smallvec::SmallVec::new();
+        if !term_monomial(arena, t, &mut m) {
+            return None;
+        }
+        monos.push(m);
+    }
+    let mut mins: smallvec::SmallVec<[u32; 8]> = smallvec::smallvec![u32::MAX; split.factors.len()];
+    for m in &monos {
+        for (i, &(key, _)) in split.factors.iter().enumerate() {
+            mins[i] = mins[i].min(factor_get(m, key));
+        }
+    }
+    if mins.iter().all(|&m| m == 0) {
+        // No factor divides every term: the denominator is coprime.
+        return Some((num, den, false));
+    }
+    let mut new_terms: Vec<ExprId> = Vec::with_capacity(terms.len());
+    let mut rebuilt: smallvec::SmallVec<[ExprId; 8]> = smallvec::SmallVec::new();
+    for m in monos.iter() {
+        rebuilt.clear();
+        for &(key, e) in m.iter() {
+            let reduce = split
+                .factors
+                .iter()
+                .position(|&(k, _)| k == key)
+                .map(|i| mins[i])
+                .unwrap_or(0);
+            let left = e.saturating_sub(reduce);
+            if left == 0 {
+                continue;
+            }
+            rebuilt.push(if left == 1 {
+                key
+            } else {
+                arena.pow(region, key, arena.int(region, left as i64))
+            });
+        }
+        new_terms.push(if rebuilt.is_empty() {
+            ExprId::ONE
+        } else {
+            arena.mul(region, &rebuilt)
+        });
+    }
+    let new_num = arena.add(region, &new_terms);
+    let mut den_factors: smallvec::SmallVec<[ExprId; 8]> = smallvec::SmallVec::new();
+    for (i, &(key, e)) in split.factors.iter().enumerate() {
+        let left = e.saturating_sub(mins[i]);
+        if left > 0 {
+            den_factors.push(if left == 1 {
+                key
+            } else {
+                arena.pow(region, key, arena.int(region, left as i64))
+            });
+        }
+    }
+    let new_den = arena.mul(region, &den_factors);
+    Some((new_num, new_den, true))
+}
+
+/// A term's numerator plus its factored denominator.
+struct TermParts {
+    num: ExprId,
+    coeff_den: Coeff8,
+    den: FactorVec,
+    negative: bool,
+}
+
+/// Splits one expanded term into numerator and factored denominator.
+fn term_parts(arena: &Arena, region: RegionKind, term: ExprId) -> Option<TermParts> {
+    let (num, den) = num_den(arena, region, term);
+    let mut split = DenSplit::new();
+    if !split.consume(arena, region, den, true, true) {
+        return None;
+    }
+    let coeff_den = coeff_from_i128(arena, region, split.coeff);
+    if coeff_den.is_zero(arena.big_for(region)) {
+        return None;
+    }
+    Some(TermParts {
+        num,
+        coeff_den,
+        den: split.factors,
+        negative: split.negative,
+    })
+}
+
+/// Builds a scaled numerator term. The product is deliberately left
+/// unexpanded, matching the historical `together` DAG and keeping the
+/// numerator cheap to assemble; `cancel` / `expand` distribute on demand.
+fn scaled_term(arena: &Arena, region: RegionKind, factors: &[ExprId]) -> ExprId {
+    arena.mul(region, factors)
+}
+
+/// Structural common-denominator combination: factor-wise LCM over
+/// hash-consed denominator factors, never expanding the denominator product.
+fn together_factored(arena: &Arena, expanded: ExprId) -> Option<ExprId> {
+    let region = base_region();
+    if arena.op(expanded) != Op::Add {
+        return Some(expanded);
+    }
+    let terms = arena.children_of(expanded);
+    let big = arena.big_for(region);
+    let mut parts: Vec<TermParts> = Vec::with_capacity(terms.len());
+    let mut lcm: FactorVec = FactorVec::new();
+    let mut lcm_coeff = Coeff8::ONE;
+    for &t in terms {
+        let p = term_parts(arena, region, t)?;
+        lcm_coeff = coeff_lcm(lcm_coeff, p.coeff_den, big)?;
+        for &(k, e) in &p.den {
+            factor_max(&mut lcm, k, e)?;
+        }
+        parts.push(p);
+    }
+    // Build the factored common denominator once. `base_nodes[j]` is the
+    // factor and `pow_nodes[j]` its `max`-th power, reused for the terms that
+    // are missing the whole power.
+    let mut base_nodes: Vec<ExprId> = Vec::with_capacity(lcm.len());
+    let mut pow_nodes: Vec<ExprId> = Vec::with_capacity(lcm.len());
+    for &(key, max) in &lcm {
+        base_nodes.push(key);
+        pow_nodes.push(if max == 1 {
+            key
+        } else {
+            arena.pow(region, key, arena.int(region, max as i64))
+        });
+    }
+    let mut den_factors: Vec<ExprId> = pow_nodes.clone();
+    if !lcm_coeff.is_one(big) {
+        den_factors.push(arena.intern_int(region, lcm_coeff));
+    }
+    let d_expr = arena.mul(region, &den_factors);
+
+    let mut nums: Vec<ExprId> = Vec::with_capacity(parts.len());
+    let mut factors: smallvec::SmallVec<[ExprId; 8]> = smallvec::SmallVec::new();
+    for p in &parts {
+        factors.clear();
+        factors.push(p.num);
+        if p.negative {
+            factors.push(arena.int(region, -1));
+        }
+        for (j, &(key, max)) in lcm.iter().enumerate() {
+            let have = factor_get(&p.den, key);
+            if max > have {
+                let e = max - have;
+                factors.push(if e == max {
+                    pow_nodes[j]
+                } else if e == 1 {
+                    base_nodes[j]
+                } else {
+                    arena.pow(region, key, arena.int(region, e as i64))
+                });
+            }
+        }
+        if p.coeff_den != lcm_coeff {
+            let scale = lcm_coeff.div_exact(p.coeff_den, big)?;
+            if !scale.is_one(big) {
+                factors.push(arena.intern_int(region, scale));
+            }
+        }
+        nums.push(scaled_term(arena, region, &factors));
+    }
+    let n_expr = arena.add(region, &nums);
+    Some(mul_inv(arena, n_expr, d_expr))
+}
+
+/// Expanded traversal with a memo, used instead of allocating a `Rewriter`
+/// and a rule database per call. Fun/Ext children are still expanded (their
+/// arguments are ordinary expressions); only the distribution rules are
+/// specialised.
+fn expand_bottom_up(arena: &Arena, region: RegionKind, root: ExprId) -> ExprId {
+    let mut memo: HashMap<ExprId, ExprId> = HashMap::new();
+    let mut stack: Vec<(ExprId, usize)> = vec![(root, 0)];
+    while let Some(&(id, next)) = stack.last() {
+        let children = arena.children_of(id);
+        if next < children.len() {
+            let c = children[next];
+            stack.last_mut().expect("non-empty").1 += 1;
+            if c != id && !memo.contains_key(&c) {
+                stack.push((c, 0));
+            }
+            continue;
+        }
+        stack.pop();
+        let out = match arena.op(id) {
+            Op::Zero | Op::Int | Op::Rat | Op::Sym => id,
+            Op::Add => {
+                let mut changed = false;
+                let mut new_children: Vec<ExprId> = Vec::with_capacity(children.len());
+                for &c in children {
+                    let nc = memo.get(&c).copied().unwrap_or(c);
+                    changed |= nc != c;
+                    new_children.push(nc);
+                }
+                if changed {
+                    arena.add(region, &new_children)
+                } else {
+                    id
+                }
+            }
+            Op::Mul => {
+                let mut new_children: Vec<ExprId> = Vec::with_capacity(children.len());
+                for &c in children {
+                    new_children.push(memo.get(&c).copied().unwrap_or(c));
+                }
+                expand_mul(arena, region, &new_children)
+            }
+            Op::Pow => {
+                if children.len() != 2 {
+                    id
+                } else {
+                    let base = memo.get(&children[0]).copied().unwrap_or(children[0]);
+                    let exp = memo.get(&children[1]).copied().unwrap_or(children[1]);
+                    // `0^negative` is undefined; leave it alone instead of
+                    // materializing an invalid reciprocal.
+                    let undefined = arena.op(base) == Op::Zero
+                        && crate::engine::expr_rational(arena, exp)
+                            .map(|(n, _)| n <= 0)
+                            .unwrap_or(false);
+                    if undefined {
+                        id
+                    } else {
+                        expand_pow(arena, region, base, exp)
+                    }
+                }
+            }
+            Op::Fun | Op::Ext => {
+                let mut new_children: Vec<ExprId> = Vec::with_capacity(children.len());
+                let mut changed = false;
+                for &c in children {
+                    let nc = memo.get(&c).copied().unwrap_or(c);
+                    changed |= nc != c;
+                    new_children.push(nc);
+                }
+                if changed {
+                    crate::engine::rebuild_node(arena, region, id, &new_children)
+                } else {
+                    id
+                }
+            }
+        };
+        memo.insert(id, out);
+    }
+    memo.get(&root).copied().unwrap_or(root)
+}
+
+/// Expansion for `together`: the numerator distributes normally, but the base
+/// of a negative power is a **denominator factor** and keeps its shape.
+///
+/// Expanding `(Σ² Δ)^-1` into `Σ_expanded^-2 * Δ^-1` is exactly the exponential
+/// blow-up the factored LCM avoids: `Σ = r² + a²cos²θ` squared is already a
+/// six-term polynomial, and its square a much larger one. Inside a reciprocal
+/// the traversal therefore rebuilds products and powers verbatim (only
+/// expanding nested fraction structure), so `together` sees `Σ²` and `Δ` as
+/// the factors the author wrote.
+fn expand_for_together(arena: &Arena, region: RegionKind, root: ExprId) -> ExprId {
+    let mut memo: HashMap<(ExprId, bool), ExprId> = HashMap::new();
+    let mut stack: Vec<(ExprId, usize, bool)> = vec![(root, 0, false)];
+    while let Some(&(id, next, in_den)) = stack.last() {
+        let children = arena.children_of(id);
+        if next < children.len() {
+            let c = children[next];
+            stack.last_mut().expect("non-empty").1 += 1;
+            // A reciprocal's base is a denominator product; the exponent is an
+            // ordinary numerator. Function arguments are ordinary expressions.
+            let child_den = if in_den {
+                arena.op(id) != Op::Fun && arena.op(id) != Op::Ext
+            } else if arena.op(id) == Op::Pow && children.len() == 2 {
+                if next == 0 {
+                    int_exp(arena, children[1]).map(|e| e < 0).unwrap_or(false)
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if c != id && !memo.contains_key(&(c, child_den)) {
+                stack.push((c, 0, child_den));
+            }
+            continue;
+        }
+        stack.pop();
+        let out = match arena.op(id) {
+            Op::Zero | Op::Int | Op::Rat | Op::Sym => id,
+            Op::Fun | Op::Ext => {
+                let mut new_children: Vec<ExprId> = Vec::with_capacity(children.len());
+                let mut changed = false;
+                for &c in children {
+                    let nc = memo.get(&(c, false)).copied().unwrap_or(c);
+                    changed |= nc != c;
+                    new_children.push(nc);
+                }
+                if changed {
+                    crate::engine::rebuild_node(arena, region, id, &new_children)
+                } else {
+                    id
+                }
+            }
+            Op::Add => {
+                let mut new_children: Vec<ExprId> = Vec::with_capacity(children.len());
+                let mut changed = false;
+                for &c in children {
+                    let nc = memo.get(&(c, in_den)).copied().unwrap_or(c);
+                    changed |= nc != c;
+                    new_children.push(nc);
+                }
+                if changed {
+                    arena.add(region, &new_children)
+                } else {
+                    id
+                }
+            }
+            Op::Mul => {
+                let mut new_children: Vec<ExprId> = Vec::with_capacity(children.len());
+                let mut changed = false;
+                for &c in children {
+                    let nc = memo.get(&(c, in_den)).copied().unwrap_or(c);
+                    changed |= nc != c;
+                    new_children.push(nc);
+                }
+                if in_den {
+                    // Keep the denominator product factored: no distribution
+                    // over sums.
+                    if changed {
+                        arena.mul(region, &new_children)
+                    } else {
+                        id
+                    }
+                } else {
+                    expand_mul(arena, region, &new_children)
+                }
+            }
+            Op::Pow => {
+                if children.len() != 2 {
+                    id
+                } else {
+                    let exp_id = children[1];
+                    let negative = int_exp(arena, exp_id).map(|e| e < 0).unwrap_or(false);
+                    let base_mode = in_den || negative;
+                    let base = memo
+                        .get(&(children[0], base_mode))
+                        .copied()
+                        .unwrap_or(children[0]);
+                    let exp = memo.get(&(exp_id, false)).copied().unwrap_or(exp_id);
+                    if in_den {
+                        // A factor (including `Σ²`) stays a factor.
+                        if base == children[0] && exp == exp_id {
+                            id
+                        } else {
+                            arena.pow(region, base, exp)
+                        }
+                    } else {
+                        let undefined = arena.op(base) == Op::Zero
+                            && crate::engine::expr_rational(arena, exp)
+                                .map(|(n, _)| n <= 0)
+                                .unwrap_or(false);
+                        if undefined {
+                            id
+                        } else {
+                            expand_pow(arena, region, base, exp)
+                        }
+                    }
+                }
+            }
+        };
+        memo.insert((id, in_den), out);
+    }
+    memo.get(&(root, false)).copied().unwrap_or(root)
+}
+
 /// Exact expansion: distributes `Mul` over `Add`, expands non-negative
 /// integer powers (up to [`MAX_EXPAND_EXPONENT`]) and reassociates through the
 /// canonical constructors. The result is promoted to the base region.
@@ -203,6 +1414,16 @@ fn pure_poly_region(arena: &Arena, root: ExprId) -> Option<RegionKind> {
 /// exponentiation + the Johnson multiplier) and materialized once, which
 /// avoids re-interning every intermediate monomial in the generic DAG pass.
 pub fn expand(arena: &Arena, expr: ExprId) -> ExprId {
+    let _stage = zym_core::timer("r1.expand");
+    // An already-flat polynomial needs no distribution: return it unchanged
+    // (promoting a scratch expression as usual).
+    if poly_is_flat(arena, expr) {
+        return if expr.is_scratch() {
+            arena.promote_to_base(expr)
+        } else {
+            expr
+        };
+    }
     // A pathological expansion can exhaust the chunked arena; returning the
     // input unchanged is value-preserving and keeps the caller alive.
     if !arena.has_headroom(64) {
@@ -232,19 +1453,16 @@ pub fn expand(arena: &Arena, expr: ExprId) -> ExprId {
             }
         }
     }
-    use crate::engine::Rewriter;
-    let db = crate::engine::RuleDb::new();
-    let mut rw = Rewriter::new(arena, &db);
-    // A rule-free bottom-up pass first expands inner nodes; running it twice
-    // catches powers produced by distributing a previous level.
-    let mut out = rw.bottom_up(expr, |ctx, id| expand_node(ctx.arena, ctx.region, id));
-    for _ in 0..4 {
-        let next = rw.bottom_up(out, |ctx, id| expand_node(ctx.arena, ctx.region, id));
-        if next == out {
-            break;
-        }
-        out = next;
-    }
+    // One memoised bottom-up pass expands every child before its parent, so a
+    // power that produces products of sums is fully distributed by
+    // `expand_pow`. (The old generic path re-ran a full rewriter up to five
+    // times and allocated a `RuleDb` per call.)
+    //
+    // Reconstruction happens in Scratch, exactly like the old `Rewriter`
+    // default: intermediate big coefficients are then reclaimed by
+    // `reset_scratch` instead of accumulating in `base_big`, and promotion
+    // content-dedupes the final values.
+    let out = expand_bottom_up(arena, RegionKind::Scratch, expr);
     arena.promote_to_base(out)
 }
 
@@ -560,6 +1778,7 @@ pub fn cancel_exact(arena: &Arena, expr: ExprId) -> ExprId {
 }
 
 fn cancel_impl(arena: &Arena, expr: ExprId, exact: bool) -> (ExprId, CancelStatus) {
+    let _stage = zym_core::timer("r1.cancel");
     // Very large inputs (thousands of DAG nodes, e.g. the adjugate-like
     // numerators a 16x16 symbolic solve produces) cost seconds in the exact
     // multivariate GCD while the value cannot change: cancellation only
@@ -569,54 +1788,157 @@ fn cancel_impl(arena: &Arena, expr: ExprId, exact: bool) -> (ExprId, CancelStatu
     if !exact && arena.count_ops(expr) > CANCEL_MAX_OPS as u32 {
         return (expr, CancelStatus::SkippedOpsLimit);
     }
+    // Zero-cost polynomial exit: there is no denominator anywhere outside an
+    // opaque atom, so no MPoly conversion or scratch scope is needed. An
+    // already-flat polynomial is also already collected; an unexpanded one is
+    // distributed once (this keeps the historical like-term collection).
+    let shape = poly_shape(arena, expr);
+    if !shape.has_neg_pow {
+        let out = if shape.flat {
+            lift_base(arena, expr)
+        } else {
+            let _scratch = zym_core::ScratchScope::enter(arena);
+            expand(arena, expr)
+        };
+        return (out, CancelStatus::Exact);
+    }
+    // Pre-scratch exact pass in the input's own region: monomial
+    // denominators and difference-of-squares ratios need neither a scratch
+    // scope nor an `MPoly` conversion.
+    {
+        let home = region_of(expr);
+        if let Some((pnum, pden)) = quotient_parts_structural(arena, home, expr) {
+            if pden != ExprId::ONE {
+                if let Some((rn, rd, changed)) = try_monomial_cancel(arena, home, pnum, pden) {
+                    if !changed {
+                        return (lift_base(arena, expr), CancelStatus::Exact);
+                    }
+                    let out = build_fraction(arena, home, rn, rd);
+                    return (lift_base(arena, out), CancelStatus::Exact);
+                }
+                if let Some(out) = cancel_difference_of_squares(arena, pnum, pden) {
+                    return (lift_base(arena, out), CancelStatus::Exact);
+                }
+            }
+        }
+    }
     let _scratch = zym_core::ScratchScope::enter(arena);
     let region = RegionKind::Scratch;
-    let reduced = cancel_common_factors(arena, region, expr);
-    let structural = reduced.is_some();
+    let reduced = {
+        let _t = zym_core::timer("r1.cancel.common");
+        cancel_common_factors(arena, region, expr)
+    };
     let (num, den) = match reduced {
         Some(parts) => parts,
-        None => num_den(arena, region, expr),
+        None => {
+            let _t = zym_core::timer("r1.cancel.num_den");
+            match flat_quotient_parts(arena, region, expr) {
+                Some(parts) => parts,
+                None => num_den(arena, region, expr),
+            }
+        }
     };
     if den == ExprId::ONE {
-        return (
-            if structural {
-                arena.promote_to_base(num)
-            } else {
-                expand(arena, expr)
-            },
-            CancelStatus::Exact,
-        );
+        return (arena.promote_to_base(num), CancelStatus::Exact);
+    }
+    // Pure monomial denominator (symbols / opaque atoms): cancel term-wise in
+    // one linear scan, with zero MPoly conversions and zero GCD calls.
+    if let Some((rn, rd, changed)) = try_monomial_cancel(arena, region, num, den) {
+        if !changed {
+            // Already reduced with respect to the monomial: the input itself
+            // is the cheapest canonical answer.
+            return (lift_base(arena, expr), CancelStatus::Exact);
+        }
+        let out = build_fraction(arena, region, rn, rd);
+        return (arena.promote_to_base(out), CancelStatus::Exact);
+    }
+    // A two-term difference-of-squares numerator against a matching sum
+    // denominator: `(sin(t)^2 - 1)/(sin(t) - 1)` is factored structurally and
+    // cancels with zero polynomial arithmetic.
+    if let Some(out) = cancel_difference_of_squares(arena, num, den) {
+        return (arena.promote_to_base(out), CancelStatus::Exact);
+    }
+    // A single small sum denominator: exact trial division before the
+    // polynomial GCD, so `(x^2-1)/(x-1)` and `(sin(t)^2-1)/(sin(t)-1)`
+    // reduce in one exact division. Large numerators keep the historical
+    // guard semantics and fall through.
+    if arena.op(den) == Op::Add && arena.children_of(den).len() <= 32 {
+        let gens = atom_generators(arena, &[num, den], RegionKind::Base);
+        if !gens.gens.is_empty() {
+            if let (Ok(mut pnum), Ok(pden)) = (
+                gens.convert(arena, region, num, Ordering::Lex),
+                gens.convert(arena, region, den, Ordering::Lex),
+            ) {
+                if pnum.len() <= 128 && !pden.is_empty() {
+                    let big = arena.big_for(region);
+                    let mut canceled = 0u32;
+                    while canceled < 64 {
+                        match pnum.divides(&pden, big) {
+                            Some(q) => {
+                                pnum = q;
+                                canceled += 1;
+                            }
+                            None => break,
+                        }
+                    }
+                    if canceled > 0 {
+                        let n_expr = pnum.to_dag(arena, region, &gens.gens);
+                        let left = canceled - 1;
+                        let out = if left == 0 {
+                            n_expr
+                        } else {
+                            let d = if left == 1 {
+                                den
+                            } else {
+                                arena.pow(region, den, arena.int(region, left as i64))
+                            };
+                            let inv = arena.pow(region, d, arena.int(region, -1));
+                            arena.mul(region, &[n_expr, inv])
+                        };
+                        return (arena.promote_to_base(out), CancelStatus::Exact);
+                    }
+                }
+            }
+        }
     }
     let fallback = |arena: &Arena| {
         // SymPy's ``cancel`` returns a canonical numerator/denominator pair even
         // when the two share no factor. Distributing the numerator over the
         // denominator (``expand``) would lose that rational form.
-        if den == ExprId::ONE {
-            return if structural {
-                arena.promote_to_base(num)
-            } else {
-                expand(arena, expr)
-            };
-        }
-        // SymPy expands both sides of a canonical fraction. That keeps the
-        // rational form while still collapsing nested identities such as
-        // `(a/sqrt(3)^2 + 1) * sqrt(3)^2`.
+        //
+        // Only the numerator is expanded: a factored denominator must stay a
+        // product. Expanding `Σ^3 Δ^3` is exactly the exponential blowup this
+        // path exists to avoid, and `N * (D1*D2)^-1` is the same value.
+        let _t = zym_core::timer("r1.cancel.fallback");
         let numerator = expand(arena, num);
-        let denominator = expand(arena, den);
-        let inv = arena.pow(region, denominator, arena.int(region, -1));
+        let inv = arena.pow(region, den, arena.int(region, -1));
         arena.promote_to_base(arena.mul(region, &[numerator, inv]))
     };
-    let syms = collect_symbols(arena, &[num, den]);
-    if syms.is_empty() {
+    // The old exact path expects a whole expression. Preserve the guard
+    // semantics for a denominator that is a single unfactored sum (`x^2-1`,
+    // `x^2-2x+1`, a 210-term polynomial): only a structurally factored
+    // denominator gets the cheap trial-division route.
+    let den_is_sum = arena.op(den) == Op::Add;
+    let mut split = DenSplit::new();
+    if !den_is_sum && split.consume(arena, region, den, false, true) && !split.factors.is_empty() {
+        if let Some(out) = try_factored_cancel(arena, region, num, den, &split, exact) {
+            return (arena.promote_to_base(out), CancelStatus::Exact);
+        }
+    }
+    let gens = atom_generators(arena, &[num, den], RegionKind::Base);
+    if gens.gens.is_empty() {
+        // Constant-only rational expression: there is no polynomial variable
+        // to convert over, and the numeric fallback is exact.
         return (fallback(arena), CancelStatus::Exact);
     }
-    let gens = symbol_generators(arena, &syms, RegionKind::Base);
+    let _mpoly = zym_core::timer("r1.cancel.mpoly");
     let (Ok(pnum), Ok(pden)) = (
-        MPoly::from_dag_in(arena, region, num, &gens, Ordering::Lex),
-        MPoly::from_dag_in(arena, region, den, &gens, Ordering::Lex),
+        gens.convert(arena, region, num, Ordering::Lex),
+        gens.convert(arena, region, den, Ordering::Lex),
     ) else {
         return (fallback(arena), CancelStatus::Exact);
     };
+    drop(_mpoly);
     if poly_is_constant(&pden) {
         // A constant denominator is just a numeric scale: distributing the
         // numerator is exact and collapses like terms (e.g. a residual such as
@@ -637,7 +1959,10 @@ fn cancel_impl(arena: &Arena, expr: ExprId, exact: bool) -> (ExprId, CancelStatu
     if !exact && size > 128 && zym_factor::zpoly::coprime_at_sample_points(&pnum, &pden, arena) {
         return (fallback(arena), CancelStatus::CoprimeScreened);
     }
-    let g = zym_factor::gcd(&pnum, &pden, arena);
+    let g = {
+        let _t = zym_core::timer("r1.cancel.gcd");
+        zym_factor::gcd(&pnum, &pden, arena)
+    };
     if poly_is_constant(&g) {
         return (fallback(arena), CancelStatus::Exact);
     }
@@ -645,8 +1970,8 @@ fn cancel_impl(arena: &Arena, expr: ExprId, exact: bool) -> (ExprId, CancelStatu
     let (Some(qnum), Some(qden)) = (pnum.divides(&g, big), pden.divides(&g, big)) else {
         return (fallback(arena), CancelStatus::Exact);
     };
-    let n_expr = qnum.to_dag(arena, region, &gens);
-    let d_expr = qden.to_dag(arena, region, &gens);
+    let n_expr = qnum.to_dag(arena, region, &gens.gens);
+    let d_expr = qden.to_dag(arena, region, &gens.gens);
     let out = if d_expr == ExprId::ONE {
         n_expr
     } else {
@@ -654,6 +1979,129 @@ fn cancel_impl(arena: &Arena, expr: ExprId, exact: bool) -> (ExprId, CancelStatu
         arena.mul(region, &[n_expr, inv])
     };
     (arena.promote_to_base(out), CancelStatus::Exact)
+}
+
+/// Builds `num/den` in `region`, folding a unit denominator.
+fn build_fraction(arena: &Arena, region: RegionKind, num: ExprId, den: ExprId) -> ExprId {
+    if den == ExprId::ONE {
+        num
+    } else {
+        let inv = arena.pow(region, den, arena.int(region, -1));
+        arena.mul(region, &[num, inv])
+    }
+}
+
+/// Structural `(a^2 - b^2) / (a - b)` cancellation, in the denominator's own
+/// region so hash-consed nodes match.
+fn cancel_difference_of_squares(arena: &Arena, num: ExprId, den: ExprId) -> Option<ExprId> {
+    if arena.op(den) != Op::Add {
+        return None;
+    }
+    let region = region_of(den);
+    let (f1, f2) = split_difference_of_squares(arena, region, num)?;
+    let (den_key, flipped) = if is_negative_leading(arena, den) {
+        (negate_normalized(arena, region, den), true)
+    } else {
+        (den, false)
+    };
+    let quotient = if f1 == den_key {
+        f2
+    } else if f2 == den_key {
+        f1
+    } else {
+        return None;
+    };
+    Some(if flipped {
+        arena.neg(region, quotient)
+    } else {
+        quotient
+    })
+}
+
+/// Trial-divides a polynomial numerator by each distinct denominator factor.
+///
+/// Returns `None` when the caller should fall back to the exact-GCD route
+/// (typically a small pair where a shared factor is not a whole denominator
+/// factor). Returns `Some` with the rebuilt quotient when at least one factor
+/// cancelled.
+fn try_factored_cancel(
+    arena: &Arena,
+    region: RegionKind,
+    num: ExprId,
+    den: ExprId,
+    split: &DenSplit,
+    exact: bool,
+) -> Option<ExprId> {
+    let big = arena.big_for(region);
+    let gens = atom_generators(arena, &[num, den], RegionKind::Base);
+    let mut pnum = gens.convert(arena, region, num, Ordering::Lex).ok()?;
+    if pnum.is_empty() {
+        return Some(ExprId::ZERO);
+    }
+    let mut remaining: FactorVec = FactorVec::new();
+    let mut changed = false;
+    let mut expanded_den_terms = 0usize;
+    for &(base, exp) in &split.factors {
+        let Ok(pbase) = gens.convert(arena, region, base, Ordering::Lex) else {
+            return None;
+        };
+        // A large factor makes trial division itself expensive; keep the
+        // historical term guard for that pair (Kerr/RN factors are tiny sums).
+        if !exact && pbase.len() > 32 {
+            return None;
+        }
+        expanded_den_terms =
+            expanded_den_terms.saturating_add(pbase.len().saturating_mul(exp as usize));
+        let mut e = exp;
+        while e > 0 {
+            match pnum.divides(&pbase, big) {
+                Some(q) => {
+                    pnum = q;
+                    e -= 1;
+                    changed = true;
+                }
+                None => break,
+            }
+        }
+        if e > 0 {
+            remaining.push((base, e));
+        }
+    }
+    if !changed && (exact || pnum.len().saturating_add(expanded_den_terms) <= 128) {
+        // A small pair may still share a factor that is not itself a
+        // denominator factor (`(x^2-1)/(x^2-2x+1)`): the exact-GCD path
+        // handles that. A large pair instead keeps its factored denominator,
+        // which is the whole point of this route.
+        return None;
+    }
+    let n_expr = pnum.to_dag(arena, region, &gens.gens);
+    let mut den_factors: Vec<ExprId> = Vec::with_capacity(remaining.len() + 1);
+    for &(base, e) in &remaining {
+        den_factors.push(if e == 1 {
+            base
+        } else {
+            arena.pow(region, base, arena.int(region, e as i64))
+        });
+    }
+    let coeff = coeff_from_i128(arena, region, split.coeff);
+    if !coeff.is_one(big) {
+        den_factors.push(arena.intern_int(region, coeff));
+    }
+    let d_expr = arena.mul(region, &den_factors);
+    let numerator = if split.negative {
+        arena.neg(region, n_expr)
+    } else {
+        n_expr
+    };
+    if d_expr == ExprId::ONE {
+        Some(numerator)
+    } else {
+        // Build in `region`: a helper that targets Base would leave a Base
+        // root wrapping a scratch denominator, and `promote_to_base` returns
+        // Base roots untouched.
+        let inv = arena.pow(region, d_expr, arena.int(region, -1));
+        Some(arena.mul(region, &[numerator, inv]))
+    }
 }
 
 // ----------------------------------------------------------------------
@@ -797,14 +2245,19 @@ fn rat_parts(arena: &Arena, region: RegionKind, root: ExprId) -> (ExprId, ExprId
 /// by name, which is deterministic and independent of interning order.
 fn denominator_is_negative(arena: &Arena, region: RegionKind, den: ExprId) -> bool {
     if let Some(coeff) = arena.coeff_of(den) {
-        return arena.coeff_to_string(coeff).starts_with('-');
+        return arena.coeff_is_negative(region_of(den), coeff);
     }
-    let syms = collect_symbols(arena, &[den]);
-    if syms.is_empty() {
+    // Cheap exact shapes first: a leaf/atom is positive, a product follows its
+    // numeric coefficient, a power follows its base parity. Only a sum needs
+    // the canonical lexicographic leading term below.
+    if arena.op(den) != Op::Add {
+        return term_is_negative(arena, den);
+    }
+    let gens = atom_generators(arena, &[den], region);
+    if gens.gens.is_empty() {
         return false;
     }
-    let gens = symbol_generators(arena, &syms, region);
-    let Ok(poly) = MPoly::from_dag_in(arena, region, den, &gens, Ordering::Lex) else {
+    let Ok(poly) = gens.convert(arena, region, den, Ordering::Lex) else {
         return false;
     };
     if poly.is_empty() {
@@ -828,7 +2281,8 @@ fn denominator_is_negative(arena: &Arena, region: RegionKind, den: ExprId) -> bo
     poly.coeff_of(best).is_negative(arena.big_for(region))
 }
 
-/// Cancels a flattened polynomial pair over Q (monomial strip + exact GCD).
+/// Cancels a flattened polynomial pair over Q (structural strip + factored
+/// trial division + exact GCD for small unfactored denominators).
 fn cancel_flat_pair(
     arena: &Arena,
     region: RegionKind,
@@ -859,15 +2313,87 @@ fn cancel_flat_pair(
     if den == ExprId::ONE {
         return (num, ExprId::ONE);
     }
-    // 2. Exact polynomial GCD.
-    let syms = collect_symbols(arena, &[num, den]);
-    if syms.is_empty() {
+    // 2. Pure monomial denominator: exact term-wise structural cancellation.
+    if let Some((rn, rd, _changed)) = try_monomial_cancel(arena, region, num, den) {
+        return (rn, rd);
+    }
+    // 3. Factored denominator: test each distinct factor individually. This
+    // keeps `Σ^3 Δ^2` factored and turns a multivariate GCD into microsecond
+    // trial divisions.
+    let den_is_sum = arena.op(den) == Op::Add;
+    if !den_is_sum {
+        let mut split = DenSplit::new();
+        if split.consume(arena, region, den, false, true) && !split.factors.is_empty() {
+            let gens = atom_generators(arena, &[num, den], region);
+            if let Ok(mut pnum) = gens.convert(arena, region, num, Ordering::Lex) {
+                let big = arena.big_for(region);
+                let mut remaining: FactorVec = FactorVec::new();
+                let mut changed = false;
+                let mut overlap = false;
+                let mut failed = false;
+                for &(base, exp) in &split.factors {
+                    let Ok(pbase) = gens.convert(arena, region, base, Ordering::Lex) else {
+                        failed = true;
+                        break;
+                    };
+                    let pmax = pnum.max_per_var_small();
+                    let bmax = pbase.max_per_var_small();
+                    if bmax.iter().zip(pmax.iter()).any(|(b, p)| *b > 0 && *p > 0) {
+                        overlap = true;
+                    }
+                    let mut e = exp;
+                    while e > 0 {
+                        match pnum.divides(&pbase, big) {
+                            Some(q) => {
+                                pnum = q;
+                                e -= 1;
+                                changed = true;
+                            }
+                            None => break,
+                        }
+                    }
+                    if e > 0 {
+                        remaining.push((base, e));
+                    }
+                }
+                if !failed {
+                    if pnum.is_empty() {
+                        return (ExprId::ZERO, ExprId::ONE);
+                    }
+                    if changed || !overlap {
+                        let n_expr = pnum.to_dag(arena, region, &gens.gens);
+                        let n_expr = if split.negative {
+                            arena.neg(region, n_expr)
+                        } else {
+                            n_expr
+                        };
+                        let mut den_factors: Vec<ExprId> = Vec::with_capacity(remaining.len() + 1);
+                        for &(base, e) in &remaining {
+                            den_factors.push(if e == 1 {
+                                base
+                            } else {
+                                arena.pow(region, base, arena.int(region, e as i64))
+                            });
+                        }
+                        let coeff = coeff_from_i128(arena, region, split.coeff);
+                        if !coeff.is_one(big) {
+                            den_factors.push(arena.intern_int(region, coeff));
+                        }
+                        let d_expr = arena.mul(region, &den_factors);
+                        return (n_expr, d_expr);
+                    }
+                }
+            }
+        }
+    }
+    // 3. Exact polynomial GCD for a small pair (atom-aware).
+    let gens = atom_generators(arena, &[num, den], region);
+    if gens.gens.is_empty() {
         return (num, den);
     }
-    let gens = symbol_generators(arena, &syms, region);
     let (Ok(pnum), Ok(pden)) = (
-        MPoly::from_dag_in(arena, region, num, &gens, Ordering::Lex),
-        MPoly::from_dag_in(arena, region, den, &gens, Ordering::Lex),
+        gens.convert(arena, region, num, Ordering::Lex),
+        gens.convert(arena, region, den, Ordering::Lex),
     ) else {
         return (num, den);
     };
@@ -887,17 +2413,36 @@ fn cancel_flat_pair(
         return (num, den);
     };
     (
-        qnum.to_dag(arena, region, &gens),
-        qden.to_dag(arena, region, &gens),
+        qnum.to_dag(arena, region, &gens.gens),
+        qden.to_dag(arena, region, &gens.gens),
     )
 }
 
 /// Flattens `expr` into `(numerator, denominator)` with a positive leading
 /// denominator coefficient and exact polynomial cancellation.
 pub fn as_numer_denom_flat(arena: &Arena, expr: ExprId) -> (ExprId, ExprId) {
+    let _stage = zym_core::timer("r1.andf");
+    // No fraction anywhere outside an opaque atom: the flat split is
+    // `(expr, 1)`, with unexpanded products distributed once so hidden zeros
+    // such as `(x+1)^2 - x^2 - 2x - 1` still collapse.
+    let shape = poly_shape(arena, expr);
+    if !shape.has_neg_pow {
+        let num = if shape.flat {
+            lift_base(arena, expr)
+        } else {
+            expand(arena, expr)
+        };
+        return (num, ExprId::ONE);
+    }
     let _scratch = zym_core::ScratchScope::enter(arena);
     let region = RegionKind::Scratch;
-    let (mut num, mut den) = rat_parts(arena, region, expr);
+    let (mut num, mut den) = {
+        let _t = zym_core::timer("r1.andf.rat_parts");
+        match flat_quotient_parts(arena, region, expr) {
+            Some(parts) => parts,
+            None => rat_parts(arena, region, expr),
+        }
+    };
     if denominator_is_negative(arena, region, den) {
         num = arena.neg(region, num);
         den = arena.neg(region, den);
@@ -906,7 +2451,10 @@ pub fn as_numer_denom_flat(arena: &Arena, expr: ExprId) -> (ExprId, ExprId) {
         num = expand(arena, num);
         den = expand(arena, den);
     }
-    let (num, den) = cancel_flat_pair(arena, region, num, den);
+    let (num, den) = {
+        let _t = zym_core::timer("r1.andf.cancel_flat");
+        cancel_flat_pair(arena, region, num, den)
+    };
     (arena.promote_to_base(num), arena.promote_to_base(den))
 }
 
@@ -916,6 +2464,7 @@ pub fn as_numer_denom_flat(arena: &Arena, expr: ExprId) -> (ExprId, ExprId) {
 /// `rat_normal(rat_normal(e)) == rat_normal(e)` holds because the second pass
 /// reconstructs the same `(N, D)` pair and the exact GCD finds it coprime.
 pub fn rat_normal(arena: &Arena, expr: ExprId) -> ExprId {
+    let _stage = zym_core::timer("r1.rat_normal");
     let (num, den) = as_numer_denom_flat(arena, expr);
     if den == ExprId::ONE {
         return num;
@@ -986,29 +2535,16 @@ fn base_region() -> RegionKind {
     RegionKind::Base
 }
 
-/// Maximal non-polynomial subexpressions (`Fun` / `Ext` nodes).
-fn collect_opaque(arena: &Arena, root: ExprId) -> Vec<ExprId> {
-    let mut out = Vec::new();
-    let mut stack = vec![root];
-    while let Some(id) = stack.pop() {
-        let node = arena.node(id);
-        match node.op() {
-            Op::Fun | Op::Ext => out.push(id),
-            _ if node.is_leaf() => {}
-            _ => {
-                for &c in arena.children_of(id) {
-                    stack.push(c);
-                }
-            }
-        }
+/// Public rational entry points always return base-region nodes. A fast exit
+/// that returns its input must still promote a scratch expression: callers may
+/// keep the result across subsequent scratch scopes.
+#[inline]
+fn lift_base(arena: &Arena, id: ExprId) -> ExprId {
+    if id.is_scratch() {
+        arena.promote_to_base(id)
+    } else {
+        id
     }
-    out
-}
-
-fn real_symbol_generators(arena: &Arena, syms: &[SymbolId]) -> Vec<ExprId> {
-    syms.iter()
-        .map(|&s| arena.intern_sym(base_region(), s))
-        .collect()
 }
 
 /// Rebuilds `unit * prod factor^mult` from a factorization.
@@ -1032,49 +2568,6 @@ fn factorization_to_expr(
         }
     }
     arena.mul(region, &parts)
-}
-
-fn substitute_nodes(arena: &Arena, root: ExprId, map: &[(ExprId, ExprId)]) -> ExprId {
-    let region = base_region();
-    let mut memo: HashMap<ExprId, ExprId> = HashMap::new();
-    let mut stack: Vec<(ExprId, usize)> = vec![(root, 0)];
-    while let Some(&(id, next)) = stack.last() {
-        if let Some(&replacement) = map.iter().find(|(k, _)| *k == id).map(|(_, v)| v) {
-            memo.insert(id, replacement);
-            stack.pop();
-            continue;
-        }
-        let children = arena.children_of(id);
-        if next < children.len() {
-            stack.last_mut().expect("non-empty").1 += 1;
-            let c = children[next];
-            if c != id && !memo.contains_key(&c) {
-                stack.push((c, 0));
-            }
-            continue;
-        }
-        stack.pop();
-        let mut new_children: Vec<ExprId> = Vec::with_capacity(children.len());
-        let mut changed = false;
-        for &c in children {
-            let nc = memo.get(&c).copied().unwrap_or(c);
-            if nc != c {
-                changed = true;
-            }
-            new_children.push(nc);
-        }
-        let out = if changed {
-            if arena.node(id).is_leaf() {
-                id
-            } else {
-                crate::engine::rebuild_node(arena, region, id, &new_children)
-            }
-        } else {
-            id
-        };
-        memo.insert(id, out);
-    }
-    memo.get(&root).copied().unwrap_or(root)
 }
 
 /// Factors a polynomial expression into canonical irreducible factors.
@@ -1134,40 +2627,16 @@ fn factor_expr_impl(arena: &Arena, expr: ExprId) -> ExprId {
         }
         _ => {}
     }
-    let mut syms = collect_symbols(arena, &[expr]);
-    if syms.is_empty() {
-        let opaque = collect_opaque(arena, expr);
-        if opaque.is_empty() {
-            return expr;
-        }
-        // No real symbols: opaque nodes still participate as generators.
-        syms = Vec::new();
-    }
-    let opaque = collect_opaque(arena, expr);
-    let mut real_gens = real_symbol_generators(arena, &syms);
-    let mut target = expr;
-    let mut gens_expr: Vec<ExprId> = real_gens.clone();
-    if !opaque.is_empty() {
-        // Replace every maximal opaque node by a fresh auxiliary symbol.
-        let mut replacements = Vec::with_capacity(opaque.len());
-        let mut aux_gens = Vec::with_capacity(opaque.len());
-        for (i, &node) in opaque.iter().enumerate() {
-            let name = format!("__zym_aux_{i}");
-            let sym = arena.symbol(&name);
-            let sym_expr = arena.intern_sym(base_region(), sym);
-            replacements.push((node, sym_expr));
-            aux_gens.push(sym_expr);
-            gens_expr.push(node);
-        }
-        target = substitute_nodes(arena, target, &replacements);
-        real_gens.append(&mut aux_gens);
-    }
-    if real_gens.is_empty() {
+    // Symbols and maximal opaque atoms become variables of one polynomial:
+    // no temporary symbols and no `xreplace` pass.
+    let atom_gens = atom_generators(arena, &[expr], region);
+    if atom_gens.gens.is_empty() {
         return expr;
     }
+    let gens = atom_gens.gens.clone();
     let Ok(poly) = ({
         let _t = zym_core::timer("fe.from_dag");
-        MPoly::from_dag(arena, target, &real_gens, Ordering::DegRevLex)
+        atom_gens.convert(arena, region, expr, Ordering::DegRevLex)
     }) else {
         // Not a polynomial in the generators: the documented behaviour is to
         // return the expanded expression.
@@ -1178,7 +2647,7 @@ fn factor_expr_impl(arena: &Arena, expr: ExprId) -> ExprId {
         poly.factor(arena)
     };
     let _emit = zym_core::timer("fe.emit");
-    factorization_to_expr(arena, fac.unit, &fac.factors, &gens_expr)
+    factorization_to_expr(arena, fac.unit, &fac.factors, &gens)
 }
 
 fn term_var_power(arena: &Arena, term: ExprId, var: SymbolId) -> Option<(u32, ExprId)> {
@@ -1347,41 +2816,84 @@ fn linear_factor(p: &MPoly, big: &BigArena) -> bool {
 
 /// Combines a sum of fractions over a common denominator.
 ///
-/// Polynomial denominators are factored with `zym-factor` and the LCM uses the
-/// maximum multiplicity of every irreducible factor; non-polynomial
-/// denominators fall back to their product. Each distinct denominator is
-/// converted and factored once, and the combined numerator is built directly
-/// as `sum_i n_i * (L / d_i)` so no term carries its own reciprocal.
+/// The common denominator is the **structural LCM of the factor maps** of the
+/// terms: each denominator is split into hash-consed factor bases with
+/// multiplicities, a factor present in two denominators is multiplied only by
+/// the missing power, and identical denominators are merged with a single
+/// `u32` comparison. The denominator is never expanded, and no multivariate
+/// factorization or GCD runs on the hot path, so Kerr/RN denominators such as
+/// `Σ^2 Δ` and `Σ Δ^2` combine to `Σ^2 Δ^2` in microseconds.
+///
+/// Function applications, roots and extension leaves are lifted natively as
+/// `MPoly` atom generators (no temporary symbols, no `xreplace`). The only
+/// structural factorization performed is `a^2 - b^2 = (a-b)(a+b)`, which keeps
+/// the historical `1/(x-1) + 1/(x^2-1)` LCM exact without invoking the
+/// factorizer.
 pub fn together(arena: &Arena, expr: ExprId) -> ExprId {
+    let _stage = zym_core::timer("r1.together");
+    let is_add = arena.op(expr) == Op::Add;
+    // Fast exit 1: no denominator outside opaque atoms (and no rational
+    // coefficient that needs a numeric LCM for a sum).
+    let shape = poly_shape(arena, expr);
+    if !shape.has_neg_pow && (!is_add || !shape.has_rat) {
+        return if shape.flat {
+            lift_base(arena, expr)
+        } else {
+            expand(arena, expr)
+        };
+    }
+    // Fast exit 2: already a single quotient `N / D` with flat sides.
+    if is_flat_quotient(arena, expr) {
+        return lift_base(arena, expr);
+    }
+    let expanded = {
+        let _t = zym_core::timer("r1.together.expand");
+        expand_for_together(arena, base_region(), expr)
+    };
+    if !contains_negative_power(arena, expanded) {
+        return expanded;
+    }
+    if let Some(out) = together_factored(arena, expanded) {
+        return out;
+    }
+    together_legacy(arena, expanded)
+}
+
+/// Historical polynomial-factorization LCM, kept as a correctness fallback for
+/// denominator shapes the structural splitter rejects.
+fn together_legacy(arena: &Arena, expanded: ExprId) -> ExprId {
     let region = base_region();
-    let expanded = expand(arena, expr);
     let terms: Vec<ExprId> = if arena.op(expanded) == Op::Add {
         arena.children_of(expanded).to_vec()
     } else {
         vec![expanded]
     };
     let mut pairs: Vec<(ExprId, ExprId)> = Vec::with_capacity(terms.len());
-    for t in terms {
-        pairs.push(num_den(arena, region, t));
+    {
+        let _t = zym_core::timer("r1.together.num_den");
+        for t in terms {
+            pairs.push(num_den(arena, region, t));
+        }
     }
     if pairs.iter().all(|(_, d)| *d == ExprId::ONE) {
         return expanded;
     }
     let all_roots: Vec<ExprId> = pairs.iter().flat_map(|&(n, d)| [n, d]).collect();
-    let syms = collect_symbols(arena, &all_roots);
-    let gens = real_symbol_generators(arena, &syms);
+    let atom_gens = atom_generators(arena, &all_roots, region);
+    let gens = atom_gens.gens.clone();
     // One conversion and one factorization per distinct denominator: equal
     // denominators are the same hash-consed `ExprId`, and different ones that
     // expand to the same polynomial reuse the earlier factorization.
     let mut unique: Vec<(MPoly, zym_factor::Factorization)> = Vec::new();
     let mut slot_of: Vec<usize> = vec![usize::MAX; pairs.len()];
-    let mut polynomial_dens = !syms.is_empty();
+    let mut polynomial_dens = !gens.is_empty();
     if polynomial_dens {
+        let _t = zym_core::timer("r1.together.mpoly_factor");
         for (i, &(_, d)) in pairs.iter().enumerate() {
             if d == ExprId::ONE {
                 continue;
             }
-            let Ok(p) = MPoly::from_dag(arena, d, &gens, Ordering::Lex) else {
+            let Ok(p) = atom_gens.convert(arena, region, d, Ordering::Lex) else {
                 polynomial_dens = false;
                 break;
             };
