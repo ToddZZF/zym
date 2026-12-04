@@ -17,11 +17,7 @@
 
 use std::collections::BTreeMap;
 
-#[cfg(not(target_arch = "wasm32"))]
-use rayon::prelude::*;
 use zym_core::primes::{is_prime_u64, pow_mod_u64, primitive_root};
-#[cfg(target_arch = "wasm32")]
-use zym_core::serial_par::*;
 use zym_core::{Arena, BigArena, Coeff8};
 use zym_factor::gcd as poly_gcd;
 use zym_poly::ctx::{MPolyCtx, Ordering as MonoOrder};
@@ -507,6 +503,23 @@ fn solve_prime(
         .collect::<Option<Vec<_>>>()
         .ok_or(PrimeFailure::Reduce)?;
 
+    let mode = crate::sparse::mna_simd::mod_mna_simd_mode();
+    let use_simd = mode != crate::sparse::mna_simd::ModMnaSimdMode::Off && b >= mode.width();
+    let entry_poly: Vec<u32> = if use_simd {
+        let mut out = Vec::with_capacity(plan.input_map.len());
+        for &(r, c, _) in &plan.input_map {
+            let found = sys
+                .y
+                .row_range(r)
+                .find(|&idx| sys.y.col_idx[idx] == c)
+                .ok_or(PrimeFailure::Reduce)?;
+            out.push(found as u32);
+        }
+        out
+    } else {
+        Vec::new()
+    };
+
     let mut first_failing_point = None;
     for base in 0..12u64 {
         let shift = 2 + base;
@@ -520,40 +533,33 @@ fn solve_prime(
         // Rayon's task overhead made 20 nodes 3.2x slower than sequential.
         // Parallelize only when the plan is large enough to pay for it.
         let parallel = n >= 40 || plan.ops.len().saturating_mul(b) >= 2048;
-        let run = |scratch: &mut SparseSolveScratch,
-                   dense: &mut [u64],
-                   rhs: &mut [u64],
-                   s: u64|
-         -> Option<(Vec<u64>, u64)> {
-            dense.fill(0);
-            for r in 0..n {
-                for idx in sys.y.row_range(r) {
-                    let c = sys.y.col_idx[idx];
-                    dense[r * n + c] = horner(&y_dense[idx], s, p);
-                }
-            }
-            for i in 0..n {
-                rhs[i] = horner(&j_dense[i], s, p);
-            }
-            plan.solve_mod_into(|r, c| dense[r * n + c], rhs, p, scratch)?;
-            Some((scratch.x.clone(), scratch.det))
-        };
-        let results: Vec<Option<(Vec<u64>, u64)>> = if parallel {
-            points
-                .par_iter()
-                .map_init(
-                    || (SparseSolveScratch::new(n), vec![0u64; n * n], vec![0u64; n]),
-                    |(scratch, dense, rhs), &s| run(scratch, dense, rhs, s),
-                )
-                .collect()
+        let simd = if use_simd {
+            crate::sparse::mna_simd::solve_points(
+                plan,
+                mode,
+                &y_dense,
+                &j_dense,
+                &entry_poly,
+                &points,
+                p,
+                parallel,
+            )
         } else {
-            let mut scratch = SparseSolveScratch::new(n);
-            let mut dense = vec![0u64; n * n];
-            let mut rhs = vec![0u64; n];
-            points
-                .iter()
-                .map(|&s| run(&mut scratch, &mut dense, &mut rhs, s))
-                .collect()
+            None
+        };
+        // The lockstep kernel reports the exact failing frequency of the
+        // zero pivot, so prime retry / Taylor-shift recovery can skip the base
+        // immediately (no wasteful scalar re-solve).
+        if let Some(Err(point)) = simd {
+            first_failing_point.get_or_insert(point);
+            continue;
+        }
+        let results: Vec<Option<(Vec<u64>, u64)>> = match simd {
+            Some(Ok(solved)) if solved.det.len() == b => (0..b)
+                .map(|i| Some((solved.x[i * n..(i + 1) * n].to_vec(), solved.det[i])))
+                .collect(),
+            // Unavailable backend (short FFT / non-x86): scalar path.
+            _ => solve_points_scalar(plan, sys, &y_dense, &j_dense, p, &points, n, parallel),
         };
         if let Some(j) = results.iter().position(|r| r.is_none()) {
             // A static elimination slot hit a zero pivot. `solve_mod_into`
@@ -575,6 +581,69 @@ fn solve_prime(
         return Ok(PrimeSolution { det, num, shift });
     }
     Err(PrimeFailure::ZeroPivot(first_failing_point.unwrap_or(0)))
+}
+
+/// Portable scalar replay (also the fallback for SIMD pivot failures).
+fn solve_points_scalar(
+    plan: &SparseLuPlan,
+    sys: &MnaSystem,
+    y_dense: &[Vec<u64>],
+    j_dense: &[Vec<u64>],
+    p: u64,
+    points: &[u64],
+    n: usize,
+    parallel: bool,
+) -> Vec<Option<(Vec<u64>, u64)>> {
+    let run = |scratch: &mut SparseSolveScratch,
+               dense: &mut [u64],
+               rhs: &mut [u64],
+               s: u64|
+     -> Option<(Vec<u64>, u64)> {
+        dense.fill(0);
+        for r in 0..n {
+            for idx in sys.y.row_range(r) {
+                let c = sys.y.col_idx[idx];
+                dense[r * n + c] = horner(&y_dense[idx], s, p);
+            }
+        }
+        for i in 0..n {
+            rhs[i] = horner(&j_dense[i], s, p);
+        }
+        plan.solve_mod_into(|r, c| dense[r * n + c], rhs, p, scratch)?;
+        Some((scratch.x.clone(), scratch.det))
+    };
+    let results: Vec<Option<(Vec<u64>, u64)>> = if parallel {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use rayon::prelude::*;
+            points
+                .par_iter()
+                .map_init(
+                    || (SparseSolveScratch::new(n), vec![0u64; n * n], vec![0u64; n]),
+                    |(scratch, dense, rhs), &s| run(scratch, dense, rhs, s),
+                )
+                .collect()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let mut scratch = SparseSolveScratch::new(n);
+            let mut dense = vec![0u64; n * n];
+            let mut rhs = vec![0u64; n];
+            points
+                .iter()
+                .map(|&s| run(&mut scratch, &mut dense, &mut rhs, s))
+                .collect()
+        }
+    } else {
+        let mut scratch = SparseSolveScratch::new(n);
+        let mut dense = vec![0u64; n * n];
+        let mut rhs = vec![0u64; n];
+        points
+            .iter()
+            .map(|&s| run(&mut scratch, &mut dense, &mut rhs, s))
+            .collect()
+    };
+    results
 }
 
 /// Dense Horner evaluation of an ascending-degree coefficient vector.

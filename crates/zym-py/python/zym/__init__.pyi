@@ -657,3 +657,220 @@ class SparseAcPlan:
         self, corners: Any, n_corners: int, omegas: Any, out_re: Any, out_im: Any
     ) -> None: ...
 
+
+
+class NonlinearNetlist:
+    """Symbolic nonlinear DC netlist: linear AC elements plus nonlinear devices."""
+
+    def __init__(self, ctx: Optional[Context] = ...) -> None: ...
+    def node(self, name: str) -> int: ...
+    def add_node(self) -> int: ...
+    def add_param(self, name: str) -> str: ...
+    @staticmethod
+    def port_symbol_name(j: int) -> str: ...
+    @property
+    def num_nodes(self) -> int: ...
+    @property
+    def num_branches(self) -> int: ...
+    @property
+    def num_unknowns(self) -> int: ...
+    @property
+    def num_params(self) -> int: ...
+    @property
+    def num_nonlinear(self) -> int: ...
+    @property
+    def param_names(self) -> list[str]: ...
+    def add_resistor(self, p: int, n: int, val: Any) -> int: ...
+    def add_conductance(self, p: int, n: int, val: Any) -> int: ...
+    def add_capacitor(self, p: int, n: int, val: Any) -> int: ...
+    def add_inductor(self, p: int, n: int, val: Any) -> int: ...
+    def add_vsrc(self, p: int, n: int, val: Any) -> int: ...
+    def add_isrc(self, p: int, n: int, val: Any) -> int: ...
+    def add_vccs(
+        self, out_p: int, out_n: int, ctrl_p: int, ctrl_n: int, val: Any
+    ) -> int: ...
+    def add_vcvs(
+        self, out_p: int, out_n: int, ctrl_p: int, ctrl_n: int, val: Any
+    ) -> int: ...
+    def add_diode(self, p: int, n: int, is_expr: Any, nvt_expr: Any) -> int: ...
+    def add_mosfet_smooth(
+        self,
+        d: int,
+        g: int,
+        s: int,
+        beta: Any,
+        vth: Any,
+        lambda_expr: Any,
+        v_smooth: float = ...,
+    ) -> int: ...
+    def add_pmos_smooth(
+        self,
+        d: int,
+        g: int,
+        s: int,
+        beta: Any,
+        vth: Any,
+        lambda_expr: Any,
+        v_smooth: float = ...,
+    ) -> int: ...
+    def add_bjt_ebers_moll(
+        self,
+        c: int,
+        b: int,
+        e: int,
+        is_expr: Any,
+        bf_expr: Any,
+        br_expr: Any,
+        vt_expr: Any,
+    ) -> int: ...
+    def add_nonlinear_current(
+        self, out_p: int, out_n: int, ctrl_ports: Any, expr: Expr
+    ) -> int: ...
+    def add_vsrc_waveform(self, p: int, n: int, waveform: Any) -> int: ...
+    def add_isrc_waveform(self, p: int, n: int, waveform: Any) -> int: ...
+    def add_vsrc_pulse(
+        self,
+        p: int,
+        n: int,
+        v1: float,
+        v2: float,
+        delay: float = ...,
+        rise: float = ...,
+        fall: float = ...,
+        width: float = ...,
+        period: float = ...,
+    ) -> int: ...
+    def add_vsrc_sine(
+        self,
+        p: int,
+        n: int,
+        offset: float,
+        amp: float,
+        freq: float,
+        delay: float = ...,
+        damping: float = ...,
+        phase: float = ...,
+    ) -> int: ...
+    def compile_dc_plan(self) -> DcPlan: ...
+    def compile_transient_plan(
+        self,
+        method: str = ...,
+        ic: str = ...,
+        ic_values: Any = ...,
+        max_newton_iters: int = ...,
+        abs_tol_v: float = ...,
+        rel_tol_v: float = ...,
+        abs_tol_i: float = ...,
+        max_step_v: float = ...,
+        gmin: float = ...,
+        lte_rel_tol: float = ...,
+        lte_abs_tol: float = ...,
+        h_init: float = ...,
+        h_min: float = ...,
+        h_max: float = ...,
+        max_steps: int = ...,
+    ) -> TransientPlan: ...
+
+
+class DcPlan:
+    """Compiled nonlinear DC / PVT Newton plan."""
+
+    @property
+    def unknowns(self) -> int: ...
+    @property
+    def slots(self) -> int: ...
+    @property
+    def fill(self) -> int: ...
+    @property
+    def num_params(self) -> int: ...
+    @property
+    def param_names(self) -> list[str]: ...
+    @property
+    def num_outputs(self) -> int: ...
+    @property
+    def num_devices(self) -> int: ...
+    def solve_single(
+        self, params: Any = ..., mode: str = ...
+    ) -> Any: ...
+    def solve_batch_into(
+        self, corners: Any, n_cases: int, out: Any, mode: str = ...
+    ) -> int: ...
+    def solve_batch(
+        self, corners: Any, n_cases: int, mode: str = ...
+    ) -> dict: ...
+    def solve_dc_sweep_into(
+        self,
+        param_index: int,
+        sweep_values: Any,
+        base_params: Any,
+        out: Any,
+        mode: str = ...,
+    ) -> int: ...
+    def linearize_ac_plan(
+        self,
+        dc_solution: Any,
+        params: Any,
+        out_p: int,
+        out_n: int,
+        excitation: Optional[int] = ...,
+        gmin: float = ...,
+    ) -> SparseAcPlan: ...
+
+
+class TransientPlan:
+    """Compiled nonlinear transient (BDF-1 / Trapezoidal / BDF-2) plan."""
+
+    @property
+    def unknowns(self) -> int: ...
+    @property
+    def slots(self) -> int: ...
+    @property
+    def fill(self) -> int: ...
+    @property
+    def num_params(self) -> int: ...
+    @property
+    def param_names(self) -> list[str]: ...
+    @property
+    def num_capacitors(self) -> int: ...
+    @property
+    def num_inductors(self) -> int: ...
+    @property
+    def num_waveforms(self) -> int: ...
+    def solve_fixed_step_into(
+        self,
+        corners: Any,
+        t_stop: float,
+        n_steps: int,
+        probe_nodes: Any,
+        out: Any,
+        n_corners: Optional[int] = ...,
+        scales: Any = ...,
+        mode: str = ...,
+    ) -> dict: ...
+    def solve_fixed_step(
+        self,
+        corners: Any,
+        t_stop: float,
+        n_steps: int,
+        probe_nodes: Any,
+        n_corners: Optional[int] = ...,
+        scales: Any = ...,
+        mode: str = ...,
+    ) -> dict: ...
+    def solve_adaptive(
+        self,
+        params: Any,
+        t_stop: float,
+        probe_nodes: Any,
+        scale: Optional[tuple[float, float, float]] = ...,
+    ) -> dict: ...
+    def solve_adaptive_corners_into(
+        self,
+        corners: Any,
+        out_times: Any,
+        probe_nodes: Any,
+        out: Any,
+        n_corners: Optional[int] = ...,
+        scales: Any = ...,
+        mode: str = ...,
+    ) -> dict: ...

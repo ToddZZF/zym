@@ -12,6 +12,10 @@
 //!   reuse for 1,000+ devices.
 //! * [`batch`] — parallel batch solving/compilation and multi-corner ×
 //!   multi-frequency parameter grids.
+//! * [`dc_nonlinear`] — compiled lockstep nonlinear DC / PVT Newton and
+//!   DC → AC linearization.
+//! * [`transient`] — compiled lockstep nonlinear transient simulation
+//!   (BDF-1 / Trapezoidal / variable-step BDF-2) with adaptive LTE.
 //! * [`sag`] — error-bounded simplification after generation with Phase 7B
 //!   Micro-JIT certification.
 //! * [`asymptotic`] — exact weighted dominant-order truncation.
@@ -21,13 +25,17 @@
 //! solving.
 
 pub mod ac_plan;
+mod ac_simd;
 pub mod asymptotic;
 pub mod batch;
+pub mod dc_nonlinear;
+mod dc_simd;
 pub mod netlist;
 pub mod sag;
 pub mod semi_symbolic;
 pub mod stamp;
 pub mod symbolic;
+pub mod transient;
 
 use zym_linalg::LinalgError;
 
@@ -110,11 +118,17 @@ impl From<zym_jit::JitError> for CircuitError {
     }
 }
 
-pub use ac_plan::{AcPlanOptions, AcSweepError, SparseAcPlan};
+pub use ac_plan::{
+    AcPlanOptions, AcSensitivitySweep, AcSimdMode, AcSweepError, ElemDerivStamp, SparseAcPlan,
+};
 pub use asymptotic::asymptotic_dominant;
 pub use batch::{
     compile_batch, compile_batch_parallel, solve_mna_batch, solve_semi_symbolic_batch,
     sweep_param_grid_complex_soa, sweep_param_grid_real, BatchCompileStats,
+};
+pub use dc_nonlinear::{
+    DcAcCornersResult, DcBatchResult, DcSimdMode, DcSolveConfig, NonlinearAcTemplate,
+    NonlinearCurrent, NonlinearDcPlan, NonlinearNetlist,
 };
 pub use netlist::{BranchId, ElemValue, Element, Netlist, NodeId, Subcircuit, GND};
 pub use sag::{sag_simplify, SagConfig, SagReport, SagResult};
@@ -124,4 +138,8 @@ pub use symbolic::{
     compile_transfer_with_sensitivities, solve_symbolic, solve_symbolic_branched,
     solve_symbolic_guarded, transfer_function, transfer_function_with_source, CompiledSensitivity,
     GuardedTransfer, SymbolicSolveOptions,
+};
+pub use transient::{
+    AdaptiveBatchResult, AdaptiveTransientResult, CornerScale, InitialCondition,
+    NonlinearTransientPlan, TransientBatchResult, TransientConfig, TransientMethod, Waveform,
 };
