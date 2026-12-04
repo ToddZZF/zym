@@ -720,3 +720,29 @@ fn solve_batch_into_with_status_reports_per_case_convergence() {
     assert_eq!(iterations, batch.iterations);
     assert_eq!(converged, batch.converged_mask);
 }
+
+/// Batch 7C: the diode (`exp`) device programme must be compiled by the native
+/// tier automatically after a solve, i.e. `auto_profitable` accepts a programme
+/// whose only transcendental is inlined.
+#[test]
+fn diode_device_program_is_auto_promoted_to_native() {
+    let (net, _a) = diode_circuit(0.6, 1000.0);
+    let plan = NonlinearDcPlan::compile(&net).expect("plan");
+    let program = plan.program();
+    if program.prepare_native(false).is_none() {
+        eprintln!("native tier disabled/unavailable; skipping");
+        return;
+    }
+    // `NonlinearDcPlan::compile` prepares the auto tier eagerly; the diode
+    // programme must therefore already carry a cached native kernel.
+    assert!(
+        program.cached_native(false).is_some(),
+        "diode exp programme must be auto-promoted at plan compile time"
+    );
+    let cfg = DcSolveConfig::default();
+    let _ = plan.solve_single(&[], &cfg, SimdMode::Auto).expect("solve");
+    assert!(
+        program.cached_native(false).is_some(),
+        "diode exp programme must be auto-promoted to the native tier"
+    );
+}

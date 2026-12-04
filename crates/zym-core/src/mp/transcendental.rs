@@ -646,6 +646,283 @@ pub fn asin(x: &BigFloat, prec: u32) -> BigFloat {
     atan2(x, &s, prec)
 }
 
+// ----------------------------------------------------------------------
+// Special functions (real positive arguments)
+// ----------------------------------------------------------------------
+
+fn from_i128(v: i128, prec: u32) -> BigFloat {
+    let neg = v < 0;
+    let mag = v.unsigned_abs() as i64;
+    let f = BigFloat::from_i64(mag, prec);
+    if neg {
+        f.neg()
+    } else {
+        f
+    }
+}
+
+fn powf_real(base: &BigFloat, exponent: &BigFloat, prec: u32) -> BigFloat {
+    exp(&exponent.mul(&ln(base, prec), prec), prec)
+}
+
+/// Bernoulli numbers, computed by the standard recurrence at the working
+/// precision. The list is short (n <= 32) and only used by `zeta`/`polygamma`.
+fn bernoulli_numbers(n: usize, work: u32) -> Vec<BigFloat> {
+    let mut b = Vec::with_capacity(n + 1);
+    b.push(BigFloat::one(work));
+    for m in 1..=n {
+        let mut sum = BigFloat::zero(work);
+        let mut binom: i128 = 1;
+        for k in 0..m {
+            let bk = from_i128(binom, work).mul(&b[k], work);
+            sum = sum.add(&bk, work);
+            binom = binom * (m as i128 + 1 - k as i128) / (k as i128 + 1);
+        }
+        let bm = sum.neg().div(&BigFloat::from_i64(m as i64 + 1, work), work);
+        b.push(bm);
+    }
+    b
+}
+
+fn stirling_ln_gamma(z: &BigFloat, work: u32, bern: &[BigFloat]) -> BigFloat {
+    let one = BigFloat::one(work);
+    let two = BigFloat::from_i64(2, work);
+    let half = one.div(&two, work);
+    let ln_z = ln(z, work);
+    let mut out = z.sub(&half, work).mul(&ln_z, work).sub(z, work);
+    // 1/2 ln(2 pi)
+    let two_pi = two.mul(&pi(work), work);
+    out = out.add(&half.mul(&ln(&two_pi, work), work), work);
+    let mut zpow = z.clone(); // z^(2n-1), starts z^1
+    let z2 = z.mul(z, work);
+    let mut term_idx = 0usize;
+    for n in 1..=30usize {
+        if n >= bern.len() || 2 * n >= bern.len() {
+            break;
+        }
+        let b = &bern[2 * n];
+        let denom = BigFloat::from_i64((2 * n * (2 * n - 1)) as i64, work);
+        let term = b.div(&denom, work).div(&zpow, work);
+        if term.is_zero() || (!term.is_nan() && term.abs().to_f64() < 1e-80) {
+            break;
+        }
+        out = out.add(&term, work);
+        zpow = zpow.mul(&z2, work);
+        term_idx += 1;
+        if term_idx > 64 {
+            break;
+        }
+    }
+    out
+}
+
+/// `Gamma(x)` for real `x > 0`.
+pub fn gamma_positive(x: &BigFloat, prec: u32) -> Option<BigFloat> {
+    if !x.is_finite() || !x.is_positive() {
+        return None;
+    }
+    let work = prec.saturating_add(64);
+    let bern = bernoulli_numbers(32, work);
+    let mut z = x.clone();
+    let mut correction = BigFloat::zero(work);
+    let threshold = BigFloat::from_i64(60, work);
+    while z.cmp(&threshold) == Ordering::Less {
+        correction = correction.add(&ln(&z, work), work);
+        z = z.add(&BigFloat::one(work), work);
+    }
+    let lg = stirling_ln_gamma(&z, work, &bern);
+    Some(exp(&lg.sub(&correction, work), prec))
+}
+
+/// Riemann zeta for real `s > 1` via Euler–Maclaurin.
+pub fn zeta_real(s: &BigFloat, prec: u32) -> Option<BigFloat> {
+    if !s.is_finite() || !s.is_positive() || s.cmp(&BigFloat::one(prec)) != Ordering::Greater {
+        return None;
+    }
+    let work = prec.saturating_add(64);
+    let one = BigFloat::one(work);
+    let two = BigFloat::from_i64(2, work);
+    let n: i64 = 64;
+    let mut sum = BigFloat::zero(work);
+    for k in 1..n {
+        let b = BigFloat::from_i64(k, work);
+        let p = powf_real(&b, s, work);
+        sum = sum.add(&one.div(&p, work), work);
+    }
+    let nf = BigFloat::from_i64(n, work);
+    let n_inv_s = one.div(&powf_real(&nf, s, work), work); // N^-s
+                                                           // N^(1-s)/(s-1)
+    let n1ms = nf.mul(&n_inv_s, work);
+    sum = sum.add(&n1ms.div(&s.sub(&one, work), work), work);
+    sum = sum.add(
+        &BigFloat::from_i64(2, work).recip(work).mul(&n_inv_s, work),
+        work,
+    );
+    let bern = bernoulli_numbers(32, work);
+    let mut rising = s.clone();
+    let mut n_pow = n_inv_s.div(&nf, work); // N^(-s-1) for the k=1 term
+                                            // term k=1 uses rising = s, N^(-s-1)
+    for k in 1..=20usize {
+        if 2 * k + 1 >= bern.len() {
+            break;
+        }
+        let b = &bern[2 * k];
+        // (2k)! denominator
+        let mut fact = BigFloat::one(work);
+        for j in 1..=(2 * k) {
+            fact = fact.mul(&BigFloat::from_i64(j as i64, work), work);
+        }
+        let term = b.mul(&rising, work).div(&fact, work).mul(&n_pow, work);
+        sum = sum.add(&term, work);
+        // advance rising by (s+2k-1)(s+2k) and N exponent by N^-2
+        rising = rising
+            .mul(
+                &s.add(&BigFloat::from_i64((2 * k - 1) as i64, work), work),
+                work,
+            )
+            .mul(
+                &s.add(&BigFloat::from_i64((2 * k) as i64, work), work),
+                work,
+            );
+        n_pow = n_pow.div(&nf.mul(&nf, work), work);
+    }
+    let _ = two;
+    Some(sum.round(prec))
+}
+
+/// Digamma `psi(x)` for real `x > 0`.
+pub fn digamma_positive(x: &BigFloat, prec: u32) -> Option<BigFloat> {
+    if !x.is_finite() || !x.is_positive() {
+        return None;
+    }
+    let work = prec.saturating_add(64);
+    let one = BigFloat::one(work);
+    let two = BigFloat::from_i64(2, work);
+    let bern = bernoulli_numbers(32, work);
+    let threshold = BigFloat::from_i64(60, work);
+    let mut z = x.clone();
+    let mut correction = BigFloat::zero(work);
+    while z.cmp(&threshold) == Ordering::Less {
+        correction = correction.add(&one.div(&z, work), work);
+        z = z.add(&one, work);
+    }
+    let mut out = ln(&z, work).sub(&one.div(&two.mul(&z, work), work), work);
+    let z2 = z.mul(&z, work);
+    let mut zpow = z2.clone();
+    for k in 1..=20usize {
+        if 2 * k >= bern.len() {
+            break;
+        }
+        let denom = BigFloat::from_i64((2 * k) as i64, work);
+        let term = bern[2 * k].div(&denom, work).div(&zpow, work);
+        out = out.sub(&term, work);
+        zpow = zpow.mul(&z2, work);
+    }
+    Some(out.sub(&correction, work).round(prec))
+}
+
+/// Polygamma `psi^(m)(x)`, `m >= 0`, real `x > 0`.
+pub fn polygamma_positive(m: u32, x: &BigFloat, prec: u32) -> Option<BigFloat> {
+    if m == 0 {
+        return digamma_positive(x, prec);
+    }
+    if !x.is_finite() || !x.is_positive() {
+        return None;
+    }
+    let work = prec.saturating_add(64);
+    let one = BigFloat::one(work);
+    let bern = bernoulli_numbers(32, work);
+    let threshold = BigFloat::from_i64(60, work);
+    let mut z = x.clone();
+    // (-1)^m m!
+    let mut fact = BigFloat::one(work);
+    for j in 1..=m {
+        fact = fact.mul(&BigFloat::from_i64(j as i64, work), work);
+    }
+    let sign = if m % 2 == 0 { one.clone() } else { one.neg() };
+    let coef = sign.mul(&fact, work);
+    let mut correction = BigFloat::zero(work);
+    while z.cmp(&threshold) == Ordering::Less {
+        let denom = powi_real(&z, m + 1, work);
+        correction = correction.add(&coef.div(&denom, work), work);
+        z = z.add(&one, work);
+    }
+    // asymptotic
+    let mut out = BigFloat::zero(work);
+    let inv_z = one.div(&z, work);
+    let inv_z2 = inv_z.mul(&inv_z, work);
+    // (m-1)!/z^m + m!/(2 z^(m+1))
+    let mut fact_m1 = BigFloat::one(work);
+    for j in 1..m {
+        fact_m1 = fact_m1.mul(&BigFloat::from_i64(j as i64, work), work);
+    }
+    let fact_m = fact_m1.mul(&BigFloat::from_i64(m as i64, work), work);
+    let base = fact_m1.mul(&inv_z.powi(m as i64, work), work).add(
+        &fact_m
+            .div(&BigFloat::from_i64(2, work), work)
+            .mul(&inv_z.powi(m as i64 + 1, work), work),
+        work,
+    );
+    out = out.add(&base, work);
+    let rising = fact_m.clone(); // will hold (2k+m-1)!/(2k)!
+                                 // compute term factor for k: product_{j=1}^{m-1} (2k+j)
+    let mut pow_inv = inv_z.powi(m as i64, work); // z^-(m)
+    for k in 1..=20usize {
+        if 2 * k >= bern.len() {
+            break;
+        }
+        let mut factor = BigFloat::one(work);
+        for j in 1..m {
+            factor = factor.mul(&BigFloat::from_i64((2 * k) as i64 + j as i64, work), work);
+        }
+        let _ = &rising;
+        pow_inv = pow_inv.mul(&inv_z2, work); // z^-(m+2k)
+        let term = bern[2 * k].mul(&factor, work).mul(&pow_inv, work);
+        out = out.add(&term, work);
+    }
+    if m % 2 == 0 {
+        out = out.neg();
+    }
+    Some(out.sub(&correction, work).round(prec))
+}
+
+fn powi_real(x: &BigFloat, mut e: u32, prec: u32) -> BigFloat {
+    let mut base = x.clone();
+    let mut out = BigFloat::one(prec);
+    while e > 0 {
+        if e & 1 == 1 {
+            out = out.mul(&base, prec);
+        }
+        e >>= 1;
+        if e > 0 {
+            base = base.mul(&base, prec);
+        }
+    }
+    out
+}
+
+/// Euler–Mascheroni constant, computed as `-psi(1)`.
+pub fn euler_gamma(prec: u32) -> BigFloat {
+    let work = prec.saturating_add(64);
+    let one = BigFloat::one(work);
+    digamma_positive(&one, prec)
+        .map(|v| v.neg())
+        .unwrap_or_else(|| BigFloat::nan(prec))
+}
+
+/// Catalan's constant `G = (psi^(1)(1/4) - pi^2)/8`.
+pub fn catalan(prec: u32) -> BigFloat {
+    let work = prec.saturating_add(64);
+    let quarter = BigFloat::parse_decimal("0.25", work).expect("0.25");
+    let pg = polygamma_positive(1, &quarter, prec);
+    let pi_v = pi(prec);
+    let pi2 = pi_v.mul(&pi_v, prec);
+    match pg {
+        Some(v) => v.sub(&pi2, prec).div(&BigFloat::from_i64(8, prec), prec),
+        None => BigFloat::nan(prec),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

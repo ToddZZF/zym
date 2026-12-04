@@ -28,6 +28,8 @@ use crate::x86_exec::{
 use crate::x86_helpers::HELPERS;
 use crate::JitError;
 
+mod inline_math;
+
 /// Hard cap on instructions handed to the native tier.
 pub const MAX_JIT_INSTRS: usize = 65_536;
 /// Hard cap on the emitted stack frame (spills + saves + scratch).
@@ -39,6 +41,9 @@ const VNONE: u8 = 0xFF;
 const N_CONSTS: i32 = 6;
 /// Helper scratch buffers: four inputs + four outputs (64 bytes each).
 const N_HELPER_BUFS: i32 = 8;
+/// Extra 64-byte slots used by the inline transcendentals (only reserved when
+/// the programme actually contains one, so algebra/complex frames stay small).
+const N_INLINE_SCRATCH: i32 = 4;
 
 /// Real or complex SoA code generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,6 +189,7 @@ impl NativeKernel {
             helpers: &HELPERS,
             n_blocks,
             params_complex: 0,
+            math_consts: crate::jit_math::const_pool_ptr(),
         };
         (self.entry())(&args);
     }
@@ -220,6 +226,7 @@ impl NativeKernel {
             helpers: &HELPERS,
             n_blocks,
             params_complex: params_complex as u32,
+            math_consts: crate::jit_math::const_pool_ptr(),
         };
         (self.entry())(&args);
     }
@@ -243,33 +250,35 @@ fn program_supported(program: &FlatProgram, mode: NativeMode) -> bool {
 
 /// Whether the auto tier should use the native kernel for `program`.
 ///
-/// Complex SoA kernels win on every measured workload. Real transcendental
-/// kernels are helper-call bound (the interpreter inlines its 8-lane helpers,
-/// while the JIT stages operands, saves live registers and calls out), so only
-/// helper-free algebra or helper-light large DAGs are auto-promoted. Explicit
+/// Complex SoA kernels win on every measured workload. In real mode `exp`,
+/// `log`, `sin`, `cos` and `tanh` are emitted inline (no helper call, no
+/// live-register save/restore), so they are free for this decision; the ops
+/// that still call out (`tan`, `atan`, `powf`, ...) cost roughly ten native
+/// instructions each because the helper needs operand staging, the
+/// eight-lane half split and a live-register round trip.
+///
+/// `help * 16 <= instrs` keeps helper-free and helper-light DAGs native while
+/// leaving small helper-dominated programmes on the interpreter. Explicit
 /// [`crate::FlatProgram::prepare_native`] bypasses this gate for diagnostics.
 pub(crate) fn auto_profitable(program: &FlatProgram, complex: bool) -> bool {
     if complex {
         return true;
     }
     let mut helpers = 0usize;
+    let mut instrs = 0usize;
     for ins in &program.instrs {
         let Some(op) = ins.op_kind() else {
             return false;
         };
+        instrs += 1;
         helpers += usize::from(matches!(
             op,
-            Opcode::Sin
-                | Opcode::Cos
-                | Opcode::Tan
+            Opcode::Tan
                 | Opcode::Cot
                 | Opcode::Sec
                 | Opcode::Csc
-                | Opcode::Exp
-                | Opcode::Log
                 | Opcode::Sinh
                 | Opcode::Cosh
-                | Opcode::Tanh
                 | Opcode::Asin
                 | Opcode::Atan
                 | Opcode::Powf
@@ -277,7 +286,7 @@ pub(crate) fn auto_profitable(program: &FlatProgram, complex: bool) -> bool {
                 | Opcode::LogSumExp2
         ));
     }
-    helpers == 0 || (program.instrs.len() >= 64 && helpers * 8 < program.instrs.len())
+    helpers == 0 || helpers * 16 <= instrs
 }
 
 /// Lazily compiled real/complex kernels attached to a [`FlatProgram`].
@@ -470,6 +479,30 @@ enum Loc {
     Stack(i32),
 }
 
+/// A deferred out-of-line slow path for an inline transcendental.
+///
+/// The emitted body only tests its guard mask and branches here when some lane
+/// is outside the fast domain; the stub itself lives after the kernel's
+/// epilogue, saves exactly the live registers, calls the exact Phase 7A helper
+/// and jumps back with the result staged in scratch 0.
+#[derive(Clone, Copy, Debug)]
+struct ColdStub {
+    /// Bound after the epilogue.
+    label: usize,
+    /// Continuation bound immediately after the guard branch.
+    cont: usize,
+    src: Loc,
+    helper_off: u32,
+    save_mask: u32,
+}
+
+/// General-purpose register holding the math constant pool base (`rbx`,
+/// callee-saved and saved/restored by the prologue/epilogue).
+const RBX: u8 = 3;
+
+/// `JitCallArgs.math_consts` offset (trailing field).
+const ARGS_MATH_CONSTS: i32 = 72;
+
 #[derive(Clone, Copy, Debug)]
 enum Operand {
     Reg(u8),
@@ -534,6 +567,7 @@ struct Builder<'a> {
     helper_base: i32,
     frame: i32,
     cleanup: usize,
+    stubs: Vec<ColdStub>,
 }
 
 impl<'a> Builder<'a> {
@@ -763,7 +797,15 @@ impl<'a> Builder<'a> {
         }
         let save_base = dummy + slot;
         let helper_base = (save_base + n_alloc as i32 * slot + 63) & !63;
-        let needed = helper_base + N_HELPER_BUFS * 64;
+        let uses_inline = mode == NativeMode::Real
+            && prog.instrs.iter().any(|ins| {
+                matches!(
+                    ins.op_kind(),
+                    Some(Opcode::Exp | Opcode::Log | Opcode::Sin | Opcode::Cos | Opcode::Tanh)
+                )
+            });
+        let helper_slots = N_HELPER_BUFS + if uses_inline { N_INLINE_SCRATCH } else { 0 };
+        let needed = helper_base + helper_slots * 64;
         let frame_usize = ((needed as usize) + 63) & !63;
         if frame_usize > MAX_FRAME_BYTES || frame_usize > i32::MAX as usize {
             return Ok(None);
@@ -817,6 +859,7 @@ impl<'a> Builder<'a> {
             helper_base,
             frame,
             cleanup: 0,
+            stubs: Vec::new(),
         };
         b.emit_program();
         b.patch_labels();
@@ -1091,6 +1134,14 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// `dst = a * dst + b` (Horner step with a pool coefficient in `b`).
+    fn fmadd213(&mut self, dst: u8, a: u8, b: Operand) {
+        match self.isa {
+            NativeIsa::Avx2 => self.vex(2, 1, true, true, a, 0xA8, dst, b),
+            NativeIsa::Avx512 => self.evex(2, 1, true, 2, a, 0xA8, dst, b, 0),
+        }
+    }
+
     fn fmsub231(&mut self, acc: u8, a: u8, b: Operand) {
         match self.isa {
             NativeIsa::Avx2 => self.vex(2, 1, true, true, a, 0xBA, acc, b),
@@ -1201,7 +1252,11 @@ impl<'a> Builder<'a> {
         self.mov_mem_reg(8, 13);
         self.mov_mem_reg(16, 14);
         self.mov_mem_reg(24, 15);
+        self.mov_mem_reg(32, RBX); // caller's rbx (frame slot 32 is reserved/unused)
         self.mov_reg_reg(12, 7); // r12 = args
+                                 // rbx = Phase 7A constant pool: one GPR for the whole kernel, so every
+                                 // inline constant is a single `vbroadcastsd [rbx+disp]`.
+        self.mov_reg_mem(RBX, 12, ARGS_MATH_CONSTS);
 
         self.emit_constants();
 
@@ -1239,7 +1294,15 @@ impl<'a> Builder<'a> {
         self.mov_reg_mem(13, 4, 8);
         self.mov_reg_mem(14, 4, 16);
         self.mov_reg_mem(15, 4, 24);
+        self.mov_reg_mem(RBX, 4, 32); // restore the caller's rbx
         self.code.extend_from_slice(&[0x48, 0x89, 0xEC, 0x5D, 0xC3]);
+
+        // Cold slow paths live after the epilogue so the hot loop stays dense.
+        let stubs = std::mem::take(&mut self.stubs);
+        for stub in &stubs {
+            self.emit_cold_stub(stub);
+        }
+        self.stubs = stubs;
     }
 
     fn emit_constants(&mut self) {
@@ -1405,17 +1468,16 @@ impl<'a> Builder<'a> {
                 let b = self.src_loc(idx, 1, 0);
                 self.emit_bin_helper(off_logsumexp2(), a, b, dst, idx);
             }
-            Opcode::Sin
-            | Opcode::Cos
-            | Opcode::Tan
+            Opcode::Sin | Opcode::Cos | Opcode::Exp | Opcode::Log | Opcode::Tanh => {
+                let a = self.src_loc(idx, 0, 0);
+                self.emit_inline_unary(op, a, dst, idx);
+            }
+            Opcode::Tan
             | Opcode::Cot
             | Opcode::Sec
             | Opcode::Csc
-            | Opcode::Exp
-            | Opcode::Log
             | Opcode::Sinh
             | Opcode::Cosh
-            | Opcode::Tanh
             | Opcode::Asin
             | Opcode::Atan => {
                 let a = self.src_loc(idx, 0, 0);

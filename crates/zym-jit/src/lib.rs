@@ -31,6 +31,11 @@ pub mod cpe;
 mod fma;
 pub mod interp;
 pub mod ir;
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+mod jit_math;
 mod norm;
 pub mod simd_eval;
 #[cfg(not(target_arch = "wasm32"))]

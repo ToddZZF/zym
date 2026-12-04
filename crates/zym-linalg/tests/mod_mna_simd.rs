@@ -61,7 +61,7 @@ fn modular_mna_matches_scalar_bit_for_bit() {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let arena = Arena::new(3);
     let big = &arena.base_big;
-    for n in [10usize, 50, 100] {
+    for n in [10usize, 50, 100, 200] {
         let sys = ladder(n, big);
         let reference = solve_pair(&sys, Some(SimdMode::Off), &arena).expect("scalar");
         for mode in [SimdMode::Avx2, SimdMode::Avx512, SimdMode::Auto] {
@@ -110,6 +110,90 @@ fn modular_mna_preserves_additive_shift_recovery() {
         let got = solve_pair(&sys, Some(mode), &arena)
             .unwrap_or_else(|e| panic!("{mode:?} failed: {e:?}"));
         assert_eq!(got, reference, "{mode:?} shift recovery differs");
+    }
+    set_mod_mna_simd_mode(None);
+}
+
+/// Repeated roots in the numerator and denominator: the exact register step
+/// must cancel the shared factor and still return the certified rational
+/// function.
+#[test]
+fn modular_mna_cancels_common_factors() {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let arena = Arena::new(2);
+    let big = &arena.base_big;
+    let s = SPoly::s();
+    let one = SPoly::constant(1);
+    let two = SPoly::constant(2);
+    let s_plus_1 = s.add(&one, big);
+    let s_plus_2 = s.add(&two, big);
+    // y00 = (s+1)(s+2), y11 = (s+1); det = (s+1)^2 (s+2); x0 = 1/((s+1)(s+2))
+    // so N0 = det*x0 = (s+1), D = (s+1)^2 (s+2): gcd (s+1) must cancel.
+    let sys = MnaSystem::from_entries(
+        2,
+        vec![
+            (0, 0, s_plus_1.mul(&s_plus_2, big)),
+            (1, 1, s_plus_1.clone()),
+        ],
+        vec![one.clone(), one.clone()],
+        big,
+    );
+    let reference = solve_pair(&sys, Some(SimdMode::Off), &arena).expect("scalar");
+    let (num, den) = reference.clone();
+    // Output node 1: N1 = det*x1 = (s+1)(s+2), D = (s+1)^2 (s+2), so the
+    // exact positive-degree gcd (s+1)(s+2) must cancel down to 1/(s+1).
+    assert_eq!(
+        den,
+        vec![(0u64, "1".to_string()), (1, "1".to_string())],
+        "denominator after cancellation"
+    );
+    assert_eq!(num, vec![(0u64, "1".to_string())], "constant numerator");
+    for mode in [SimdMode::Avx2, SimdMode::Avx512, SimdMode::Auto] {
+        let got = solve_pair(&sys, Some(mode), &arena)
+            .unwrap_or_else(|e| panic!("{mode:?} failed: {e:?}"));
+        assert_eq!(got, reference, "{mode:?} differs from scalar");
+    }
+    set_mod_mna_simd_mode(None);
+}
+
+/// Co-prime numerator and denominator of positive degree (a bridged-T style
+/// two-port): exercises the constant-free cancellation path.
+#[test]
+fn modular_mna_nonconstant_numerator_is_coprime() {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let arena = Arena::new(2);
+    let big = &arena.base_big;
+    let s = SPoly::s();
+    let one = SPoly::constant(1);
+    // Y = [[s+2, 1], [1, s+3]], j = [1, 0] gives N = s+3, D = s^2+5s+5.
+    let sys = MnaSystem::from_entries(
+        2,
+        vec![
+            (0, 0, s.add(&SPoly::constant(2), big)),
+            (0, 1, one.clone()),
+            (1, 0, one.clone()),
+            (1, 1, s.add(&SPoly::constant(3), big)),
+        ],
+        vec![one.clone(), SPoly::zero()],
+        big,
+    );
+    let reference = solve_pair(&sys, Some(SimdMode::Off), &arena).expect("scalar");
+    let (num, den) = reference.clone();
+    // Output node 1 of Y = [[s+2, 1], [1, s+3]] with j = [1, 0]:
+    // H(s) = -1 / (s^2 + 5s + 5), coprime numerator and denominator.
+    assert_eq!(num, vec![(0u64, "-1".to_string())]);
+    assert_eq!(
+        den,
+        vec![
+            (0u64, "5".to_string()),
+            (1, "5".to_string()),
+            (2, "1".to_string())
+        ]
+    );
+    for mode in [SimdMode::Avx2, SimdMode::Avx512] {
+        let got = solve_pair(&sys, Some(mode), &arena)
+            .unwrap_or_else(|e| panic!("{mode:?} failed: {e:?}"));
+        assert_eq!(got, reference, "{mode:?} differs from scalar");
     }
     set_mod_mna_simd_mode(None);
 }
