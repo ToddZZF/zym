@@ -136,6 +136,183 @@ pub(crate) fn fresh_symbol(arena: &Arena, stem: &str, avoid: &[ExprId]) -> Symbo
     arena.symbol(&format!("{stem}#{hash:016x}"))
 }
 
+/// Real-domain radical normalisation used inside the integrator.
+///
+/// * `sqrt(1/u)` -> `1/sqrt(u)`;
+/// * `sqrt(N/D)` -> `sqrt(N)/sqrt(D)`;
+/// * `sqrt(q)^n` -> `q^((n-1)/2) * sqrt(q)` (or `q^(n/2)` for even `n`).
+///
+/// These identities hold on the real domain where the original radical is
+/// defined. They are deliberately local to integration/verification: the
+/// global simplifier keeps its conservative branch-cut behaviour.
+pub(crate) fn normalize_radicals(arena: &Arena, expr: ExprId) -> ExprId {
+    let k = RegionKind::Base;
+    let mut out = expr;
+    for _ in 0..3 {
+        let mut memo: HashMap<ExprId, ExprId> = HashMap::new();
+        let mut stack: Vec<(ExprId, usize)> = vec![(out, 0)];
+        while let Some(&(id, next)) = stack.last() {
+            let children = arena.children_of(id);
+            if next < children.len() {
+                let c = children[next];
+                stack.last_mut().expect("non-empty").1 += 1;
+                if c != id && !memo.contains_key(&c) {
+                    stack.push((c, 0));
+                }
+                continue;
+            }
+            stack.pop();
+            let mut kids: Vec<ExprId> = Vec::with_capacity(children.len());
+            let mut changed = false;
+            for &c in children {
+                let nc = memo.get(&c).copied().unwrap_or(c);
+                changed |= nc != c;
+                kids.push(nc);
+            }
+            let node = if changed {
+                zym_rules::rebuild_node(arena, k, id, &kids)
+            } else {
+                id
+            };
+            let next_node = normalize_radical_node(arena, node, &kids);
+            memo.insert(id, next_node);
+        }
+        let next = memo.get(&out).copied().unwrap_or(out);
+        if next == out {
+            break;
+        }
+        out = next;
+    }
+    out
+}
+
+/// Combines `q^n * sqrt(q)^m` into `sqrt(q)^(2n+m)` inside a product.
+fn normalize_radical_product(arena: &Arena, factors: &[ExprId]) -> ExprId {
+    let k = RegionKind::Base;
+    // Roots present in the product, keyed by their radicand expression.
+    let mut roots: Vec<(ExprId, ExprId)> = Vec::new();
+    for &f in factors {
+        if arena.fun_kind(f) == Some(zym_core::FunKind::Sqrt) {
+            let ch = arena.children_of(f);
+            if ch.len() == 1 && !roots.iter().any(|&(_, r)| r == ch[0]) {
+                roots.push((f, ch[0]));
+            }
+        } else if arena.op(f) == Op::Pow {
+            let ch = arena.children_of(f);
+            if ch.len() == 2 && arena.fun_kind(ch[0]) == Some(zym_core::FunKind::Sqrt) {
+                let inner = arena.children_of(ch[0]);
+                if inner.len() == 1 && !roots.iter().any(|&(_, r)| r == inner[0]) {
+                    roots.push((ch[0], inner[0]));
+                }
+            }
+        }
+    }
+    if roots.is_empty() {
+        return arena.mul(k, factors);
+    }
+    let mut exponents = vec![0i64; roots.len()];
+    let mut rest: Vec<ExprId> = Vec::new();
+    for &f in factors {
+        let mut consumed = false;
+        for (idx, &(root, q)) in roots.iter().enumerate() {
+            if f == root {
+                exponents[idx] += 1;
+                consumed = true;
+                break;
+            }
+            if arena.op(f) == Op::Pow {
+                let ch = arena.children_of(f);
+                if ch.len() == 2 {
+                    if let Some(n) = int_value(arena, ch[1]) {
+                        if ch[0] == q {
+                            exponents[idx] += 2 * n;
+                            consumed = true;
+                            break;
+                        }
+                        if ch[0] == root {
+                            exponents[idx] += n;
+                            consumed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !consumed {
+            rest.push(f);
+        }
+    }
+    for (idx, &(root, _)) in roots.iter().enumerate() {
+        if exponents[idx] != 0 {
+            let power = arena.pow(k, root, arena.int(k, exponents[idx]));
+            rest.push(power);
+        }
+    }
+    arena.mul(k, &rest)
+}
+fn normalize_radical_node(arena: &Arena, node: ExprId, kids: &[ExprId]) -> ExprId {
+    let k = RegionKind::Base;
+    if arena.op(node) == Op::Mul {
+        return normalize_radical_product(arena, kids);
+    }
+    if arena.fun_kind(node) == Some(zym_core::FunKind::Sqrt) && kids.len() == 1 {
+        let arg = kids[0];
+        if let Some((num, den)) = split_fraction_structural(arena, arg) {
+            if den != ExprId::ONE {
+                let sn = arena.fun(k, zym_core::FunKind::Sqrt, &[num]);
+                let sd = arena.fun(k, zym_core::FunKind::Sqrt, &[den]);
+                let inv = build_pow(arena, k, sd, arena.int(k, -1));
+                return arena.mul(k, &[sn, inv]);
+            }
+        }
+        return node;
+    }
+    if arena.op(node) == Op::Pow && kids.len() == 2 {
+        let (base, exp) = (kids[0], kids[1]);
+        // `q^(n/2)` -> `sqrt(q)^n` for every half-integer exponent.
+        if arena.fun_kind(base) != Some(zym_core::FunKind::Sqrt) {
+            if let Some((n, d)) = rational(arena, exp) {
+                if d == 2 {
+                    let root = arena.fun(k, zym_core::FunKind::Sqrt, &[base]);
+                    let powered = arena.pow(k, root, arena.int(k, n as i64));
+                    return normalize_radical_node(arena, powered, &[root, arena.int(k, n as i64)]);
+                }
+            }
+        }
+        if arena.fun_kind(base) == Some(zym_core::FunKind::Sqrt) {
+            let args = arena.children_of(base);
+            if args.len() == 1 {
+                if let Some(n) = int_value(arena, exp) {
+                    let q = args[0];
+                    if n == 1 {
+                        return base;
+                    }
+                    if n % 2 == 0 {
+                        return arena.pow(k, q, arena.int(k, n / 2));
+                    }
+                    // Odd powers stay as `sqrt(q)^n`: the product
+                    // normaliser combines them with rational powers of `q`.
+                    return node;
+                }
+            }
+        }
+        if arena.op(base) == Op::Pow {
+            let inner = arena.children_of(base);
+            if inner.len() == 2 && rational(arena, inner[1]) == Some((1, 2)) {
+                if let Some(n) = int_value(arena, exp) {
+                    let q = inner[0];
+                    let root = arena.fun(k, zym_core::FunKind::Sqrt, &[q]);
+                    return normalize_radical_node(
+                        arena,
+                        arena.pow(k, root, arena.int(k, n)),
+                        &[root, arena.int(k, n)],
+                    );
+                }
+            }
+        }
+    }
+    node
+}
 /// Canonical `base^exp` in `kind`, refusing the undefined `0^non-positive`.
 pub(crate) fn build_pow(arena: &Arena, kind: RegionKind, base: ExprId, exp: ExprId) -> ExprId {
     if arena.op(base) == Op::Zero {
