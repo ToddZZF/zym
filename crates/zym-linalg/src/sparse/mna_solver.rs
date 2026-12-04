@@ -16,7 +16,9 @@
 //! the result is certified, not merely reconstructed.
 
 use std::collections::BTreeMap;
+use std::time::Instant;
 
+use malachite_nz::integer::Integer;
 use zym_core::primes::{is_prime_u64, pow_mod_u64, primitive_root};
 use zym_core::{Arena, BigArena, Coeff8};
 use zym_factor::gcd as poly_gcd;
@@ -25,7 +27,6 @@ use zym_poly::fft::ntt30::stockham_radix2_inverse;
 use zym_poly::fft::primes::NTT_PRIMES_30;
 use zym_poly::mpoly::MPoly;
 
-use crate::crt::CrtAccumulator;
 use crate::sparse::csr::CsrMatrix;
 use crate::sparse::etree::{compile_with_ordering, SparseLuPlan, SparseSolveScratch};
 use crate::sparse::ordering::{fill_for_order, markowitz_order, Ordering};
@@ -201,6 +202,61 @@ const FREQUENCY_SHIFTS: [i32; 8] = [1, -1, 2, -2, 3, 5, 7, 11];
 /// shift (or reports structural singularity).
 const MAX_PRIME_RETRIES: usize = 16;
 
+/// Env-gated (`ZYM_STAGE_TRACE=1`) stage breakdown for the modular pipeline.
+///
+/// Disabled by default: the only steady-state cost is one relaxed atomic load
+/// per checked segment. Timings are accumulated in nanoseconds.
+#[derive(Default)]
+struct StageTrace {
+    enabled: bool,
+    eval_ns: u128,
+    lu_ns: u128,
+    inv_ntt_ns: u128,
+    crt_ns: u128,
+    cert_ns: u128,
+    cancel_ns: u128,
+    /// Number of reconstruction + certificate attempts.
+    attempts: usize,
+}
+
+impl StageTrace {
+    fn new() -> Self {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let enabled = *ON.get_or_init(|| match std::env::var("ZYM_STAGE_TRACE") {
+            Ok(v) => v != "0" && !v.is_empty(),
+            Err(_) => false,
+        });
+        Self {
+            enabled,
+            ..Self::default()
+        }
+    }
+
+    #[inline]
+    fn now(&self) -> Option<Instant> {
+        self.enabled.then(Instant::now)
+    }
+
+    fn report(&self, label: &str, b: usize, primes: usize) {
+        if !self.enabled {
+            return;
+        }
+        let ms = |ns: u128| ns as f64 / 1e6;
+        let total = ms(self.eval_ns + self.lu_ns + self.inv_ntt_ns + self.crt_ns + self.cert_ns);
+        eprintln!(
+            "[stage {label}] b={b} primes={primes} attempts={} total={total:9.3} ms | \
+             eval_ntt={:8.3} mod_lu={:8.3} inv_ntt={:8.3} crt={:8.3} cert={:8.3} cancel={:8.3}",
+            self.attempts,
+            ms(self.eval_ns),
+            ms(self.lu_ns),
+            ms(self.inv_ntt_ns),
+            ms(self.crt_ns),
+            ms(self.cert_ns),
+            ms(self.cancel_ns),
+        );
+    }
+}
+
 /// A cached Fourier evaluation plan: FFT length plus the ordered 30-bit
 /// primes/roots for that length. Reusing it across plan re-solves skips the
 /// primality search and NTT-table filtering (a topology-reuse saving that is
@@ -315,7 +371,10 @@ pub fn solve_with_plan_cached(
                 ) else {
                     continue;
                 };
-                let Some(transfer) = certify_polys(sys, vec![num], den, out_node, arena) else {
+                let mut trace = StageTrace::new();
+                let Some(transfer) =
+                    certify_polys(sys, vec![num], den, out_node, arena, &mut trace)
+                else {
                     continue;
                 };
                 return Ok(MnaReport {
@@ -361,18 +420,16 @@ fn run_pipeline(
     }
     let fourier = &fourier_cache.as_ref().expect("just populated").primes;
 
-    let mut den_acc: Vec<CrtAccumulator> = (0..b).map(|_| CrtAccumulator::new()).collect();
-    let mut num_acc: Vec<Vec<CrtAccumulator>> = (0..n)
-        .map(|_| (0..b).map(|_| CrtAccumulator::new()).collect())
-        .collect();
+    let mut crt = CrtState::new(b, n);
     let mut primes_used = 0usize;
     let mut primes_retried = 0usize;
     let mut last_singular_point: Option<usize> = None;
     let mut same_point_failures = 0usize;
+    let mut trace = StageTrace::new();
 
     for &(p, root, known_prime) in fourier {
         let omega = pow_mod_u64(root, (p - 1) / b as u64, p);
-        let solved = match solve_prime(sys, &plan, p, omega, b, big) {
+        let solved = match solve_prime(sys, &plan, p, omega, b, big, &mut trace) {
             Ok(solved) => solved,
             Err(PrimeFailure::Reduce) => continue,
             Err(PrimeFailure::ZeroPivot(point)) => {
@@ -399,43 +456,48 @@ fn run_pipeline(
         same_point_failures = 0;
         last_singular_point = None;
         // Recover N_i and D coefficients mod p.
-        let mut den_coeffs =
-            inverse_ntt_scaled(&solved.det, b, p, omega, solved.shift, known_prime);
-        let mut num_coeffs: Vec<Vec<u64>> = Vec::with_capacity(n);
-        for i in 0..n {
-            num_coeffs.push(inverse_ntt_scaled(
-                &solved.num[i],
-                b,
-                p,
-                omega,
-                solved.shift,
-                known_prime,
-            ));
+        let t_inv = trace.now();
+        let mut residues = inverse_ntt_scaled_all(
+            &solved.det,
+            &solved.num,
+            b,
+            p,
+            omega,
+            solved.shift,
+            known_prime,
+        );
+        if let Some(t) = t_inv {
+            trace.inv_ntt_ns += t.elapsed().as_nanos();
         }
-        // Coefficient-wise CRT is thread-safe but the accumulators are tiny
-        // big-integer values; measurements show Rayon overhead dominates here
-        // (a parallel version ran 8x slower on the 50-node ladder), so the
-        // stage stays sequential.
-        for k in 0..b {
-            den_acc[k].add(den_coeffs[k], p);
-        }
-        den_coeffs.clear();
-        for i in 0..n {
-            for k in 0..b {
-                num_acc[i][k].add(num_coeffs[i][k], p);
-            }
+        // Garner-update every coefficient's big-integer CRT value. The running
+        // modulus (and the inverse shared by all coefficients) is advanced once
+        // per prime, so the per-coefficient step is one big-by-small remainder
+        // plus one big-by-small multiply-add.
+        let t_crt = trace.now();
+        crt.add_prime(p, &mut residues);
+        if let Some(t) = t_crt {
+            trace.crt_ns += t.elapsed().as_nanos();
         }
         let hint = fourier_cache
             .as_ref()
             .map(|f| f.verified_primes)
             .unwrap_or(0);
-        if primes_used < 2
-            || (hint > 0 && primes_used < hint)
-            || (primes_used >= 4 && primes_used % 4 != 0)
-        {
+        // Stabilization gate: the CRT residues of a hand-picked set of
+        // denominator coefficients must agree across two consecutive primes
+        // before the (expensive) full reconstruction + exact certificate runs.
+        // A false positive costs one failed certificate; the exact identity is
+        // still the only thing that can return `Some`.
+        if !crt.should_attempt(primes_used, hint) {
             continue;
         }
-        if let Some(tf) = try_verify(&den_acc, &num_acc, sys, out_node, arena) {
+        let t_cert = trace.now();
+        trace.attempts += 1;
+        let verified = crt.attempt(sys, out_node, arena, &mut trace);
+        if let Some(t) = t_cert {
+            trace.cert_ns += t.elapsed().as_nanos();
+        }
+        if let Some(tf) = verified {
+            trace.report("rational-ladder", b, primes_used);
             if let Some(cache) = fourier_cache.as_mut() {
                 cache.verified_primes = primes_used;
             }
@@ -453,10 +515,12 @@ fn run_pipeline(
                 col_perm: mna_plan.col_perm.clone(),
             });
         }
+        crt.note_failed_attempt(primes_used);
     }
     if primes_used == 0 {
         return Err(MnaError::SingularAllPoints);
     }
+    trace.report("rational-ladder (failed)", b, primes_used);
     Err(MnaError::VerificationFailed)
 }
 
@@ -477,6 +541,7 @@ enum PrimeFailure {
     Reduce,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn solve_prime(
     sys: &MnaSystem,
     plan: &SparseLuPlan,
@@ -484,8 +549,10 @@ fn solve_prime(
     omega: u64,
     b: usize,
     big: &BigArena,
+    trace: &mut StageTrace,
 ) -> Result<PrimeSolution, PrimeFailure> {
     let n = sys.n();
+    let t_eval = trace.now();
     // Reduce every matrix entry and rhs polynomial to dense coefficients
     // modulo `p` exactly once per prime. The per-point evaluation then costs
     // one Horner pass per entry instead of a big-integer reduction.
@@ -520,6 +587,9 @@ fn solve_prime(
     } else {
         Vec::new()
     };
+    if let Some(t) = t_eval {
+        trace.eval_ns += t.elapsed().as_nanos();
+    }
 
     let mut first_failing_point = None;
     for base in 0..12u64 {
@@ -534,6 +604,7 @@ fn solve_prime(
         // Rayon's task overhead made 20 nodes 3.2x slower than sequential.
         // Parallelize only when the plan is large enough to pay for it.
         let parallel = n >= 40 || plan.ops.len().saturating_mul(b) >= 2048;
+        let t_lu = trace.now();
         let simd = if use_simd {
             crate::sparse::mna_simd::solve_points(
                 plan,
@@ -552,6 +623,9 @@ fn solve_prime(
         // zero pivot, so prime retry / Taylor-shift recovery can skip the base
         // immediately (no wasteful scalar re-solve).
         if let Some(Err(point)) = simd {
+            if let Some(t) = t_lu {
+                trace.lu_ns += t.elapsed().as_nanos();
+            }
             first_failing_point.get_or_insert(point);
             continue;
         }
@@ -562,6 +636,9 @@ fn solve_prime(
             // Unavailable backend (short FFT / non-x86): scalar path.
             _ => solve_points_scalar(plan, sys, &y_dense, &j_dense, p, &points, n, parallel),
         };
+        if let Some(t) = t_lu {
+            trace.lu_ns += t.elapsed().as_nanos();
+        }
         if let Some(j) = results.iter().position(|r| r.is_none()) {
             // A static elimination slot hit a zero pivot. `solve_mod_into`
             // never inverts a zero: the failure is explicit, so the caller can
@@ -795,25 +872,297 @@ fn local_inverse_ntt(values: &[u64], p: u64, omega: u64) -> Vec<u64> {
     a
 }
 
-fn try_verify(
-    den_acc: &[CrtAccumulator],
-    num_acc: &[Vec<CrtAccumulator>],
-    sys: &MnaSystem,
-    out_node: usize,
-    arena: &Arena,
-) -> Option<TransferFunction> {
-    let big = &arena.base_big;
-    let den_coeffs: Vec<_> = den_acc.iter().map(|a| a.symmetric()).collect();
-    if den_coeffs.iter().all(|c| *c == 0) {
-        return None;
+// ----------------------------------------------------------------------
+// Streaming multi-modular reconstruction
+// ----------------------------------------------------------------------
+
+/// Coefficients per worker task during CRT updates and reconstruction.
+const CRT_BLOCK: usize = 512;
+/// Minimum coefficient count before the per-prime update fans out.
+const CRT_PARALLEL_MIN: usize = 4096;
+
+/// `v mod p` for a non-negative big integer and a `u64` modulus.
+#[inline]
+fn big_mod_u64(v: &Integer, p: u64) -> u64 {
+    if let Ok(small) = i64::try_from(v) {
+        let m = small % (p as i64);
+        return (if m < 0 { m + p as i64 } else { m }) as u64;
     }
-    let den = SPoly::from_integer_coeffs(&den_coeffs, big);
-    let mut num_polys = Vec::with_capacity(num_acc.len());
-    for accs in num_acc {
-        let coeffs: Vec<_> = accs.iter().map(|a| a.symmetric()).collect();
-        num_polys.push(SPoly::from_integer_coeffs(&coeffs, big));
+    let pi = Integer::from(p);
+    let r = v % &pi;
+    u64::try_from(&r).unwrap_or(0)
+}
+
+/// Symmetric representative of `v` in `(-M/2, M/2]` when `0 <= v < M`.
+///
+/// The Garner recurrence keeps every value in `[0, M)`, so the centered form is
+/// one comparison and one conditional subtraction -- no big division.
+#[inline]
+fn symmetric_in(v: &Integer, m: &Integer, half: &Integer) -> Integer {
+    if v > half {
+        v - m
+    } else {
+        v.clone()
     }
-    certify_polys(sys, num_polys, den, out_node, arena)
+}
+
+/// Streaming Garner CRT over every numerator/denominator coefficient.
+///
+/// Each coefficient is an independent big integer, but the Garner step only
+/// needs the *shared* running modulus `M = prod primes` and its inverse modulo
+/// the incoming prime, so updating one coefficient costs a big-by-small
+/// remainder plus a big-by-small multiply-add -- no per-coefficient extended
+/// GCD, no modulus clone. Per-prime updates and the final reconstruction fan
+/// out over coefficient blocks on `zym_core::parallel`'s persistent pool, which
+/// removes the serial Amdahl bottleneck of the old accumulator loop.
+///
+/// Exactness is unchanged: reconstruction is only a guess, and the algebraic
+/// certificate `Y(s) N(s) == D(s) j(s)` is still the sole path that returns a
+/// transfer function. A stabilized probe merely decides *when* to attempt it.
+struct CrtState {
+    b: usize,
+    n: usize,
+    total: usize,
+    blocks: Vec<std::sync::Mutex<Vec<Integer>>>,
+    block_len: usize,
+    /// Running modulus `prod primes`.
+    prefix: Integer,
+    primes_used: usize,
+    /// Denominator coefficient indices used as reconstruction probes.
+    probes: Vec<usize>,
+    probe_prev: Vec<Option<Integer>>,
+    probe_stable: bool,
+    /// Next prime count at which an exact certificate may be attempted.
+    next_attempt: usize,
+}
+
+impl CrtState {
+    fn new(b: usize, n: usize) -> Self {
+        let total = (n + 1) * b;
+        let block_len = CRT_BLOCK;
+        let n_blocks = total.div_ceil(block_len);
+        let blocks = (0..n_blocks)
+            .map(|t| {
+                let lo = t * block_len;
+                let hi = (lo + block_len).min(total);
+                std::sync::Mutex::new((lo..hi).map(|_| Integer::from(0u32)).collect())
+            })
+            .collect();
+        // Spread the probes over the denominator (and the output numerator's
+        // row) so the trigger tracks the tallest coefficient instead of one
+        // arbitrarily chosen end. Flat layout: `[D | N_0 | .. | N_{n-1}]`.
+        let mut probes: Vec<usize> = (0..16).map(|j| (j * b) / 16).collect();
+        if n > 0 {
+            let row = b; // N_0 roofline probe; every row shares the heights.
+            probes.extend((0..4).map(|j| row + (j * b) / 4));
+        }
+        probes.push(b.saturating_sub(1));
+        probes.retain(|&k| k < total);
+        probes.sort_unstable();
+        probes.dedup();
+        Self {
+            b,
+            n,
+            total,
+            blocks,
+            block_len,
+            prefix: Integer::from(1u32),
+            primes_used: 0,
+            probe_prev: vec![None; probes.len()],
+            probes,
+            probe_stable: false,
+            next_attempt: 2,
+        }
+    }
+
+    /// Clone of the current CRT value of flat coefficient `k` (diagnostics).
+    fn value(&self, k: usize) -> Integer {
+        let t = k / self.block_len;
+        let j = k % self.block_len;
+        self.blocks[t]
+            .lock()
+            .expect("crt block")
+            .get(j)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Folds one prime's residues into every coefficient.
+    ///
+    /// `residues` uses the flat layout `[D | N_0 | .. | N_{n-1}]`, each of
+    /// length `b`.
+    fn add_prime(&mut self, p: u64, residues: &[u64]) {
+        debug_assert_eq!(residues.len(), self.total);
+        let first = self.primes_used == 0;
+        // `inv = M^-1 mod p` (Fermat: p is prime). Shared by all coefficients.
+        let inv = if first {
+            0
+        } else {
+            let pm = big_mod_u64(&self.prefix, p);
+            pow_mod_u64(pm, p - 2, p)
+        };
+        let prefix = &self.prefix;
+        let block_len = self.block_len;
+        let total = self.total;
+        let update = |vals: &mut Vec<Integer>, t: usize| {
+            let lo = t * block_len;
+            let hi = (lo + block_len).min(total);
+            for k in lo..hi {
+                let r = residues[k];
+                let v = &mut vals[k - lo];
+                if first {
+                    *v = Integer::from(r);
+                    continue;
+                }
+                let delta = mul_mod(sub_mod(r, big_mod_u64(v, p), p), inv, p);
+                if delta != 0 {
+                    *v += prefix * Integer::from(delta);
+                }
+            }
+        };
+        if total >= CRT_PARALLEL_MIN && self.blocks.len() > 1 {
+            zym_core::parallel::map(self.blocks.len(), |t| {
+                let mut vals = self.blocks[t].lock().expect("crt block");
+                update(&mut vals, t);
+            });
+        } else {
+            for t in 0..self.blocks.len() {
+                let mut vals = self.blocks[t].lock().expect("crt block");
+                update(&mut vals, t);
+            }
+        }
+        self.prefix = &self.prefix * Integer::from(p);
+        self.primes_used += 1;
+        // Stabilization probe: a coefficient whose centered value is unchanged
+        // after the modulus grew by >= 30 bits is reconstructible *for that
+        // coefficient* (its height fits in M/2). The exact certificate decides
+        // for the rest.
+        let half = &self.prefix >> 1u32;
+        let mut stable = true;
+        for i in 0..self.probes.len() {
+            let sym = symmetric_in(&self.value(self.probes[i]), &self.prefix, &half);
+            if self.probe_prev[i].as_ref() != Some(&sym) {
+                stable = false;
+            }
+            self.probe_prev[i] = Some(sym);
+        }
+        self.probe_stable = stable;
+    }
+
+    /// Whether the (expensive) reconstruction + certificate should run now.
+    fn should_attempt(&self, primes_used: usize, hint: usize) -> bool {
+        let base = self.next_attempt.max(hint);
+        if primes_used < 2 || primes_used < base {
+            return false;
+        }
+        if self.probe_stable {
+            return true;
+        }
+        // Safety valve: a pathological height spread may keep a probe moving,
+        // so fall back to a sparse periodic attempt once enough primes have
+        // accumulated for any realistic coefficient height. Every attempt is
+        // harmless (the certificate rejects incomplete reconstructions).
+        primes_used >= base.max(32) && primes_used % 8 == 0
+    }
+
+    /// Records a rejected certificate and backs off before the next attempt.
+    fn note_failed_attempt(&mut self, primes_used: usize) {
+        self.next_attempt = primes_used + 2;
+    }
+
+    /// Reconstructs every coefficient and runs the exact certificate.
+    fn attempt(
+        &self,
+        sys: &MnaSystem,
+        out_node: usize,
+        arena: &Arena,
+        trace: &mut StageTrace,
+    ) -> Option<TransferFunction> {
+        let (den_coeffs, num_coeffs) = self.reconstruct();
+        if den_coeffs.iter().all(|c| *c == 0) {
+            return None;
+        }
+        let big = &arena.base_big;
+        let den = SPoly::from_integer_coeffs(&den_coeffs, big);
+        // Serial: every coefficient is interned in the shared arena, so a
+        // fan-out would serialize on its write lock anyway.
+        let num_polys: Vec<SPoly> = num_coeffs
+            .iter()
+            .map(|c| SPoly::from_integer_coeffs(c, big))
+            .collect();
+        certify_polys(sys, num_polys, den, out_node, arena, trace)
+    }
+
+    /// Centered reconstruction of every coefficient (parallel over blocks).
+    fn reconstruct(&self) -> (Vec<Integer>, Vec<Vec<Integer>>) {
+        let m = &self.prefix;
+        let half = m >> 1u32;
+        let block_len = self.block_len;
+        let total = self.total;
+        let work = |t: usize| -> Vec<Integer> {
+            let vals = self.blocks[t].lock().expect("crt block");
+            let lo = t * block_len;
+            let hi = (lo + block_len).min(total);
+            vals[..hi - lo]
+                .iter()
+                .map(|v| symmetric_in(v, m, &half))
+                .collect()
+        };
+        let parts: Vec<Vec<Integer>> = if total >= CRT_PARALLEL_MIN && self.blocks.len() > 1 {
+            zym_core::parallel::map(self.blocks.len(), work)
+        } else {
+            (0..self.blocks.len()).map(work).collect()
+        };
+        let mut flat = Vec::with_capacity(total);
+        for part in parts {
+            flat.extend(part);
+        }
+        let rest = flat.split_off(self.b);
+        let den = flat;
+        let mut num = Vec::with_capacity(self.n);
+        let mut iter = rest.into_iter();
+        for _ in 0..self.n {
+            num.push(iter.by_ref().take(self.b).collect());
+        }
+        (den, num)
+    }
+}
+
+/// Inverse-NTTs the determinant and every numerator row for one prime.
+///
+/// Returns the residues in the flat layout `[D | N_0 | .. | N_{n-1}]` consumed
+/// by [`CrtState`]. The rows are independent, so wide systems transform them on
+/// the shared pool instead of serially.
+#[allow(clippy::too_many_arguments)]
+fn inverse_ntt_scaled_all(
+    det: &[u64],
+    num: &[Vec<u64>],
+    b: usize,
+    p: u64,
+    omega: u64,
+    shift: u64,
+    known_prime: bool,
+) -> Vec<u64> {
+    let rows = num.len() + 1;
+    let total = rows * b;
+    if total >= CRT_PARALLEL_MIN && rows > 1 {
+        let out: Vec<Vec<u64>> = zym_core::parallel::map(rows, |i| {
+            let src = if i == 0 { det } else { &num[i - 1] };
+            inverse_ntt_scaled(src, b, p, omega, shift, known_prime)
+        });
+        let mut flat = Vec::with_capacity(total);
+        for row in out {
+            flat.extend_from_slice(&row);
+        }
+        flat
+    } else {
+        let mut flat = Vec::with_capacity(total);
+        flat.extend_from_slice(&inverse_ntt_scaled(det, b, p, omega, shift, known_prime));
+        for row in num {
+            flat.extend_from_slice(&inverse_ntt_scaled(row, b, p, omega, shift, known_prime));
+        }
+        flat
+    }
 }
 
 /// Verifies the exact polynomial certificate `Y(s) N(s) == D(s) j(s)` on
@@ -824,23 +1173,31 @@ fn certify_polys(
     den: SPoly,
     out_node: usize,
     arena: &Arena,
+    trace: &mut StageTrace,
 ) -> Option<TransferFunction> {
     let big = &arena.base_big;
     if num_polys.len() != sys.n() || out_node >= num_polys.len() {
         return None;
     }
-    // Exact polynomial certificate: Y(s) N(s) == D(s) j(s) for every row.
+    // Exact polynomial certificate: `Y(s) N(s) == D(s) j(s)` for every row.
+    //
+    // The rows are independent, but every product interns its coefficients in
+    // the shared `BigArena`, whose single write lock turns a 16-thread fan-out
+    // into a lock convoy (measured ~8x slower than serial on the 200-stage
+    // ladder). The check therefore stays serial and stops at the first
+    // mismatching row, which makes a rejected reconstruction cheap.
     let n = sys.n();
-    for i in 0..n {
+    let check_row = |i: usize| -> bool {
         let mut lhs = SPoly::zero();
         for (idx, &c) in sys.y.row_cols(i).iter().enumerate() {
             let prod = sys.y.row_values(i)[idx].mul(&num_polys[c], big);
             lhs = lhs.add(&prod, big);
         }
         let rhs = den.mul(&sys.j[i], big);
-        if !lhs.equals(&rhs, big) {
-            return None;
-        }
+        lhs.equals(&rhs, big)
+    };
+    if !(0..n).all(check_row) {
+        return None;
     }
     // Numerator and denominator must share one monomial context; use the
     // wider of the two degrees.
@@ -854,7 +1211,12 @@ fn certify_polys(
     let bits = base.bits_for_max(&[max_deg]);
     let num = spoly_to_mpoly(&num_polys[out_node], bits, arena);
     let den = spoly_to_mpoly(&den, bits, arena);
-    Some(cancel_and_normalize(num, den, arena))
+    let t_cancel = trace.now();
+    let tf = cancel_and_normalize(num, den, arena);
+    if let Some(t) = t_cancel {
+        trace.cancel_ns += t.elapsed().as_nanos();
+    }
+    Some(tf)
 }
 
 /// Exact additive shift `Y(s) -> Y(t + alpha)`, `j(s) -> j(t + alpha)`.
@@ -909,6 +1271,89 @@ fn spoly_to_mpoly(p: &SPoly, bits: u8, arena: &Arena) -> MPoly {
     out
 }
 
+/// Whether a univariate `MPoly` represents a scalar (empty or degree zero).
+fn mpoly_is_constant(p: &MPoly) -> bool {
+    p.is_empty() || (p.len() == 1 && p.exps_of(0).iter().all(|&e| e == 0))
+}
+
+/// Dense mod-`prime` image of a univariate `MPoly`, or `None` when a
+/// coefficient is not an integer or the degree is implausibly large.
+fn mpoly_dense_mod(p: &MPoly, prime: u64, big: &BigArena) -> Option<Vec<u64>> {
+    if p.ctx.nvars != 1 || p.bits > 20 {
+        return None;
+    }
+    let mut dense: Vec<u64> = Vec::with_capacity(p.len());
+    for i in 0..p.len() {
+        let e = p.exps_of(i)[0] as usize;
+        if e > (1 << 20) {
+            return None;
+        }
+        let c = p.coeff_of(i).to_integer(big)?;
+        let r = big_mod_u64(&c, prime);
+        if dense.len() <= e {
+            dense.resize(e + 1, 0);
+        }
+        dense[e] = add_mod(dense[e], r, prime);
+    }
+    while dense.last() == Some(&0) {
+        dense.pop();
+    }
+    Some(dense)
+}
+
+/// Whether `gcd(a, b) == 1` in `F_p[s]` (both inputs dense and non-zero).
+fn poly_gcd_mod_is_one(a: &[u64], b: &[u64], p: u64) -> bool {
+    let mut a = a.to_vec();
+    let mut b = b.to_vec();
+    while !b.is_empty() {
+        let inv_lc = pow_mod_u64(b[b.len() - 1], p - 2, p);
+        while !a.is_empty() && a.len() >= b.len() {
+            let shift = a.len() - b.len();
+            let f = mul_mod(a[a.len() - 1], inv_lc, p);
+            if f != 0 {
+                for i in 0..b.len() {
+                    a[shift + i] = sub_mod(a[shift + i], mul_mod(f, b[i], p), p);
+                }
+            }
+            while a.last() == Some(&0) {
+                a.pop();
+            }
+        }
+        std::mem::swap(&mut a, &mut b);
+    }
+    a.len() == 1
+}
+
+/// One-prime coprime pre-check for the cancellation step.
+///
+/// If the reductions of `num` and `den` modulo a 30-bit prime are coprime then
+/// their exact `Z[s]` gcd is 1 (any common factor over `Z` would reduce to a
+/// common factor modulo `p`). Two primes are tried so a single unlucky
+/// collision does not force the expensive integer GCD. A `false` result only
+/// means "could not prove it": the caller then runs the exact GCD.
+fn modular_coprime(num: &MPoly, den: &MPoly, big: &BigArena) -> bool {
+    // The pre-check is O(deg^2) modular work; huge degrees go straight to the
+    // exact GCD instead of paying for a check that may not conclude.
+    if num.len() > 512 || den.len() > 512 {
+        return false;
+    }
+    for prime in [1_000_000_007u64, 998_244_353u64] {
+        let (Some(a), Some(b)) = (
+            mpoly_dense_mod(num, prime, big),
+            mpoly_dense_mod(den, prime, big),
+        ) else {
+            continue;
+        };
+        if a.is_empty() || b.is_empty() {
+            continue;
+        }
+        if poly_gcd_mod_is_one(&a, &b, prime) {
+            return true;
+        }
+    }
+    false
+}
+
 fn cancel_and_normalize(num: MPoly, den: MPoly, arena: &Arena) -> TransferFunction {
     let big = &arena.base_big;
     if num.is_empty() {
@@ -918,14 +1363,24 @@ fn cancel_and_normalize(num: MPoly, den: MPoly, arena: &Arena) -> TransferFuncti
             den: MPoly::constant(&ctx, Coeff8::ONE),
         };
     }
-    let g = poly_gcd(&num, &den, arena);
-    let (mut num, mut den) = if g.is_empty() {
+    // Constant-numerator / constant-denominator transfer functions (every
+    // ladder voltage ratio) have gcd 1 by inspection, and a one-prime coprime
+    // check proves the same for the rest without the exact integer GCD.
+    let trivial_gcd = mpoly_is_constant(&num) || mpoly_is_constant(&den);
+    let (mut num, mut den) = if trivial_gcd {
+        (num, den)
+    } else if modular_coprime(&num, &den, big) {
         (num, den)
     } else {
-        (
-            num.divides(&g, big).unwrap_or(num),
-            den.divides(&g, big).unwrap_or(den),
-        )
+        let g = poly_gcd(&num, &den, arena);
+        if g.is_empty() {
+            (num, den)
+        } else {
+            (
+                num.divides(&g, big).unwrap_or(num),
+                den.divides(&g, big).unwrap_or(den),
+            )
+        }
     };
     // Normalize the *pair*: dividing the numerator and denominator by their
     // common scalar content preserves the rational function. Normalizing each

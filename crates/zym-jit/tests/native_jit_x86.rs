@@ -980,6 +980,8 @@ fn kernel_creation_and_drop_does_not_leak_mappings() {
         );
     }
     let mut unmapped = 0usize;
+    #[cfg(target_os = "linux")]
+    let mut still_mapped: Vec<usize> = Vec::new();
     for _ in 0..1000 {
         let kernel = NativeKernel::compile_with_isa(&program, isa, NativeMode::Real)
             .unwrap()
@@ -990,7 +992,9 @@ fn kernel_creation_and_drop_does_not_leak_mappings() {
             let addr = kernel.code_bytes().as_ptr() as usize;
             assert!(mapping_contains(addr), "kernel mapping missing while live");
             drop(kernel);
-            if !mapping_contains(addr) {
+            if mapping_contains(addr) {
+                still_mapped.push(addr);
+            } else {
                 unmapped += 1;
             }
         }
@@ -998,10 +1002,23 @@ fn kernel_creation_and_drop_does_not_leak_mappings() {
         drop(kernel);
     }
     #[cfg(target_os = "linux")]
-    assert!(
-        unmapped >= 990,
-        "kernel mappings leaked: only {unmapped}/1000 addresses were unmapped          (concurrent tests may reuse an address immediately)"
-    );
+    {
+        // A concurrently running test can be handed the address we just
+        // released, so re-check after it has had time to drop its kernel: a
+        // genuine leak stays mapped forever.
+        if !still_mapped.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            for addr in still_mapped {
+                if !mapping_contains(addr) {
+                    unmapped += 1;
+                }
+            }
+        }
+        assert!(
+            unmapped >= 990,
+            "kernel mappings leaked: only {unmapped}/1000 addresses were unmapped          (concurrent tests may reuse an address immediately)"
+        );
+    }
 }
 
 // ----------------------------------------------------------------------
@@ -1297,7 +1314,9 @@ fn auto_tier_gate_follows_the_measured_crossover() {
     );
     assert!(poly.cached_native(false).is_some());
 
-    // Real transcendental-heavy: auto stays on the interpreter, explicit forces.
+    // Real transcendental-heavy, but every transcendental is inlined now:
+    // auto-promoted as well (Batch 7C retuned the gate).
+    let _ = ();
     let (ts, t) = sym(&arena, "t");
     let (as_, a) = sym(&arena, "a");
     let wave = fun(
@@ -1323,8 +1342,8 @@ fn auto_tier_gate_follows_the_measured_crossover() {
     );
     let wave = compile_multi(&arena, &[wave], &[ts], &[as_]).unwrap();
     assert!(
-        wave.prepare_native_auto(false).is_none(),
-        "helper-bound real DAG should stay on the interpreter"
+        wave.prepare_native_auto(false).is_some(),
+        "inlined-transcendental DAG should auto-promote"
     );
     assert!(
         wave.prepare_native(false).is_some(),
@@ -1372,4 +1391,376 @@ fn complex_50_stage_rc_ladder_matches_interpreter() {
             .collect();
         check_complex(&program, &[re], &[im], &[], &[], "rc_ladder50");
     }
+}
+
+// ----------------------------------------------------------------------
+// Batch 7C: inline AVX2 / AVX-512 transcendental audit
+// ----------------------------------------------------------------------
+
+/// Both native tiers the host supports, independent of `ZYM_NATIVE_JIT`.
+fn all_isas() -> Vec<NativeIsa> {
+    let mut out = Vec::new();
+    if jit_isa_available(NativeIsa::Avx2) {
+        out.push(NativeIsa::Avx2);
+    }
+    if jit_isa_available(NativeIsa::Avx512) {
+        out.push(NativeIsa::Avx512);
+    }
+    out
+}
+
+/// Two-ULP tolerance with the usual `max(|ref|, 1)` absolute floor, which is
+/// how the Phase 7A kernels are specified (near-zero results are judged
+/// against an absolute bound instead of a meaningless relative one).
+fn within_2ulp(got: f64, want: f64) -> bool {
+    if got == want || (got.is_nan() && want.is_nan()) {
+        return true;
+    }
+    if !got.is_finite() || !want.is_finite() {
+        return false;
+    }
+    let scale = want.abs().max(1.0);
+    (got - want).abs() <= 2.0 * f64::EPSILON * scale
+}
+
+/// Runs one unary programme through a kernel of `isa` and compares every lane
+/// against the Phase 7A interpreter, requiring <= 2 ULP on finite results and
+/// exact agreement on the special cases.
+fn audit_unary(kind: zym_core::FunKind, inputs: &[f64], what: &str) {
+    let arena = Arena::new(8);
+    let (xs, x) = sym(&arena, "x");
+    let program = compile_multi(&arena, &[fun(&arena, kind, x)], &[xs], &[]).unwrap();
+    let n = inputs.len();
+    // Pad to a whole number of blocks per ISA so no point falls through the
+    // scalar tail.
+    let mut reference = vec![vec![0.0f64; n]];
+    run_ref_real(&program, &[inputs.to_vec()], &[], &mut reference);
+    for isa in all_isas() {
+        let kernel = NativeKernel::compile_with_isa(&program, isa, NativeMode::Real)
+            .unwrap()
+            .unwrap_or_else(|| panic!("{what}: {isa:?} compile returned None"));
+        let mut got = vec![vec![0.0f64; n]];
+        run_native_real(&program, &kernel, &[inputs.to_vec()], &[], &mut got);
+        for p in 0..n {
+            let (g, w) = (got[0][p], reference[0][p]);
+            if w.is_nan() {
+                assert!(
+                    g.is_nan(),
+                    "{what}/{isa:?} lane {p} x={:?}: native {g:?} should be NaN",
+                    inputs[p]
+                );
+                continue;
+            }
+            assert!(
+                within_2ulp(g, w),
+                "{what}/{isa:?} lane {p} x={:?}: native {g:?} vs interp {w:?}",
+                inputs[p]
+            );
+        }
+    }
+}
+
+fn edge_cases() -> Vec<f64> {
+    let mut v = vec![
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        0.5,
+        -0.5,
+        2.0,
+        -2.0,
+        10.0,
+        -10.0,
+        1e-6,
+        1e-9,
+        1e-15,
+        -1e-15,
+        f64::MIN_POSITIVE,
+        1e-315, // subnormal
+        -1e-315,
+        f64::MAX,
+        f64::MIN,
+        708.0,
+        708.5,
+        -708.0,
+        -708.5,
+        709.0,
+        -709.0,
+        20.0,
+        19.999,
+        -20.0,
+        1_048_576.0,
+        1_048_577.0,
+        -1_048_576.0,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+    ];
+    // Dense normal-domain sweeps.
+    for k in 0..256 {
+        let t = -10.0 + 20.0 * (k as f64) / 255.0;
+        v.push(t);
+        v.push(t * 1e-3);
+        v.push(t * 1e3);
+    }
+    v
+}
+
+#[test]
+fn inline_exp_ulp_and_edge_cases() {
+    audit_unary(zym_core::FunKind::Exp, &edge_cases(), "inline_exp");
+}
+
+#[test]
+fn inline_log_ulp_and_edge_cases() {
+    audit_unary(zym_core::FunKind::Log, &edge_cases(), "inline_log");
+}
+
+#[test]
+fn inline_sin_ulp_and_edge_cases() {
+    audit_unary(zym_core::FunKind::Sin, &edge_cases(), "inline_sin");
+}
+
+#[test]
+fn inline_cos_ulp_and_edge_cases() {
+    audit_unary(zym_core::FunKind::Cos, &edge_cases(), "inline_cos");
+}
+
+#[test]
+fn inline_tanh_ulp_and_edge_cases() {
+    audit_unary(zym_core::FunKind::Tanh, &edge_cases(), "inline_tanh");
+}
+
+#[test]
+fn inline_tanh_preserves_identity_at_tiny_arguments() {
+    // |x| < 1e-8 must satisfy tanh(x) == x to <= 2 ULP.
+    let tiny: Vec<f64> = (1..=64)
+        .map(|k| {
+            let v = (k as f64) * 1.5e-10;
+            if k % 2 == 0 {
+                -v
+            } else {
+                v
+            }
+        })
+        .collect();
+    for kind in [zym_core::FunKind::Tanh] {
+        let arena = Arena::new(8);
+        let (xs, x) = sym(&arena, "x");
+        let program = compile_multi(&arena, &[fun(&arena, kind, x)], &[xs], &[]).unwrap();
+        for isa in all_isas() {
+            let kernel = NativeKernel::compile_with_isa(&program, isa, NativeMode::Real)
+                .unwrap()
+                .unwrap();
+            let mut got = vec![vec![0.0f64; tiny.len()]];
+            run_native_real(&program, &kernel, &[tiny.clone()], &[], &mut got);
+            for (p, &v) in tiny.iter().enumerate() {
+                let g = got[0][p];
+                assert!(
+                    (g - v).abs() <= 2.0 * f64::EPSILON * v.abs().max(1.0),
+                    "{isa:?} tanh({v:e}) = {g:e} is not within 2 ULP of x"
+                );
+            }
+        }
+    }
+}
+
+/// A vector with seven normal lanes and one lane outside the fast domain must
+/// keep every normal lane within 2 ULP and take the exact helper for the bad
+/// lane.
+#[test]
+fn inline_cold_stub_preserves_normal_lanes() {
+    let normals = [0.25, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0];
+    let bad = [
+        (zym_core::FunKind::Exp, f64::NAN),
+        (zym_core::FunKind::Exp, 1000.0),
+        (zym_core::FunKind::Log, -1.0),
+        (zym_core::FunKind::Log, 0.0),
+        (zym_core::FunKind::Sin, f64::NAN),
+        (zym_core::FunKind::Sin, 1e30),
+        (zym_core::FunKind::Cos, f64::NEG_INFINITY),
+        (zym_core::FunKind::Cos, 1e30),
+    ];
+    for (kind, special) in bad {
+        for bad_lane in 0..8 {
+            let mut inputs = Vec::new();
+            for lane in 0..8 {
+                inputs.push(if lane == bad_lane {
+                    special
+                } else {
+                    normals[lane % normals.len()]
+                });
+            }
+            // Repeat the pattern so AVX2 (4 lanes) still sees the mixed block.
+            let mut full = inputs.clone();
+            full.extend_from_slice(&inputs);
+            audit_unary(kind, &full, "cold_stub_mixed");
+        }
+    }
+}
+
+/// Algebra + all five inlined ops + out-of-line helpers in one high-pressure
+/// DAG: nothing may be corrupted by the inline scratch registers.
+#[test]
+fn inline_high_pressure_dag_matches_interpreter() {
+    let arena = Arena::new(8);
+    let (xs, x) = sym(&arena, "x");
+    let (ys, y) = sym(&arena, "y");
+    let a = add(&arena, &[x, mul(&arena, &[y, int(&arena, 3)])]);
+    let b = fun(
+        &arena,
+        zym_core::FunKind::Exp,
+        mul(&arena, &[int(&arena, -1), a]),
+    );
+    let c = fun(
+        &arena,
+        zym_core::FunKind::Log,
+        add(&arena, &[int(&arena, 1), powi(&arena, a, 2)]),
+    );
+    let d = fun(&arena, zym_core::FunKind::Sin, mul(&arena, &[x, y]));
+    let e = fun(&arena, zym_core::FunKind::Cos, add(&arena, &[x, y]));
+    let f = fun(
+        &arena,
+        zym_core::FunKind::Tanh,
+        mul(&arena, &[x, int(&arena, 5)]),
+    );
+    // A genuine out-of-line binary helper next to the inline kernels.
+    let h = arena.pow(
+        B,
+        add(&arena, &[int(&arena, 1), powi(&arena, y, 2)]),
+        arena.rat(B, 3, 2),
+    );
+    let at = fun(
+        &arena,
+        zym_core::FunKind::Atan,
+        mul(&arena, &[x, int(&arena, 7)]),
+    );
+    let out0 = add(&arena, &[b, c, mul(&arena, &[d, e]), mul(&arena, &[f, at])]);
+    let out1 = add(
+        &arena,
+        &[
+            mul(&arena, &[b, e]),
+            mul(&arena, &[c, f]),
+            mul(&arena, &[d, h]),
+        ],
+    );
+    let out2 = div(
+        &arena,
+        add(&arena, &[b, int(&arena, 1)]),
+        add(&arena, &[powi(&arena, e, 2), int(&arena, 1)]),
+    );
+    let program = compile_multi(&arena, &[out0, out1, out2], &[xs, ys], &[]).unwrap();
+    let n = 512;
+    let xs_v: Vec<f64> = (0..n)
+        .map(|p| -1.5 + 3.0 * (p as f64) / (n as f64))
+        .collect();
+    let ys_v: Vec<f64> = (0..n)
+        .map(|p| 0.25 + 2.0 * (p as f64) / (n as f64))
+        .collect();
+    check_real(&program, &[xs_v, ys_v], &[], "inline_high_pressure");
+}
+
+/// `auto_profitable` must promote the inline-heavy workloads and keep small
+/// helper-dominated programmes on the interpreter.
+#[test]
+fn auto_gate_promotes_inline_transcendental_dags() {
+    let arena = Arena::new(8);
+    let (xs, x) = sym(&arena, "x");
+    let (ys, y) = sym(&arena, "y");
+
+    // Damped waveform: exp + sin + cos, no out-of-line helper.
+    let env = fun(
+        &arena,
+        zym_core::FunKind::Exp,
+        mul(&arena, &[int(&arena, -1), x]),
+    );
+    let carrier = add(
+        &arena,
+        &[
+            fun(&arena, zym_core::FunKind::Cos, mul(&arena, &[y, x])),
+            mul(
+                &arena,
+                &[
+                    arena.rat(B, 3, 10),
+                    fun(&arena, zym_core::FunKind::Sin, mul(&arena, &[y, x])),
+                ],
+            ),
+        ],
+    );
+    let wave = mul(&arena, &[env, carrier]);
+    let wave = compile_multi(&arena, &[wave], &[xs, ys], &[]).unwrap();
+    assert!(
+        wave.prepare_native_auto(false).is_some(),
+        "exp/sin/cos waveform must be auto-promoted"
+    );
+
+    // ~40-op mixed DAG with one `tan`: still worth it.
+    let mut acc = add(&arena, &[x, y]);
+    for i in 0..15 {
+        let c = int(&arena, i + 1);
+        acc = match i % 4 {
+            0 => add(&arena, &[acc, mul(&arena, &[x, c])]),
+            1 => sub(&arena, acc, mul(&arena, &[y, c])),
+            2 => mul(&arena, &[acc, add(&arena, &[y, c])]),
+            _ => fun(
+                &arena,
+                zym_core::FunKind::Exp,
+                mul(&arena, &[acc, arena.rat(B, -1, 8)]),
+            ),
+        };
+    }
+    let acc = fun(&arena, zym_core::FunKind::Tan, acc);
+    let medium = compile_multi(&arena, &[acc], &[xs, ys], &[]).unwrap();
+    assert!(
+        medium.prepare_native_auto(false).is_some(),
+        "helper-light 40-op DAG must be auto-promoted"
+    );
+
+    // Diode current: exp-dominated, no helpers left.
+    let diode = fun(
+        &arena,
+        zym_core::FunKind::Exp,
+        div(&arena, sub(&arena, x, int(&arena, 1)), arena.rat(B, 1, 26)),
+    );
+    let diode = compile_multi(&arena, &[diode], &[xs], &[]).unwrap();
+    assert!(
+        diode.prepare_native_auto(false).is_some(),
+        "diode exp expression must be auto-promoted"
+    );
+
+    // Smooth MOSFET: tanh + sqrt root.
+    let mos = fun(
+        &arena,
+        zym_core::FunKind::Tanh,
+        mul(&arena, &[arena.rat(B, 1, 2), sub(&arena, x, y)]),
+    );
+    let mos = add(
+        &arena,
+        &[
+            mos,
+            fun(
+                &arena,
+                zym_core::FunKind::Sqrt,
+                add(&arena, &[int(&arena, 1), powi(&arena, x, 2)]),
+            ),
+        ],
+    );
+    let mos = compile_multi(&arena, &[mos], &[xs, ys], &[]).unwrap();
+    assert!(
+        mos.prepare_native_auto(false).is_some(),
+        "MOSFET tanh/sqrt expression must be auto-promoted"
+    );
+
+    // Two-op helper-dominated programme stays interpolated.
+    let small = fun(
+        &arena,
+        zym_core::FunKind::Atan,
+        fun(&arena, zym_core::FunKind::Sinh, x),
+    );
+    let small = compile_multi(&arena, &[small], &[xs], &[]).unwrap();
+    assert!(
+        small.prepare_native_auto(false).is_none(),
+        "tiny helper-dominated programme must stay on the interpreter"
+    );
 }

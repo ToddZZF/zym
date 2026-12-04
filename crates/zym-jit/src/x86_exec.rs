@@ -341,6 +341,10 @@ pub struct JitCallArgs {
     pub n_blocks: usize,
     /// `0` = real params, `1` = interleaved complex params.
     pub params_complex: u32,
+    /// Phase 7A transcendental constant pool (`[crate::jit_math]`), loaded once
+    /// into `rbx` by the kernel prologue. Trailing so the offsets of every
+    /// earlier field stay stable.
+    pub math_consts: *const f64,
 }
 
 /// JIT entry point: one argument register, no return value.

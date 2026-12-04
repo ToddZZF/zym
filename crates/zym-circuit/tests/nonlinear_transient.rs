@@ -903,3 +903,19 @@ fn rlc_explicit_initial_voltage_matches_analytical() {
         assert!(worst_i < 1e-5, "{method:?} inductor error {worst_i:e}");
     }
 }
+
+/// Batch 7C: the fused transient programme (device `exp`/`tanh` inlined) must
+/// be prepared on the native tier by `NonlinearTransientPlan::compile`.
+#[test]
+fn transient_program_is_auto_promoted_to_native() {
+    let (plan, _out) = rectifier_plan(TransientMethod::Trapezoidal);
+    let program = plan.program();
+    if program.prepare_native(false).is_none() {
+        eprintln!("native tier disabled/unavailable; skipping");
+        return;
+    }
+    assert!(
+        program.cached_native(false).is_some(),
+        "rectifier programme must be auto-promoted to the native tier"
+    );
+}

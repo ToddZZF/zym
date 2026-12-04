@@ -86,6 +86,11 @@ path = "benches/calculus.rs"
 harness = false
 
 [[bench]]
+name = "advanced_integrate"
+path = "benches/advanced_integrate.rs"
+harness = false
+
+[[bench]]
 name = "groebner_linalg"
 path = "benches/groebner_linalg.rs"
 harness = false

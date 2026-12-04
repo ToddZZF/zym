@@ -870,6 +870,14 @@ impl<'a, 'c, 's> Parser<'a, 'c, 's> {
                     let span = self.peek().span.clone();
                     self.advance();
                     self.parse_builtin_now(fun, span, depth)
+                } else if let Some(special) = special_fun(&name) {
+                    if self.call_group_ahead() {
+                        let span = self.peek().span.clone();
+                        self.advance();
+                        self.parse_special_now(special, span, depth)
+                    } else {
+                        self.parse_command(&name, depth)
+                    }
                 } else if matches!(name.as_str(), "frac" | "dfrac" | "tfrac") {
                     self.advance();
                     self.parse_frac(depth)
@@ -928,6 +936,11 @@ impl<'a, 'c, 's> Parser<'a, 'c, 's> {
         if matches!(self.peek().kind, TokKind::Underscore) {
             let name = self.apply_subscript(word)?;
             return Ok(build::sym_expr(self.arena, &name));
+        }
+        // `G` is Catalan's constant in the standard LaTeX notation; a
+        // subscripted `G_1` remains a symbol.
+        if word == "G" {
+            return Ok(build::const_expr(self.arena, ConstId::Catalan));
         }
         // Bare Big-O notation: `O(expr)` is the order term, exactly like
         // `\mathcal{O}(expr)`. A subscripted `O_1` stays a symbol (handled
@@ -1150,6 +1163,14 @@ impl<'a, 'c, 's> Parser<'a, 'c, 's> {
     // ------------------------------------------------------------------
 
     fn parse_command(&mut self, name: &str, depth: usize) -> Result<ExprId, ParseError> {
+        if name == "gamma" || name == "eulergamma" || name == "EulerGamma" {
+            self.advance();
+            return Ok(build::const_expr(self.arena, ConstId::EulerGamma));
+        }
+        if name == "catalan" || name == "Catalan" {
+            self.advance();
+            return Ok(build::const_expr(self.arena, ConstId::Catalan));
+        }
         if is_greek(name) || name == "pi" || name == "infty" {
             return self.parse_greek_command(name);
         }
@@ -1426,6 +1447,29 @@ impl<'a, 'c, 's> Parser<'a, 'c, 's> {
                     .map_err(|e| fault(e, self.peek().span.clone()))
             }
         }
+    }
+
+    fn parse_special_now(
+        &mut self,
+        special: zym_core::SpecialId,
+        name_span: Range<usize>,
+        depth: usize,
+    ) -> Result<ExprId, ParseError> {
+        let args = self.parse_call_args(depth)?.ok_or_else(|| {
+            ParseError::new(
+                ParseErrorKind::UnexpectedToken,
+                name_span.clone(),
+                "expected a parenthesized argument list",
+            )
+        })?;
+        Ok(build::ext_expr(
+            self.arena,
+            ExtKind::Special,
+            special as u16,
+            0,
+            0,
+            &args,
+        ))
     }
 
     fn parse_function_arg(&mut self, depth: usize) -> Result<ExprId, ParseError> {

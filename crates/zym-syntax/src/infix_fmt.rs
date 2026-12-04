@@ -284,6 +284,43 @@ fn expand_add(ctx: &Ctx<'_>, id: ExprId, stack: &mut Vec<Task>) {
 
 fn expand_mul(ctx: &Ctx<'_>, id: ExprId, stack: &mut Vec<Task>, out: &mut String) {
     let view = view::mul_view(ctx.arena, id, ctx.cfg.order);
+    let coefficient_den = view.coeff.as_ref().and_then(|parts| parts.den.clone());
+    if let (Some(coefficient_den), Some(first)) = (coefficient_den.as_deref(), view.den.first()) {
+        // Merge the rational coefficient denominator in front of the first
+        // symbolic denominator: `16/(3*(x - 2))`, not `16/((x - 2)*3)`.
+        // Remaining denominator factors stay chained (`1/(3*x)/y`) so
+        // `1/(a*b)` and `1/a/b` keep distinct printed forms.
+        let mut tasks: Vec<Task> = Vec::with_capacity(view.num.len() + view.den.len() * 3 + 6);
+        let mut has_num = false;
+        if let Some(parts) = &view.coeff {
+            let show = parts.num != "1" || (view.num.is_empty() && view.den.is_empty());
+            if show {
+                out.push_str(&parts.num);
+                has_num = true;
+            }
+        }
+        for &factor in &view.num {
+            if has_num {
+                tasks.push(Task::Lit("*"));
+            }
+            has_num = true;
+            tasks.push(child(factor, MUL + 1, true));
+        }
+        if !has_num {
+            tasks.push(Task::Lit("1"));
+        }
+        tasks.push(Task::Lit("/("));
+        tasks.push(Task::Owned(coefficient_den.to_owned()));
+        tasks.push(Task::Lit("*"));
+        push_den_item_at(&mut tasks, first, MUL, pow_op(ctx.cfg));
+        tasks.push(Task::Lit(")"));
+        for item in &view.den[1..] {
+            tasks.push(Task::Lit("/"));
+            push_den_item(&mut tasks, item, pow_op(ctx.cfg));
+        }
+        push_seq(stack, tasks);
+        return;
+    }
     let mut tasks: Vec<Task> = Vec::with_capacity(view.num.len() + view.den.len() * 3 + 4);
     let mut has_num = false;
     if let Some(parts) = &view.coeff {
@@ -341,6 +378,21 @@ fn expand_mul(ctx: &Ctx<'_>, id: ExprId, stack: &mut Vec<Task>, out: &mut String
 fn push_den_item(tasks: &mut Vec<Task>, item: &DenItem, pow_op: &'static str) {
     if item.exp == 1 {
         tasks.push(child(item.base, MUL + 1, true));
+    } else {
+        tasks.push(child(item.base, ATOM, true));
+        tasks.push(Task::Lit(pow_op));
+        tasks.push(Task::Owned(item.exp.to_string()));
+    }
+}
+
+/// Renders one denominator item with an explicit base precedence.
+///
+/// Used when a rational coefficient denominator is merged in front of it:
+/// `base_prec = MUL` parenthesizes sums (`3*(x - 2)`) but keeps products bare
+/// (`3*x*y`).
+fn push_den_item_at(tasks: &mut Vec<Task>, item: &DenItem, base_prec: u8, pow_op: &'static str) {
+    if item.exp == 1 {
+        tasks.push(child(item.base, base_prec, true));
     } else {
         tasks.push(child(item.base, ATOM, true));
         tasks.push(Task::Lit(pow_op));

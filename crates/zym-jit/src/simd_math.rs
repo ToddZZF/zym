@@ -32,34 +32,34 @@
 
 /// `(ln 2)_hi`: the first 32 significant bits of `ln 2`, so `k * LN2_HI` is
 /// exact for every exponent `|k| <= 1024`.
-const LN2_HI: f64 = 6.93147180369123816490e-01;
+pub(crate) const LN2_HI: f64 = 6.93147180369123816490e-01;
 /// `ln 2 - LN2_HI`.
-const LN2_LO: f64 = 1.90821492927058770002e-10;
+pub(crate) const LN2_LO: f64 = 1.90821492927058770002e-10;
 /// `log2(e)`.
-const LOG2E: f64 = 1.4426950408889634;
+pub(crate) const LOG2E: f64 = 1.4426950408889634;
 /// `2^52 + 1.5 * 2^52`, the classic round-to-nearest-even magic constant.
-const MAGIC: f64 = 6755399441055744.0;
+pub(crate) const MAGIC: f64 = 6755399441055744.0;
 /// 2^52, used to move an integer into the mantissa of a double.
-const MAGIC_52: f64 = 4503599627370496.0;
+pub(crate) const MAGIC_52: f64 = 4503599627370496.0;
 
-const FRAC_2_PI: f64 = 0.6366197723675814;
+pub(crate) const FRAC_2_PI: f64 = 0.6366197723675814;
 
 /// `pi/2` split into four pieces: `P1 + P2 + P3 + P4` approximates `pi/2` to
 /// ~1e-48, and each product `q * Pi` is exact for `|q| <= 2^21`.
-const PIO2_1: f64 = 1.57079632673412561417e00;
-const PIO2_2: f64 = 6.07710050630396597660e-11;
-const PIO2_3: f64 = 2.02226624871116645580e-21;
-const PIO2_4: f64 = 8.4784276603689e-32;
+pub(crate) const PIO2_1: f64 = 1.57079632673412561417e00;
+pub(crate) const PIO2_2: f64 = 6.07710050630396597660e-11;
+pub(crate) const PIO2_3: f64 = 2.02226624871116645580e-21;
+pub(crate) const PIO2_4: f64 = 8.4784276603689e-32;
 
 const TAN_PI_8: f64 = 0.41421356237309503;
 const TAN_3PI_8: f64 = 2.414213562373095;
 const PI_OVER_4: f64 = std::f64::consts::FRAC_PI_4;
 const PI_OVER_2: f64 = std::f64::consts::FRAC_PI_2;
 const SQRT2: f64 = std::f64::consts::SQRT_2;
-const MIN_NORMAL: f64 = f64::MIN_POSITIVE;
+pub(crate) const MIN_NORMAL: f64 = f64::MIN_POSITIVE;
 
 /// `e^r` on `|r| <= ln2/2` (degree 14, Taylor/Chebyshev).
-const EXP_C: [f64; 15] = [
+pub(crate) const EXP_C: [f64; 15] = [
     1.0,
     1.0,
     0.5,
@@ -79,7 +79,7 @@ const EXP_C: [f64; 15] = [
 
 /// `log((1+u)/(1-u)) / (2u) = sum u^(2k)/(2k+1)` on `u^2 <= 0.04`
 /// (degree-8 minimax, max relative error 3.4e-19).
-const LOG_C: [f64; 9] = [
+pub(crate) const LOG_C: [f64; 9] = [
     0.3333333333333333,
     0.19999999999999954,
     0.14285714285744625,
@@ -92,7 +92,7 @@ const LOG_C: [f64; 9] = [
 ];
 
 /// `(sin(r) - r) / r^3` on `r^2 <= (pi/4)^2`.
-const SIN_C: [f64; 8] = [
+pub(crate) const SIN_C: [f64; 8] = [
     -0.16666666666666666,
     0.008333333333333333,
     -0.00019841269841269839,
@@ -104,7 +104,7 @@ const SIN_C: [f64; 8] = [
 ];
 
 /// `(cos(r) - 1 + r^2/2) / r^4` on `r^2 <= (pi/4)^2`.
-const COS_C: [f64; 8] = [
+pub(crate) const COS_C: [f64; 8] = [
     0.041666666666666664,
     -0.001388888888888889,
     2.4801587301587298e-05,
@@ -133,7 +133,7 @@ const ATAN_C: [f64; 13] = [
 ];
 
 /// `(expm1(x) - x) / x^2` on `|x| <= 0.5`.
-const EXPM1_C: [f64; 17] = [
+pub(crate) const EXPM1_C: [f64; 17] = [
     0.5,
     0.16666666666666666,
     0.041666666666666664,

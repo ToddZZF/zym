@@ -14,7 +14,7 @@ use super::complex::BigComplex;
 use super::float::{BigFloat, BigFloatVal};
 use super::transcendental as tr;
 use crate::arena::{Arena, RegionKind};
-use crate::node::{ConstId, ExprId, ExtKind, FunKind, Op};
+use crate::node::{ConstId, ExprId, ExtKind, FunKind, Op, SpecialId};
 
 #[derive(Clone, Debug)]
 struct ConstVal {
@@ -162,9 +162,8 @@ fn const_leaf(cid: ConstId, work: u32) -> Option<BigComplex> {
                     .div(&BigFloat::from_i64(2, work), work),
             )
         }
-        // No arbitrary-precision kernel for these constants yet; leave them
-        // symbolic rather than inventing a binary64 approximation.
-        ConstId::EulerGamma | ConstId::Catalan => return None,
+        ConstId::EulerGamma => BigComplex::from_real(tr::euler_gamma(work)),
+        ConstId::Catalan => BigComplex::from_real(tr::catalan(work)),
     })
 }
 
@@ -399,6 +398,61 @@ fn eval_leaf(
     }
 }
 
+/// Evaluates real-argument special functions at arbitrary precision.
+fn eval_special(sid: SpecialId, vals: &[ConstVal], work: u32) -> Option<BigComplex> {
+    let real = |v: &ConstVal| -> Option<BigFloat> {
+        if v.z.im.is_zero() && v.z.re.is_finite() {
+            Some(v.z.re.clone())
+        } else {
+            None
+        }
+    };
+    let out = match sid {
+        SpecialId::Gamma => {
+            if vals.len() != 1 {
+                return None;
+            }
+            tr::gamma_positive(&real(&vals[0])?, work)?
+        }
+        SpecialId::Zeta => {
+            if vals.len() != 1 {
+                return None;
+            }
+            tr::zeta_real(&real(&vals[0])?, work)?
+        }
+        SpecialId::Digamma => {
+            if vals.len() != 1 {
+                return None;
+            }
+            tr::digamma_positive(&real(&vals[0])?, work)?
+        }
+        SpecialId::PolyGamma => {
+            if vals.len() != 2 {
+                return None;
+            }
+            let m = vals[0].z.re.to_i64()?;
+            if !(0..=64).contains(&m) {
+                return None;
+            }
+            tr::polygamma_positive(m as u32, &real(&vals[1])?, work)?
+        }
+        SpecialId::Beta => {
+            if vals.len() != 2 {
+                return None;
+            }
+            let a = real(&vals[0])?;
+            let b = real(&vals[1])?;
+            let ga = tr::gamma_positive(&a, work)?;
+            let gb = tr::gamma_positive(&b, work)?;
+            let sab = a.add(&b, work);
+            let gab = tr::gamma_positive(&sab, work)?;
+            ga.mul(&gb, work).div(&gab, work)
+        }
+        _ => return None,
+    };
+    Some(BigComplex::from_real(out))
+}
+
 fn eval_node(arena: &Arena, id: ExprId, op: Op, vals: &[ConstVal], work: u32) -> Option<ConstVal> {
     match op {
         Op::Add => Some(add_const_vals(work, vals)),
@@ -465,6 +519,14 @@ fn eval_node(arena: &Arena, id: ExprId, op: Op, vals: &[ConstVal], work: u32) ->
                 ExtKind::Const => {
                     let cid = ConstId::from_u16(ext.sub)?;
                     const_leaf(cid, work).map(ConstVal::exact)
+                }
+                ExtKind::Special => {
+                    let sid = SpecialId::from_u16(ext.sub)?;
+                    let z = eval_special(sid, vals, work)?;
+                    Some(ConstVal {
+                        z,
+                        loss: vals.iter().map(|v| v.loss).max().unwrap_or(0),
+                    })
                 }
                 _ => None,
             }
@@ -621,5 +683,51 @@ mod tests {
         assert_eq!(arena.scratch_bigfloat_count(), 0);
         assert_eq!(arena.scratch_node_count(), 0);
         assert_eq!(arena.base_bigfloat_count(), 0);
+    }
+    #[test]
+    fn special_values_high_precision() {
+        use crate::node::SpecialId;
+        let arena = Arena::new(4);
+        let k = RegionKind::Base;
+        // zeta(3)
+        let three = arena.int(k, 3);
+        let z = arena.intern_ext(
+            k,
+            crate::node::ExtNode::new(ExtKind::Special, SpecialId::Zeta as u16, 0, 0),
+            &[three],
+        );
+        let out = evalf_mp(&arena, k, z, 160, false);
+        let s = arena
+            .bigfloat_of(out)
+            .map(|b| b.to_decimal_string(30))
+            .unwrap_or_default();
+        assert!(
+            s.starts_with("1.20205690315959428539973816151"),
+            "zeta3={s}"
+        );
+        // Catalan
+        let c = arena.const_in_region(k, ConstId::Catalan);
+        let out = evalf_mp(&arena, k, c, 160, false);
+        let s = arena
+            .bigfloat_of(out)
+            .map(|b| b.to_decimal_string(30))
+            .unwrap_or_default();
+        assert!(s.starts_with("0.91596559417721901505460351493"), "G={s}");
+        // gamma(1/2) = sqrt(pi)
+        let half = arena.rat(k, 1, 2);
+        let g = arena.intern_ext(
+            k,
+            crate::node::ExtNode::new(ExtKind::Special, SpecialId::Gamma as u16, 0, 0),
+            &[half],
+        );
+        let out = evalf_mp(&arena, k, g, 160, false);
+        let s = arena
+            .bigfloat_of(out)
+            .map(|b| b.to_decimal_string(30))
+            .unwrap_or_default();
+        assert!(
+            s.starts_with("1.77245385090551602729816748334"),
+            "gamma(1/2)={s}"
+        );
     }
 }
