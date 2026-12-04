@@ -178,6 +178,11 @@ path = "benches/c4_simd_sparse_ac.rs"
 harness = false
 
 [[bench]]
+name = "c5_nonlinear_dc"
+path = "benches/c5_nonlinear_dc.rs"
+harness = false
+
+[[bench]]
 name = "c3_sag_asymptotic"
 path = "benches/c3_sag_asymptotic.rs"
 harness = false

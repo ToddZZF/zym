@@ -102,6 +102,11 @@ pub use zym_circuit::{
     AcPlanOptions, AcSensitivitySweep, AcSimdMode, AcSweepError, ElemDerivStamp, Netlist, NodeId,
     SparseAcPlan, GND,
 };
+/// Compiled nonlinear DC / PVT Newton engine and DC -> AC linearization.
+pub use zym_circuit::{
+    DcAcCornersResult, DcBatchResult, DcSimdMode, DcSolveConfig, NonlinearAcTemplate,
+    NonlinearCurrent, NonlinearDcPlan, NonlinearNetlist,
+};
 
 /// Exact arbitrary-precision integer used by [`IntMatrix`].
 pub use malachite_nz::integer::Integer as BigInt;

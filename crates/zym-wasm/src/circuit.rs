@@ -3,8 +3,11 @@
 use std::sync::Arc;
 
 use wasm_bindgen::prelude::*;
-use zym_circuit::{AcPlanOptions, ElemValue, Netlist, NodeId, SparseAcPlan, SymbolicSolveOptions};
-use zym_core::{ExprId, SymbolId};
+use zym_circuit::{
+    AcPlanOptions, DcSimdMode, DcSolveConfig, ElemValue, Netlist, NodeId, NonlinearDcPlan,
+    NonlinearNetlist, SparseAcPlan, SymbolicSolveOptions,
+};
+use zym_core::{ExprId, RegionKind, SymbolId};
 
 use crate::context::{CtxState, ZymContext};
 use crate::error::{invalid, Result};
@@ -550,5 +553,463 @@ impl ZymContext {
             .map_err(|e| invalid(e.to_string()))?
         };
         Ok(ZymExpr::new(Arc::clone(&self.state), out))
+    }
+}
+
+// ----------------------------------------------------------------------
+// Compiled nonlinear DC / PVT engine
+// ----------------------------------------------------------------------
+
+fn dc_mode(name: &str) -> Result<DcSimdMode> {
+    match name {
+        "auto" => Ok(DcSimdMode::Auto),
+        "off" | "scalar" => Ok(DcSimdMode::Off),
+        "avx2" => Ok(DcSimdMode::Avx2),
+        "avx512" | "avx-512" => Ok(DcSimdMode::Avx512),
+        other => Err(invalid(format!(
+            "dc mode must be 'auto', 'off', 'avx2' or 'avx512', got {other}"
+        ))),
+    }
+}
+
+/// A symbolic nonlinear DC netlist builder.
+#[wasm_bindgen]
+pub struct ZymNonlinearNetlist {
+    ctx: Arc<CtxState>,
+    net: NonlinearNetlist,
+}
+
+impl ZymNonlinearNetlist {
+    fn value(&mut self, value: &JsValue, what: &str) -> Result<ElemValue> {
+        if let Some(name) = value.as_string() {
+            let sym = self.net.param(&name);
+            return Ok(ElemValue::Sym(sym));
+        }
+        if let Some(expr) = borrow(value) {
+            let src = expr.ctx.read()?;
+            if let Ok(symbol) = expr_symbol(&src, expr.id) {
+                let name = src.symbols.name(symbol).to_string();
+                drop(src);
+                let sym = self.net.param(&name);
+                return Ok(ElemValue::Sym(sym));
+            }
+            let id = self
+                .net
+                .arena()
+                .copy_expr_from(&src, expr.id, RegionKind::Base)
+                .ok_or_else(|| invalid("expression could not be copied into the DC netlist"))?;
+            return Ok(ElemValue::Expr(id));
+        }
+        match elem_value(&self.ctx, value, what)? {
+            ElemValue::Expr(id) => {
+                let src = self.ctx.read()?;
+                if let Ok(symbol) = expr_symbol(&src, id) {
+                    let name = src.symbols.name(symbol).to_string();
+                    drop(src);
+                    let sym = self.net.param(&name);
+                    return Ok(ElemValue::Sym(sym));
+                }
+                let copied = self
+                    .net
+                    .arena()
+                    .copy_expr_from(&src, id, RegionKind::Base)
+                    .ok_or_else(|| invalid("expression could not be copied into the DC netlist"))?;
+                Ok(ElemValue::Expr(copied))
+            }
+            other => Ok(other),
+        }
+    }
+
+    fn expr(&self, value: &JsValue, what: &str) -> Result<ExprId> {
+        let expr = borrow(value).ok_or_else(|| invalid(format!("{what} must be a ZymExpr")))?;
+        let src = expr.ctx.read()?;
+        self.net
+            .arena()
+            .copy_expr_from(&src, expr.id, RegionKind::Base)
+            .ok_or_else(|| invalid(format!("{what} could not be copied into the DC netlist")))
+    }
+}
+
+#[wasm_bindgen]
+impl ZymNonlinearNetlist {
+    #[wasm_bindgen(constructor)]
+    pub fn new(ctx: &ZymContext) -> ZymNonlinearNetlist {
+        Self {
+            ctx: Arc::clone(&ctx.state),
+            net: NonlinearNetlist::new(),
+        }
+    }
+
+    pub fn node(&mut self, name: &str) -> u32 {
+        self.net.node(name).0
+    }
+
+    #[wasm_bindgen(js_name = addNode)]
+    pub fn add_node(&mut self) -> u32 {
+        self.net.add_node().0
+    }
+
+    /// Registers a per-corner parameter; the returned string is accepted as an
+    /// element / device value.
+    #[wasm_bindgen(js_name = addParam)]
+    pub fn add_param(&mut self, name: &str) -> String {
+        self.net.param(name);
+        name.to_string()
+    }
+
+    /// Interned symbol name a user expression must use for port `j`.
+    #[wasm_bindgen(js_name = portSymbolName)]
+    pub fn port_symbol_name(j: usize) -> String {
+        NonlinearNetlist::port_symbol_name(j)
+    }
+
+    #[wasm_bindgen(getter, js_name = numNodes)]
+    pub fn num_nodes(&self) -> u32 {
+        self.net.nodes()
+    }
+
+    #[wasm_bindgen(getter, js_name = numBranches)]
+    pub fn num_branches(&self) -> u32 {
+        self.net.branches()
+    }
+
+    #[wasm_bindgen(getter, js_name = numUnknowns)]
+    pub fn num_unknowns(&self) -> usize {
+        self.net.unknowns()
+    }
+
+    #[wasm_bindgen(getter, js_name = numParams)]
+    pub fn num_params(&self) -> usize {
+        self.net.param_count()
+    }
+
+    #[wasm_bindgen(getter, js_name = numNonlinear)]
+    pub fn num_nonlinear(&self) -> usize {
+        self.net.devices().len()
+    }
+
+    #[wasm_bindgen(js_name = paramNames)]
+    pub fn param_names(&self) -> js_sys::Array {
+        let out = js_sys::Array::new();
+        for name in self.net.param_names() {
+            out.push(&JsValue::from_str(name));
+        }
+        out
+    }
+
+    #[wasm_bindgen(js_name = addResistor)]
+    pub fn add_resistor(&mut self, p: u32, n: u32, val: JsValue) -> Result<usize> {
+        let v = self.value(&val, "resistor")?;
+        Ok(self.net.add_resistor(NodeId(p), NodeId(n), v))
+    }
+
+    #[wasm_bindgen(js_name = addConductance)]
+    pub fn add_conductance(&mut self, p: u32, n: u32, val: JsValue) -> Result<usize> {
+        let v = self.value(&val, "conductance")?;
+        Ok(self.net.add_conductance(NodeId(p), NodeId(n), v))
+    }
+
+    #[wasm_bindgen(js_name = addCapacitor)]
+    pub fn add_capacitor(&mut self, p: u32, n: u32, val: JsValue) -> Result<usize> {
+        let v = self.value(&val, "capacitor")?;
+        Ok(self.net.add_capacitor(NodeId(p), NodeId(n), v))
+    }
+
+    #[wasm_bindgen(js_name = addInductor)]
+    pub fn add_inductor(&mut self, p: u32, n: u32, val: JsValue) -> Result<usize> {
+        let v = self.value(&val, "inductor")?;
+        Ok(self.net.add_inductor(NodeId(p), NodeId(n), v))
+    }
+
+    #[wasm_bindgen(js_name = addVsrc)]
+    pub fn add_vsrc(&mut self, p: u32, n: u32, val: JsValue) -> Result<usize> {
+        let v = self.value(&val, "vsrc")?;
+        Ok(self.net.add_vsrc(NodeId(p), NodeId(n), v))
+    }
+
+    #[wasm_bindgen(js_name = addIsrc)]
+    pub fn add_isrc(&mut self, p: u32, n: u32, val: JsValue) -> Result<usize> {
+        let v = self.value(&val, "isrc")?;
+        Ok(self.net.add_isrc(NodeId(p), NodeId(n), v))
+    }
+
+    #[wasm_bindgen(js_name = addDiode)]
+    pub fn add_diode(
+        &mut self,
+        p: u32,
+        n: u32,
+        is_expr: JsValue,
+        nvt_expr: JsValue,
+    ) -> Result<usize> {
+        let is = self.value(&is_expr, "is")?;
+        let nvt = self.value(&nvt_expr, "nvt")?;
+        self.net
+            .add_diode(NodeId(p), NodeId(n), is, nvt)
+            .map_err(|e| invalid(e.to_string()))
+    }
+
+    #[wasm_bindgen(js_name = addMosfetSmooth)]
+    pub fn add_mosfet_smooth(
+        &mut self,
+        d: u32,
+        g: u32,
+        s: u32,
+        beta: JsValue,
+        vth: JsValue,
+        lambda: JsValue,
+        v_smooth: Option<f64>,
+    ) -> Result<usize> {
+        let beta = self.value(&beta, "beta")?;
+        let vth = self.value(&vth, "vth")?;
+        let lambda = self.value(&lambda, "lambda")?;
+        self.net
+            .add_mosfet_smooth(
+                NodeId(d),
+                NodeId(g),
+                NodeId(s),
+                beta,
+                vth,
+                lambda,
+                v_smooth.unwrap_or(0.05),
+            )
+            .map_err(|e| invalid(e.to_string()))
+    }
+
+    #[wasm_bindgen(js_name = addPmosSmooth)]
+    pub fn add_pmos_smooth(
+        &mut self,
+        d: u32,
+        g: u32,
+        s: u32,
+        beta: JsValue,
+        vth: JsValue,
+        lambda: JsValue,
+        v_smooth: Option<f64>,
+    ) -> Result<usize> {
+        let beta = self.value(&beta, "beta")?;
+        let vth = self.value(&vth, "vth")?;
+        let lambda = self.value(&lambda, "lambda")?;
+        self.net
+            .add_pmos_smooth(
+                NodeId(d),
+                NodeId(g),
+                NodeId(s),
+                beta,
+                vth,
+                lambda,
+                v_smooth.unwrap_or(0.05),
+            )
+            .map_err(|e| invalid(e.to_string()))
+    }
+
+    #[wasm_bindgen(js_name = addBjtEbersMoll)]
+    pub fn add_bjt_ebers_moll(
+        &mut self,
+        c: u32,
+        b: u32,
+        e: u32,
+        is_expr: JsValue,
+        bf_expr: JsValue,
+        br_expr: JsValue,
+        vt_expr: JsValue,
+    ) -> Result<usize> {
+        let is = self.value(&is_expr, "is")?;
+        let bf = self.value(&bf_expr, "bf")?;
+        let br = self.value(&br_expr, "br")?;
+        let vt = self.value(&vt_expr, "vt")?;
+        self.net
+            .add_bjt_ebers_moll(NodeId(c), NodeId(b), NodeId(e), is, bf, br, vt)
+            .map_err(|e| invalid(e.to_string()))
+    }
+
+    #[wasm_bindgen(js_name = addNonlinearCurrent)]
+    pub fn add_nonlinear_current(
+        &mut self,
+        out_p: u32,
+        out_n: u32,
+        ctrl_ports: &js_sys::Array,
+        expr: JsValue,
+    ) -> Result<usize> {
+        let mut ports = Vec::with_capacity(ctrl_ports.length() as usize);
+        for pair in ctrl_ports.iter() {
+            let pair = pair
+                .dyn_into::<js_sys::Array>()
+                .map_err(|_| invalid("ctrl_ports must be a list of [p, n] pairs"))?;
+            if pair.length() != 2 {
+                return Err(invalid("ctrl_ports entries must be [p, n]"));
+            }
+            let p = pair.get(0).as_f64().ok_or_else(|| invalid("port p"))? as u32;
+            let n = pair.get(1).as_f64().ok_or_else(|| invalid("port n"))? as u32;
+            ports.push((NodeId(p), NodeId(n)));
+        }
+        let id = self.expr(&expr, "expr")?;
+        Ok(self
+            .net
+            .add_nonlinear_current(NodeId(out_p), NodeId(out_n), &ports, id))
+    }
+
+    #[wasm_bindgen(js_name = compileDcPlan)]
+    pub fn compile_dc_plan(&self) -> Result<ZymDcPlan> {
+        let plan = NonlinearDcPlan::compile(&self.net).map_err(|e| invalid(e.to_string()))?;
+        Ok(ZymDcPlan { plan })
+    }
+}
+
+/// A compiled nonlinear DC / PVT plan.
+#[wasm_bindgen]
+pub struct ZymDcPlan {
+    plan: NonlinearDcPlan,
+}
+
+#[wasm_bindgen]
+impl ZymDcPlan {
+    #[wasm_bindgen(getter)]
+    pub fn unknowns(&self) -> usize {
+        self.plan.unknowns()
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn slots(&self) -> usize {
+        self.plan.slots()
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn fill(&self) -> usize {
+        self.plan.fill()
+    }
+
+    #[wasm_bindgen(getter, js_name = numParams)]
+    pub fn num_params(&self) -> usize {
+        self.plan.param_count()
+    }
+
+    #[wasm_bindgen(js_name = paramNames)]
+    pub fn param_names(&self) -> js_sys::Array {
+        let out = js_sys::Array::new();
+        for name in self.plan.param_names() {
+            out.push(&JsValue::from_str(name));
+        }
+        out
+    }
+
+    #[wasm_bindgen(getter, js_name = numOutputs)]
+    pub fn num_outputs(&self) -> usize {
+        self.plan.output_count()
+    }
+
+    #[wasm_bindgen(getter, js_name = numDevices)]
+    pub fn num_devices(&self) -> usize {
+        self.plan.device_count()
+    }
+
+    #[wasm_bindgen(js_name = solveSingle)]
+    pub fn solve_single(
+        &self,
+        params: &js_sys::Float64Array,
+        mode: &str,
+    ) -> Result<js_sys::Float64Array> {
+        let params = params.to_vec();
+        let mode = dc_mode(mode)?;
+        let cfg = DcSolveConfig::default();
+        let solution = self
+            .plan
+            .solve_single(&params, &cfg, mode)
+            .map_err(|e| invalid(e.to_string()))?;
+        Ok(f64_array(&solution))
+    }
+
+    /// Zero-copy batch solve: `corners` (`nCases * numParams`) and `out`
+    /// (`nCases * unknowns`) are caller-owned `Float64Array`s. Returns the
+    /// continuation-fallback count.
+    #[wasm_bindgen(js_name = solveBatchInto)]
+    pub fn solve_batch_into(
+        &self,
+        corners: &js_sys::Float64Array,
+        n_cases: usize,
+        out: &js_sys::Float64Array,
+        mode: &str,
+    ) -> Result<usize> {
+        let corners = corners.to_vec();
+        let mode = dc_mode(mode)?;
+        let mut values = out.to_vec();
+        let cfg = DcSolveConfig::default();
+        let result = self
+            .plan
+            .solve_batch_into(&corners, n_cases, &mut values, &cfg, mode)
+            .map_err(|e| invalid(e.to_string()))?;
+        out.copy_from(&values);
+        Ok(result.fallback_cases)
+    }
+
+    /// `solveBatch(corners, nCases, mode)` →
+    /// `[solutions, iterations, residuals, failed, fallbackCases]`.
+    #[wasm_bindgen(js_name = solveBatch)]
+    pub fn solve_batch(
+        &self,
+        corners: &js_sys::Float64Array,
+        n_cases: usize,
+        mode: &str,
+    ) -> Result<js_sys::Array> {
+        let corners = corners.to_vec();
+        let mode = dc_mode(mode)?;
+        let cfg = DcSolveConfig::default();
+        let (values, result) = self
+            .plan
+            .solve_batch(&corners, n_cases, &cfg, mode)
+            .map_err(|e| invalid(e.to_string()))?;
+        let iterations: Vec<f64> = result.iterations.iter().map(|&i| i as f64).collect();
+        let out = js_sys::Array::new();
+        out.push(&f64_array(&values));
+        out.push(&f64_array(&iterations));
+        out.push(&f64_array(&result.residuals));
+        out.push(&JsValue::from_f64(result.failed as f64));
+        out.push(&JsValue::from_f64(result.fallback_cases as f64));
+        Ok(out)
+    }
+
+    /// Warm-started 1-D sweep into a caller-owned output array.
+    #[wasm_bindgen(js_name = solveDcSweepInto)]
+    pub fn solve_dc_sweep_into(
+        &self,
+        param_index: usize,
+        sweep_values: &js_sys::Float64Array,
+        base_params: &js_sys::Float64Array,
+        out: &js_sys::Float64Array,
+        mode: &str,
+    ) -> Result<usize> {
+        let sweep = sweep_values.to_vec();
+        let base = base_params.to_vec();
+        let mode = dc_mode(mode)?;
+        let mut values = out.to_vec();
+        let cfg = DcSolveConfig::default();
+        let result = self
+            .plan
+            .solve_dc_sweep_into(param_index, &sweep, &base, &mut values, &cfg, mode)
+            .map_err(|e| invalid(e.to_string()))?;
+        out.copy_from(&values);
+        Ok(result.fallback_cases)
+    }
+
+    #[wasm_bindgen(js_name = linearizeAcPlan)]
+    pub fn linearize_ac_plan(
+        &self,
+        dc_solution: &js_sys::Float64Array,
+        params: &js_sys::Float64Array,
+        out_p: u32,
+        out_n: u32,
+        excitation: Option<usize>,
+        gmin: Option<f64>,
+    ) -> Result<ZymAcPlan> {
+        let options = AcPlanOptions {
+            out_p: NodeId(out_p),
+            out_n: NodeId(out_n),
+            excitation,
+            gmin: gmin.unwrap_or(0.0),
+        };
+        let plan = self
+            .plan
+            .linearize_to_ac(&dc_solution.to_vec(), &params.to_vec(), options)
+            .map_err(|e| invalid(e.to_string()))?;
+        Ok(ZymAcPlan { plan })
     }
 }

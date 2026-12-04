@@ -203,6 +203,30 @@ struct OutCols {
     ptrs: SmallVec<[*mut f64; INLINE_COLS]>,
 }
 
+/// Input column pointers shared between the pool workers.
+struct VarPtrs {
+    ptrs: SmallVec<[*const f64; INLINE_COLS]>,
+}
+
+impl OutCols {
+    #[inline]
+    fn as_slice(&self) -> &[*mut f64] {
+        &self.ptrs
+    }
+}
+
+impl VarPtrs {
+    #[inline]
+    fn as_slice(&self) -> &[*const f64] {
+        &self.ptrs
+    }
+}
+
+// SAFETY: the pointed-to columns are immutable for the whole call and every
+// worker only reads disjoint point ranges of them.
+unsafe impl Send for VarPtrs {}
+unsafe impl Sync for VarPtrs {}
+
 // SAFETY: every worker writes a disjoint point range of every column, and the
 // ranges never overlap because `PAR_CHUNK` partitions `0..n_pts`.
 unsafe impl Send for OutCols {}
@@ -240,6 +264,9 @@ pub fn eval_batch(
     }
     ensure_native(program, false, n_pts);
     let cols = collect_cols(outputs);
+    let vars = VarPtrs {
+        ptrs: inputs.iter().map(|c| c.as_ptr()).collect(),
+    };
     if n_pts >= PARALLEL_MIN_PTS {
         // The persistent zym-core pool honours RAYON_NUM_THREADS and avoids
         // paying a parked-thread wake for every 4096-point chunk.
@@ -249,22 +276,89 @@ pub fn eval_batch(
             let start = ci * chunk;
             let end = (start + chunk).min(n_pts);
             with_scratch(program.scratch_len(), |scratch| {
-                run_range(program, inputs, &[], &cols, start, end, scratch);
+                run_range(
+                    program,
+                    vars.as_slice(),
+                    &[],
+                    cols.as_slice(),
+                    start,
+                    end,
+                    scratch,
+                );
             });
         });
         return Ok(());
     }
     with_scratch(program.scratch_len(), |scratch| {
-        run_range(program, inputs, &[], &cols, 0, n_pts, scratch);
+        run_range(
+            program,
+            vars.as_slice(),
+            &[],
+            cols.as_slice(),
+            0,
+            n_pts,
+            scratch,
+        );
+    });
+    Ok(())
+}
+
+/// Zero-allocation real multi-output evaluation with caller-owned pointer
+/// tables (single-threaded).
+///
+/// Unlike [`eval_multi_real_into`], this entry point never builds an internal
+/// pointer table (which can spill to the heap when a fused programme has more
+/// than [`INLINE_COLS`] inputs or outputs). It is the hot path used by
+/// compiled DC/Newton engines that evaluate a `W`-lane block hundreds of times.
+///
+/// `vars[v]` / `outs[k]` must point at `n_pts` contiguous `f64`s.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_multi_real_ptrs_into(
+    program: &FlatProgram,
+    vars: &[*const f64],
+    params: &[f64],
+    outs: &[*mut f64],
+    n_pts: usize,
+) -> Result<(), JitError> {
+    program.validate()?;
+    if vars.len() != program.n_inputs {
+        return Err(JitError::InputMismatch {
+            expected: program.n_inputs,
+            got: vars.len(),
+        });
+    }
+    if params.len() != program.n_params {
+        return Err(JitError::ParamMismatch {
+            expected: program.n_params,
+            got: params.len(),
+        });
+    }
+    if outs.len() != program.output_slots.len() {
+        return Err(JitError::OutputMismatch {
+            expected: program.output_slots.len(),
+            got: outs.len(),
+        });
+    }
+    if !program.complex_consts.is_empty() {
+        return Err(JitError::UnsupportedOp {
+            op: "complex constant in the real multi-output evaluator",
+        });
+    }
+    if n_pts == 0 {
+        return Ok(());
+    }
+    ensure_native(program, false, n_pts);
+    with_scratch(program.scratch_len(), |scratch| {
+        run_range(program, vars, params, outs, 0, n_pts, scratch);
     });
     Ok(())
 }
 
 fn run_range(
     program: &FlatProgram,
-    inputs: &[&[f64]],
+    inputs: &[*const f64],
     params: &[f64],
-    out: &OutCols,
+    out: &[*mut f64],
     start: usize,
     end: usize,
     scratch: &mut [f64],
@@ -303,9 +397,9 @@ fn run_range(
 fn run_native_real(
     program: &FlatProgram,
     kernel: &crate::x86_codegen::NativeKernel,
-    inputs: &[&[f64]],
+    inputs: &[*const f64],
     params: &[f64],
-    out: &OutCols,
+    out: &[*mut f64],
     start: usize,
     end: usize,
     scratch: &mut [f64],
@@ -313,15 +407,21 @@ fn run_native_real(
     let lanes = kernel.lane_width();
     let n_blocks = (end - start) / lanes;
     if n_blocks > 0 {
-        let vars: SmallVec<[*const f64; INLINE_COLS]> = inputs
-            .iter()
-            .map(|c| unsafe { c.as_ptr().add(start) })
-            .collect();
-        let outs: SmallVec<[*mut f64; INLINE_COLS]> =
-            out.ptrs.iter().map(|&p| unsafe { p.add(start) }).collect();
-        // SAFETY: every block has `lanes` points inside the caller-validated
-        // range, and each worker writes a disjoint chunk.
-        unsafe { kernel.run_real(&vars, &outs, params.as_ptr(), n_blocks) };
+        if start == 0 {
+            // Hot DC/Newton path: the caller's pointer tables already point
+            // at point zero, so no offset copies or allocations are needed.
+            // SAFETY: every block has `lanes` points inside the
+            // caller-validated range, and each worker writes a disjoint chunk.
+            unsafe { kernel.run_real(inputs, out, params.as_ptr(), n_blocks) };
+        } else {
+            let vars: SmallVec<[*const f64; INLINE_COLS]> =
+                inputs.iter().map(|&c| unsafe { c.add(start) }).collect();
+            let outs: SmallVec<[*mut f64; INLINE_COLS]> =
+                out.iter().map(|&p| unsafe { p.add(start) }).collect();
+            // SAFETY: every block has `lanes` points inside the
+            // caller-validated range, and each worker writes a disjoint chunk.
+            unsafe { kernel.run_real(&vars, &outs, params.as_ptr(), n_blocks) };
+        }
     }
     let done = start + n_blocks * lanes;
     for q in done..end {
@@ -465,9 +565,9 @@ fn powf_wide4(a: f64x4, b: f64x4) -> f64x4 {
 
 fn eval_range_wide4(
     program: &FlatProgram,
-    inputs: &[&[f64]],
+    inputs: &[*const f64],
     params: &[f64],
-    out: &OutCols,
+    out: &[*mut f64],
     start: usize,
     end: usize,
     scratch: &mut [f64],
@@ -481,7 +581,7 @@ fn eval_range_wide4(
             let a = load4(scratch, slot).to_array();
             // SAFETY: `p + WIDE <= end <= n_pts` and chunks are disjoint.
             unsafe {
-                std::ptr::copy_nonoverlapping(a.as_ptr(), out.ptrs[o].add(p), WIDE);
+                std::ptr::copy_nonoverlapping(a.as_ptr(), out[o].add(p), WIDE);
             }
         }
         p += WIDE;
@@ -497,7 +597,7 @@ fn eval_range_wide4(
 fn exec_wide4(
     program: &FlatProgram,
     ins: &Instr8,
-    inputs: &[&[f64]],
+    inputs: &[*const f64],
     params: &[f64],
     p: usize,
     scratch: &mut [f64],
@@ -505,12 +605,11 @@ fn exec_wide4(
     let dst = ins.dst;
     match ins.op_kind().expect("validated opcode") {
         Opcode::LoadInput => {
+            // SAFETY: `p + 3 < n_pts` and every column is a caller-validated
+            // f64 column of at least `n_pts` points.
             let col = inputs[ins.src0 as usize];
-            store4(
-                scratch,
-                dst,
-                f64x4::new([col[p], col[p + 1], col[p + 2], col[p + 3]]),
-            );
+            let v = unsafe { std::slice::from_raw_parts(col.add(p), WIDE) };
+            store4(scratch, dst, f64x4::new([v[0], v[1], v[2], v[3]]));
         }
         Opcode::LoadParam => {
             store4(scratch, dst, f64x4::splat(params[ins.src0 as usize]));
@@ -575,10 +674,10 @@ fn exec_wide4(
 /// scratch lane stride (4 or 8); lane 0 is the live value.
 fn eval_point_soa(
     program: &FlatProgram,
-    inputs: &[&[f64]],
+    inputs: &[*const f64],
     params: &[f64],
     point: usize,
-    out: &OutCols,
+    out: &[*mut f64],
     scratch: &mut [f64],
     stride: usize,
 ) {
@@ -587,7 +686,8 @@ fn eval_point_soa(
         let s0 = ins.src0 as usize * stride;
         let s1 = ins.src1 as usize * stride;
         match ins.op_kind().expect("validated opcode") {
-            Opcode::LoadInput => scratch[dst] = inputs[ins.src0 as usize][point],
+            // SAFETY: `point < n_pts` and every input column is long enough.
+            Opcode::LoadInput => unsafe { scratch[dst] = *inputs[ins.src0 as usize].add(point) },
             Opcode::LoadParam => scratch[dst] = params[ins.src0 as usize],
             Opcode::LoadConst => scratch[dst] = program.consts[ins.src0 as usize],
             Opcode::Add => scratch[dst] = scratch[s0] + scratch[s1],
@@ -617,7 +717,7 @@ fn eval_point_soa(
     for (o, &slot) in program.output_slots.iter().enumerate() {
         // SAFETY: `point < n_pts` and chunks are disjoint.
         unsafe {
-            *out.ptrs[o].add(point) = scratch[slot as usize * stride];
+            *out[o].add(point) = scratch[slot as usize * stride];
         }
     }
 }
@@ -921,20 +1021,18 @@ macro_rules! exec_avx2 {
 #[target_feature(enable = "avx2,fma")]
 unsafe fn eval_range_avx2(
     program: &FlatProgram,
-    inputs: &[&[f64]],
+    inputs: &[*const f64],
     params: &[f64],
-    out: &OutCols,
+    out: &[*mut f64],
     start: usize,
     end: usize,
     scratch: &mut [f64],
 ) {
     use std::arch::x86_64::*;
 
-    // Hoist the input base pointers out of the dispatch loop; `LoadInput`
-    // then performs one indexed load instead of reading a fat slice.
-    let mut in_ptrs: SmallVec<[*const f64; INLINE_COLS]> = SmallVec::with_capacity(inputs.len());
-    in_ptrs.extend(inputs.iter().map(|c| c.as_ptr()));
-    let in_base = in_ptrs.as_ptr();
+    // The caller owns the input pointer table, so no per-call allocation or
+    // copy is needed: `LoadInput` performs one indexed load from it.
+    let in_base = inputs.as_ptr();
     let params_base = params.as_ptr();
     let base = scratch.as_mut_ptr();
     let instrs = program.instrs.as_ptr();
@@ -973,7 +1071,7 @@ unsafe fn eval_range_avx2(
             let mut g = 0;
             while g < AVX2_UNROLL {
                 let (lo, hi) = ld4(base.add(slot as usize * AVX2_STRIDE + g * AVX2_LANES));
-                st4(out.ptrs[o].add(p + g * AVX2_LANES), lo, hi);
+                st4(out[o].add(p + g * AVX2_LANES), lo, hi);
                 g += 1;
             }
         }
@@ -986,7 +1084,7 @@ unsafe fn eval_range_avx2(
         }
         for (o, &slot) in program.output_slots.iter().enumerate() {
             let (lo, hi) = ld4(base.add(slot as usize * AVX2_STRIDE));
-            st4(out.ptrs[o].add(p), lo, hi);
+            st4(out[o].add(p), lo, hi);
         }
         p += AVX2_LANES;
     }
@@ -2332,13 +2430,24 @@ pub fn eval_multi_real_into(
     }
     ensure_native(program, false, n);
     let cols = collect_cols(outs);
+    let var_ptrs = VarPtrs {
+        ptrs: vars.iter().map(|c| c.as_ptr()).collect(),
+    };
     let chunk = multi_chunk_pts(n, program.instrs.len());
     dispatch_multi(n, chunk, |start, end| {
         with_scratch(program.scratch_len(), |scratch| {
             let mut s = start;
             while s < end {
                 let e = (s + L1_TILE_PTS).min(end);
-                run_range(program, vars, params, &cols, s, e, scratch);
+                run_range(
+                    program,
+                    var_ptrs.as_slice(),
+                    params,
+                    cols.as_slice(),
+                    s,
+                    e,
+                    scratch,
+                );
                 s = e;
             }
         });
@@ -2609,8 +2718,9 @@ pub fn eval_batch_wide4(
         return Ok(());
     }
     let cols = collect_cols(outputs);
+    let vars: SmallVec<[*const f64; INLINE_COLS]> = inputs.iter().map(|c| c.as_ptr()).collect();
     with_scratch(program.scratch_len(), |scratch| {
-        eval_range_wide4(program, inputs, &[], &cols, 0, n_pts, scratch);
+        eval_range_wide4(program, &vars, &[], &cols.ptrs, 0, n_pts, scratch);
     });
     Ok(())
 }
@@ -2630,8 +2740,17 @@ pub fn eval_batch_8lane(
         return Ok(());
     }
     let cols = collect_cols(outputs);
+    let vars: SmallVec<[*const f64; INLINE_COLS]> = inputs.iter().map(|c| c.as_ptr()).collect();
     with_scratch(program.scratch_len(), |scratch| {
-        run_range(program, inputs, &[], &cols, 0, n_pts, scratch);
+        run_range(
+            program,
+            vars.as_slice(),
+            &[],
+            cols.as_slice(),
+            0,
+            n_pts,
+            scratch,
+        );
     });
     Ok(())
 }

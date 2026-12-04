@@ -78,8 +78,9 @@ pub use ir::{
 };
 pub use simd_eval::{
     eval_batch, eval_batch_8lane, eval_batch_f32_reference, eval_batch_wide4,
-    eval_complex_batch_soa, simd_kernel_name, COMPLEX_PARALLEL_MIN_PTS, INLINE_COLS, L1_TILE_PTS,
-    MULTI_CHUNK_PTS, MULTI_WORK_THRESHOLD, PARALLEL_MIN_PTS, PAR_CHUNK, SIMD_MIN_PTS,
+    eval_complex_batch_soa, eval_multi_real_ptrs_into, simd_kernel_name, COMPLEX_PARALLEL_MIN_PTS,
+    INLINE_COLS, L1_TILE_PTS, MULTI_CHUNK_PTS, MULTI_WORK_THRESHOLD, PARALLEL_MIN_PTS, PAR_CHUNK,
+    SIMD_MIN_PTS,
 };
 pub use skeleton::{SkeletonCache, DEFAULT_SKELETON_CACHE_ENTRIES};
 

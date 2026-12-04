@@ -5,8 +5,11 @@ use std::sync::Arc;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyComplex, PyDict, PyList};
-use zym_circuit::{AcPlanOptions, Netlist, NodeId, SparseAcPlan, SymbolicSolveOptions};
-use zym_core::{ExprId, SymbolId};
+use zym_circuit::{
+    AcPlanOptions, DcSimdMode, DcSolveConfig, Netlist, NodeId, NonlinearDcPlan, NonlinearNetlist,
+    SparseAcPlan, SymbolicSolveOptions,
+};
+use zym_core::{ExprId, RegionKind, SymbolId};
 
 use crate::buffer_check::{self, Checked, Elem, Role};
 use crate::context::{global_state, Context as PyContext, CtxState};
@@ -756,4 +759,547 @@ pub fn asymptotic_dominant(
             .map_err(map_error)
     })?;
     Ok(PyExpr::new(ctx, out))
+}
+
+// ----------------------------------------------------------------------
+// Compiled nonlinear DC / PVT engine
+// ----------------------------------------------------------------------
+
+fn dc_mode(name: &str) -> PyResult<DcSimdMode> {
+    match name {
+        "auto" => Ok(DcSimdMode::Auto),
+        "off" | "scalar" => Ok(DcSimdMode::Off),
+        "avx2" => Ok(DcSimdMode::Avx2),
+        "avx512" | "avx-512" => Ok(DcSimdMode::Avx512),
+        other => Err(value(format!(
+            "dc mode must be 'auto', 'off', 'avx2' or 'avx512', got {other}"
+        ))),
+    }
+}
+
+fn f64_array(py: Python<'_>, values: &[f64]) -> PyResult<Py<PyAny>> {
+    if let Ok(np) = py.import("numpy") {
+        let list = PyList::new(py, values)?;
+        return Ok(np.call_method1("asarray", (list,))?.unbind());
+    }
+    let array = py.import("array")?;
+    Ok(array
+        .call_method1("array", ("d", values.to_vec()))?
+        .unbind())
+}
+
+fn output_f64_span(obj: &Bound<'_, PyAny>, len: usize) -> PyResult<Checked> {
+    let buf = buffer_check::get_buffer(obj)?;
+    let checked = buffer_check::check_py_buffer(&buf, Elem::F64, Role::Output { n_outputs: 1 })?;
+    if checked.n < len {
+        return Err(value(format!(
+            "output buffer needs {len} entries, got {}",
+            checked.n
+        )));
+    }
+    Ok(checked)
+}
+
+fn copy_f64_to_span(values: &[f64], dst: Checked) {
+    for (i, &value) in values.iter().enumerate() {
+        // SAFETY: the buffer was validated as a writable f64 span of at least
+        // `values.len()` elements.
+        unsafe {
+            *(dst.range.start as *mut f64).add(i) = value;
+        }
+    }
+}
+
+/// Borrows a validated read-only `f64` buffer without copying.
+fn input_f64_slice<'a>(obj: &'a Bound<'_, PyAny>) -> PyResult<&'a [f64]> {
+    let buf = buffer_check::get_buffer(obj)?;
+    let checked = buffer_check::check_py_buffer(&buf, Elem::F64, Role::Input)?;
+    // SAFETY: the validated buffer is a contiguous f64 span that stays alive
+    // for the duration of the call.
+    Ok(unsafe { std::slice::from_raw_parts(checked.range.start as *const f64, checked.n) })
+}
+
+/// Borrows a validated writable `f64` buffer without copying.
+fn output_f64_mut_slice<'a>(obj: &'a Bound<'_, PyAny>, len: usize) -> PyResult<&'a mut [f64]> {
+    let checked = output_f64_span(obj, len)?;
+    // SAFETY: the validated buffer is a contiguous writable f64 span of at
+    // least `len` elements and stays alive for the duration of the call.
+    Ok(unsafe { std::slice::from_raw_parts_mut(checked.range.start as *mut f64, len) })
+}
+
+fn dc_stats(py: Python<'_>, result: &zym_circuit::DcBatchResult) -> PyResult<Py<PyAny>> {
+    let d = PyDict::new(py);
+    d.set_item("cases", result.cases)?;
+    d.set_item("converged", result.converged)?;
+    d.set_item("failed", result.failed)?;
+    d.set_item("fallback_cases", result.fallback_cases)?;
+    d.set_item("blocks", result.blocks)?;
+    d.set_item("max_residual", result.max_residual)?;
+    d.set_item("avg_iterations", result.avg_iterations)?;
+    d.set_item(
+        "iterations",
+        f64_array(
+            py,
+            &result
+                .iterations
+                .iter()
+                .map(|&i| i as f64)
+                .collect::<Vec<_>>(),
+        )?,
+    )?;
+    d.set_item("residuals", f64_array(py, &result.residuals)?)?;
+    d.set_item(
+        "converged_mask",
+        PyList::new(py, result.converged_mask.iter().map(|&b| b))?,
+    )?;
+    Ok(d.into_any().unbind())
+}
+
+/// A symbolic nonlinear circuit builder.
+#[pyclass(name = "NonlinearNetlist", module = "zym")]
+pub struct PyNonlinearNetlist {
+    ctx: Arc<CtxState>,
+    net: NonlinearNetlist,
+}
+
+impl PyNonlinearNetlist {
+    /// Resolves a Python value: a string names a per-corner parameter, a
+    /// `zym.Expr` is copied into the netlist arena, and numbers are numeric.
+    fn value(&mut self, obj: &Bound<'_, PyAny>) -> PyResult<zym_circuit::ElemValue> {
+        if let Ok(name) = obj.extract::<String>() {
+            let sym = self.net.param(&name);
+            return Ok(zym_circuit::ElemValue::Sym(sym));
+        }
+        if let Ok(expr) = obj.extract::<PyRef<'_, PyExpr>>() {
+            let src = expr.state().read()?;
+            if let Ok(symbol) = crate::expr::expr_symbol(&src, expr.id()) {
+                let name = src.symbols.name(symbol).to_string();
+                drop(src);
+                let sym = self.net.param(&name);
+                return Ok(zym_circuit::ElemValue::Sym(sym));
+            }
+            let id = self
+                .net
+                .arena()
+                .copy_expr_from(&src, expr.id(), RegionKind::Base)
+                .ok_or_else(|| value("expression could not be copied into the DC netlist"))?;
+            return Ok(zym_circuit::ElemValue::Expr(id));
+        }
+        match coerce_value(&self.ctx, obj)? {
+            zym_circuit::ElemValue::Expr(id) => {
+                let src = self.ctx.read()?;
+                if let Ok(symbol) = crate::expr::expr_symbol(&src, id) {
+                    let name = src.symbols.name(symbol).to_string();
+                    drop(src);
+                    let sym = self.net.param(&name);
+                    return Ok(zym_circuit::ElemValue::Sym(sym));
+                }
+                let copied = self
+                    .net
+                    .arena()
+                    .copy_expr_from(&src, id, RegionKind::Base)
+                    .ok_or_else(|| value("expression could not be copied into the DC netlist"))?;
+                Ok(zym_circuit::ElemValue::Expr(copied))
+            }
+            other => Ok(other),
+        }
+    }
+
+    fn expr(&self, obj: &Bound<'_, PyAny>) -> PyResult<ExprId> {
+        let expr = obj
+            .extract::<PyRef<'_, PyExpr>>()
+            .map_err(|_| expect_expr("expr"))?;
+        let src = expr.state().read()?;
+        self.net
+            .arena()
+            .copy_expr_from(&src, expr.id(), RegionKind::Base)
+            .ok_or_else(|| value("expression could not be copied into the DC netlist"))
+    }
+}
+
+#[pymethods]
+impl PyNonlinearNetlist {
+    #[new]
+    #[pyo3(signature = (ctx=None))]
+    fn new(ctx: Option<&PyContext>) -> Self {
+        Self {
+            ctx: ctx
+                .map(|c| Arc::clone(&c.state))
+                .unwrap_or_else(global_state),
+            net: NonlinearNetlist::new(),
+        }
+    }
+
+    fn node(&mut self, name: &str) -> u32 {
+        self.net.node(name).0
+    }
+
+    fn add_node(&mut self) -> u32 {
+        self.net.add_node().0
+    }
+
+    /// Registers a per-corner parameter; the returned string is accepted as an
+    /// element / device value.
+    fn add_param(&mut self, name: &str) -> String {
+        self.net.param(name);
+        name.to_string()
+    }
+
+    /// Interned symbol name a user expression must use for port `j`.
+    #[staticmethod]
+    fn port_symbol_name(j: usize) -> String {
+        NonlinearNetlist::port_symbol_name(j)
+    }
+
+    #[getter]
+    fn num_nodes(&self) -> u32 {
+        self.net.nodes()
+    }
+
+    #[getter]
+    fn num_branches(&self) -> u32 {
+        self.net.branches()
+    }
+
+    #[getter]
+    fn num_unknowns(&self) -> usize {
+        self.net.unknowns()
+    }
+
+    #[getter]
+    fn num_params(&self) -> usize {
+        self.net.param_count()
+    }
+
+    #[getter]
+    fn num_nonlinear(&self) -> usize {
+        self.net.devices().len()
+    }
+
+    #[getter]
+    fn param_names(&self) -> Vec<String> {
+        self.net.param_names().to_vec()
+    }
+
+    fn add_resistor(&mut self, p: u32, n: u32, val: &Bound<'_, PyAny>) -> PyResult<usize> {
+        let v = self.value(val)?;
+        Ok(self.net.add_resistor(NodeId(p), NodeId(n), v))
+    }
+
+    fn add_conductance(&mut self, p: u32, n: u32, val: &Bound<'_, PyAny>) -> PyResult<usize> {
+        let v = self.value(val)?;
+        Ok(self.net.add_conductance(NodeId(p), NodeId(n), v))
+    }
+
+    fn add_capacitor(&mut self, p: u32, n: u32, val: &Bound<'_, PyAny>) -> PyResult<usize> {
+        let v = self.value(val)?;
+        Ok(self.net.add_capacitor(NodeId(p), NodeId(n), v))
+    }
+
+    fn add_inductor(&mut self, p: u32, n: u32, val: &Bound<'_, PyAny>) -> PyResult<usize> {
+        let v = self.value(val)?;
+        Ok(self.net.add_inductor(NodeId(p), NodeId(n), v))
+    }
+
+    fn add_vsrc(&mut self, p: u32, n: u32, val: &Bound<'_, PyAny>) -> PyResult<usize> {
+        let v = self.value(val)?;
+        Ok(self.net.add_vsrc(NodeId(p), NodeId(n), v))
+    }
+
+    fn add_isrc(&mut self, p: u32, n: u32, val: &Bound<'_, PyAny>) -> PyResult<usize> {
+        let v = self.value(val)?;
+        Ok(self.net.add_isrc(NodeId(p), NodeId(n), v))
+    }
+
+    fn add_vccs(
+        &mut self,
+        out_p: u32,
+        out_n: u32,
+        ctrl_p: u32,
+        ctrl_n: u32,
+        val: &Bound<'_, PyAny>,
+    ) -> PyResult<usize> {
+        let v = self.value(val)?;
+        Ok(self.net.add_vccs(
+            NodeId(out_p),
+            NodeId(out_n),
+            NodeId(ctrl_p),
+            NodeId(ctrl_n),
+            v,
+        ))
+    }
+
+    fn add_vcvs(
+        &mut self,
+        out_p: u32,
+        out_n: u32,
+        ctrl_p: u32,
+        ctrl_n: u32,
+        val: &Bound<'_, PyAny>,
+    ) -> PyResult<usize> {
+        let v = self.value(val)?;
+        Ok(self.net.add_vcvs(
+            NodeId(out_p),
+            NodeId(out_n),
+            NodeId(ctrl_p),
+            NodeId(ctrl_n),
+            v,
+        ))
+    }
+
+    fn add_diode(
+        &mut self,
+        p: u32,
+        n: u32,
+        is_expr: &Bound<'_, PyAny>,
+        nvt_expr: &Bound<'_, PyAny>,
+    ) -> PyResult<usize> {
+        let is = self.value(is_expr)?;
+        let nvt = self.value(nvt_expr)?;
+        self.net
+            .add_diode(NodeId(p), NodeId(n), is, nvt)
+            .map_err(map_error)
+    }
+
+    #[pyo3(signature = (d, g, s, beta, vth, lambda_expr, v_smooth=0.05))]
+    fn add_mosfet_smooth(
+        &mut self,
+        d: u32,
+        g: u32,
+        s: u32,
+        beta: &Bound<'_, PyAny>,
+        vth: &Bound<'_, PyAny>,
+        lambda_expr: &Bound<'_, PyAny>,
+        v_smooth: f64,
+    ) -> PyResult<usize> {
+        let beta = self.value(beta)?;
+        let vth = self.value(vth)?;
+        let lambda = self.value(lambda_expr)?;
+        self.net
+            .add_mosfet_smooth(NodeId(d), NodeId(g), NodeId(s), beta, vth, lambda, v_smooth)
+            .map_err(map_error)
+    }
+
+    #[pyo3(signature = (d, g, s, beta, vth, lambda_expr, v_smooth=0.05))]
+    fn add_pmos_smooth(
+        &mut self,
+        d: u32,
+        g: u32,
+        s: u32,
+        beta: &Bound<'_, PyAny>,
+        vth: &Bound<'_, PyAny>,
+        lambda_expr: &Bound<'_, PyAny>,
+        v_smooth: f64,
+    ) -> PyResult<usize> {
+        let beta = self.value(beta)?;
+        let vth = self.value(vth)?;
+        let lambda = self.value(lambda_expr)?;
+        self.net
+            .add_pmos_smooth(NodeId(d), NodeId(g), NodeId(s), beta, vth, lambda, v_smooth)
+            .map_err(map_error)
+    }
+
+    fn add_bjt_ebers_moll(
+        &mut self,
+        c: u32,
+        b: u32,
+        e: u32,
+        is_expr: &Bound<'_, PyAny>,
+        bf_expr: &Bound<'_, PyAny>,
+        br_expr: &Bound<'_, PyAny>,
+        vt_expr: &Bound<'_, PyAny>,
+    ) -> PyResult<usize> {
+        let is = self.value(is_expr)?;
+        let bf = self.value(bf_expr)?;
+        let br = self.value(br_expr)?;
+        let vt = self.value(vt_expr)?;
+        self.net
+            .add_bjt_ebers_moll(NodeId(c), NodeId(b), NodeId(e), is, bf, br, vt)
+            .map_err(map_error)
+    }
+
+    fn add_nonlinear_current(
+        &mut self,
+        out_p: u32,
+        out_n: u32,
+        ctrl_ports: Vec<(u32, u32)>,
+        expr: &Bound<'_, PyAny>,
+    ) -> PyResult<usize> {
+        let id = self.expr(expr)?;
+        let ports: Vec<(NodeId, NodeId)> = ctrl_ports
+            .into_iter()
+            .map(|(p, n)| (NodeId(p), NodeId(n)))
+            .collect();
+        Ok(self
+            .net
+            .add_nonlinear_current(NodeId(out_p), NodeId(out_n), &ports, id))
+    }
+
+    /// Compiles the merged topology, exact symbolic Jacobian and factorisation
+    /// schedule once.
+    fn compile_dc_plan(&self) -> PyResult<PyDcPlan> {
+        let plan = NonlinearDcPlan::compile(&self.net).map_err(map_error)?;
+        Ok(PyDcPlan { plan })
+    }
+}
+
+/// A compiled nonlinear DC / PVT plan.
+#[pyclass(name = "DcPlan", module = "zym")]
+pub struct PyDcPlan {
+    plan: NonlinearDcPlan,
+}
+
+#[pymethods]
+impl PyDcPlan {
+    #[getter]
+    fn unknowns(&self) -> usize {
+        self.plan.unknowns()
+    }
+
+    #[getter]
+    fn slots(&self) -> usize {
+        self.plan.slots()
+    }
+
+    #[getter]
+    fn fill(&self) -> usize {
+        self.plan.fill()
+    }
+
+    #[getter]
+    fn num_params(&self) -> usize {
+        self.plan.param_count()
+    }
+
+    #[getter]
+    fn param_names(&self) -> Vec<String> {
+        self.plan.param_names().to_vec()
+    }
+
+    #[getter]
+    fn num_outputs(&self) -> usize {
+        self.plan.output_count()
+    }
+
+    #[getter]
+    fn num_devices(&self) -> usize {
+        self.plan.device_count()
+    }
+
+    #[pyo3(signature = (params=None, mode="auto"))]
+    fn solve_single(
+        &self,
+        py: Python<'_>,
+        params: Option<&Bound<'_, PyAny>>,
+        mode: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let params = match params {
+            Some(obj) => read_f64s(obj)?,
+            None => Vec::new(),
+        };
+        let mode = dc_mode(mode)?;
+        let cfg = DcSolveConfig::default();
+        let solution = py
+            .detach(|| self.plan.solve_single(&params, &cfg, mode))
+            .map_err(map_error)?;
+        f64_array(py, &solution)
+    }
+
+    /// Zero-copy batch solve: `corners` is a readable f64 buffer
+    /// (`n_cases * num_params`) and `out` a writable f64 buffer
+    /// (`n_cases * unknowns`). Returns the continuation-fallback count.
+    #[pyo3(signature = (corners, n_cases, out, mode="auto"))]
+    fn solve_batch_into(
+        &self,
+        py: Python<'_>,
+        corners: &Bound<'_, PyAny>,
+        n_cases: usize,
+        out: &Bound<'_, PyAny>,
+        mode: &str,
+    ) -> PyResult<usize> {
+        let corners = read_f64s(corners)?;
+        let mode = dc_mode(mode)?;
+        let checked = output_f64_span(out, n_cases * self.plan.unknowns())?;
+        let mut values = vec![0.0f64; n_cases * self.plan.unknowns()];
+        let cfg = DcSolveConfig::default();
+        let result = py
+            .detach(|| {
+                self.plan
+                    .solve_batch_into(&corners, n_cases, &mut values, &cfg, mode)
+            })
+            .map_err(map_error)?;
+        copy_f64_to_span(&values, checked);
+        Ok(result.fallback_cases)
+    }
+
+    #[pyo3(signature = (corners, n_cases, mode="auto"))]
+    fn solve_batch(
+        &self,
+        py: Python<'_>,
+        corners: &Bound<'_, PyAny>,
+        n_cases: usize,
+        mode: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let corners = read_f64s(corners)?;
+        let mode = dc_mode(mode)?;
+        let cfg = DcSolveConfig::default();
+        let (values, result) = py
+            .detach(|| self.plan.solve_batch(&corners, n_cases, &cfg, mode))
+            .map_err(map_error)?;
+        let d = dc_stats(py, &result)?;
+        let dict = d.bind(py).cast::<PyDict>()?;
+        dict.set_item("solutions", f64_array(py, &values)?)?;
+        Ok(d)
+    }
+
+    /// Warm-started 1-D sweep; returns the fallback count like
+    /// `solve_batch_into`.
+    #[pyo3(signature = (param_index, sweep_values, base_params, out, mode="auto"))]
+    fn solve_dc_sweep_into(
+        &self,
+        py: Python<'_>,
+        param_index: usize,
+        sweep_values: &Bound<'_, PyAny>,
+        base_params: &Bound<'_, PyAny>,
+        out: &Bound<'_, PyAny>,
+        mode: &str,
+    ) -> PyResult<usize> {
+        let sweep = input_f64_slice(sweep_values)?;
+        let base = input_f64_slice(base_params)?;
+        let mode = dc_mode(mode)?;
+        let values = output_f64_mut_slice(out, sweep.len() * self.plan.unknowns())?;
+        let cfg = DcSolveConfig::default();
+        let result = py
+            .detach(|| {
+                self.plan
+                    .solve_dc_sweep_into(param_index, sweep, base, values, &cfg, mode)
+            })
+            .map_err(map_error)?;
+        Ok(result.fallback_cases)
+    }
+
+    #[pyo3(signature = (dc_solution, params, out_p, out_n, excitation=None, gmin=0.0))]
+    fn linearize_ac_plan(
+        &self,
+        py: Python<'_>,
+        dc_solution: &Bound<'_, PyAny>,
+        params: &Bound<'_, PyAny>,
+        out_p: u32,
+        out_n: u32,
+        excitation: Option<usize>,
+        gmin: f64,
+    ) -> PyResult<PyAcPlan> {
+        let dc = read_f64s(dc_solution)?;
+        let params = read_f64s(params)?;
+        let options = AcPlanOptions {
+            out_p: NodeId(out_p),
+            out_n: NodeId(out_n),
+            excitation,
+            gmin,
+        };
+        let plan = py
+            .detach(|| self.plan.linearize_to_ac(&dc, &params, options))
+            .map_err(map_error)?;
+        Ok(PyAcPlan { plan })
+    }
 }

@@ -24,6 +24,8 @@ pub mod ac_plan;
 mod ac_simd;
 pub mod asymptotic;
 pub mod batch;
+pub mod dc_nonlinear;
+mod dc_simd;
 pub mod netlist;
 pub mod sag;
 pub mod semi_symbolic;
@@ -118,6 +120,10 @@ pub use asymptotic::asymptotic_dominant;
 pub use batch::{
     compile_batch, compile_batch_parallel, solve_mna_batch, solve_semi_symbolic_batch,
     sweep_param_grid_complex_soa, sweep_param_grid_real, BatchCompileStats,
+};
+pub use dc_nonlinear::{
+    DcAcCornersResult, DcBatchResult, DcSimdMode, DcSolveConfig, NonlinearAcTemplate,
+    NonlinearCurrent, NonlinearDcPlan, NonlinearNetlist,
 };
 pub use netlist::{BranchId, ElemValue, Element, Netlist, NodeId, Subcircuit, GND};
 pub use sag::{sag_simplify, SagConfig, SagReport, SagResult};

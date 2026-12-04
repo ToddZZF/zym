@@ -54,7 +54,7 @@ pub(crate) struct AlignedBuf {
 }
 
 impl AlignedBuf {
-    fn ensure(&mut self, len: usize) {
+    pub(crate) fn ensure(&mut self, len: usize) {
         if self.data.len() < len + 8 {
             self.data.resize(len + 8, 0.0);
         }
