@@ -6,7 +6,7 @@
 //! `cancel`, and the `num_den` fast paths.
 
 use zym_core::{Arena, ExprId, Op, RegionKind, SymbolId};
-use zym_rules::{apart, cancel, together};
+use zym_rules::{apart, cancel, rat_normal, together};
 
 fn b() -> RegionKind {
     RegionKind::Base
@@ -289,4 +289,19 @@ fn together_merges_a_linear_denominator_with_its_multiple() {
         ],
     );
     assert_eq!(together(&arena, expr), expected);
+}
+
+#[test]
+fn rat_normal_collapses_a_hidden_zero_numerator_over_a_monomial() {
+    let arena = Arena::new(8);
+    let a = sym(&arena, "a");
+    let b = sym(&arena, "b");
+    let c = sym(&arena, "c");
+    // `a + b - (a + b)`: the parentheses keep the numerator unexpanded, so
+    // the monomial fast path must not declare `(...)/c` coprime.
+    let sum = add(&arena, &[a, b]);
+    let num = add(&arena, &[a, b, mul(&arena, &[int(&arena, -1), sum])]);
+    assert_eq!(arena.op(num), Op::Add, "the numerator stays unexpanded");
+    let expr = mul(&arena, &[num, inv(&arena, c)]);
+    assert_eq!(rat_normal(&arena, expr), ExprId::ZERO);
 }

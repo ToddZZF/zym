@@ -1738,6 +1738,9 @@ pub enum CancelStatus {
 pub const CANCEL_MAX_OPS: usize = 4096;
 /// Maximum combined term count accepted by the guarded GCD path.
 pub const CANCEL_MAX_TERMS: usize = 400;
+/// Maximum numerator size expanded by [`cancel_flat_pair`] to expose a hidden
+/// zero (`a + b - (a + b)`) before the structural cancellation fast paths.
+const HIDDEN_ZERO_MAX_OPS: u32 = 512;
 
 /// Cancels common polynomial factors of a rational expression.
 ///
@@ -2305,6 +2308,20 @@ fn cancel_flat_pair(
     // coprime; `1 / D` and `c / D` skip the whole factor/GCD pipeline.
     if arena.coeff_of(num).is_some() {
         return (num, den);
+    }
+    // A numerator can be unexpanded while the denominator is not: the
+    // symmetric stamp subtraction `a + b - (a + b)` is one example. The
+    // structural fast paths below treat each term independently and would
+    // declare such a pair coprime while the numerator is identically zero,
+    // so a small non-flat numerator is expanded once before them. Large
+    // rational functions keep the structural path and its bounded cost.
+    let num = if arena.count_ops(num) <= HIDDEN_ZERO_MAX_OPS && !poly_shape(arena, num).flat {
+        expand(arena, num)
+    } else {
+        num
+    };
+    if num == ExprId::ZERO {
+        return (ExprId::ZERO, ExprId::ONE);
     }
     // 1. Structural monomial strip: `a*eps / (eps*(b + c*eps))`.
     let quotient = arena.mul(
