@@ -4,7 +4,7 @@
 
 use zym_core::Nmod;
 use zym_gpu::{
-    batch_convolution, batch_convolution_gpu, batch_ntt, batch_ntt_gpu, batched_lu, batched_matmul,
+    convolution_batch, convolution_batch_gpu, lu_batch, matmul_batch, ntt_batch, ntt_batch_gpu,
     GpuContext, GpuError, NttDirection,
 };
 use zym_poly::fft::primes::NttPrime30;
@@ -16,16 +16,16 @@ fn prime() -> &'static NttPrime30 {
 }
 
 #[test]
-fn batch_ntt_validates_length_and_shape() {
+fn ntt_batch_validates_length_and_shape() {
     let ctx = GpuContext::cpu();
     let p = prime();
     // Empty transform is a no-op, not an error.
-    batch_ntt(&ctx, p, 0, 0, NttDirection::Forward, &mut []).unwrap();
-    batch_ntt(&ctx, p, 0, 16, NttDirection::Forward, &mut []).unwrap();
+    ntt_batch(&ctx, p, 0, 0, NttDirection::Forward, &mut []).unwrap();
+    ntt_batch(&ctx, p, 0, 16, NttDirection::Forward, &mut []).unwrap();
     // Length must equal m * n.
     let mut data = vec![0u32; 7];
     assert_eq!(
-        batch_ntt(&ctx, p, 2, 4, NttDirection::Forward, &mut data),
+        ntt_batch(&ctx, p, 2, 4, NttDirection::Forward, &mut data),
         Err(GpuError::LengthMismatch {
             expected: 8,
             got: 7
@@ -34,14 +34,14 @@ fn batch_ntt_validates_length_and_shape() {
     // Transform length must be a power of two.
     let mut data = vec![0u32; 3];
     assert_eq!(
-        batch_ntt(&ctx, p, 1, 3, NttDirection::Forward, &mut data),
+        ntt_batch(&ctx, p, 1, 3, NttDirection::Forward, &mut data),
         Err(GpuError::NonPowerOfTwo(3))
     );
     // And must fit the prime's 2-adic capacity. 1_004_535_809 has max_log 21.
     let small = NttPrime30::by_p(1_004_535_809).unwrap();
     let mut too_long = vec![0u32; 1 << 22];
     assert_eq!(
-        batch_ntt(
+        ntt_batch(
             &ctx,
             small,
             1,
@@ -57,44 +57,44 @@ fn batch_ntt_validates_length_and_shape() {
     // Without a device the GPU-only entry point reports Unavailable.
     let mut ok = vec![0u32; 8];
     assert_eq!(
-        batch_ntt_gpu(&ctx, p, 1, 8, NttDirection::Forward, &mut ok),
+        ntt_batch_gpu(&ctx, p, 1, 8, NttDirection::Forward, &mut ok),
         Err(GpuError::Unavailable)
     );
 }
 
 #[test]
-fn batch_convolution_validates_both_operands() {
+fn convolution_batch_validates_both_operands() {
     let ctx = GpuContext::cpu();
     let p = prime();
     assert_eq!(
-        batch_convolution(&ctx, p, 1, 4, &[1, 2, 3], &[1, 2, 3, 4]),
+        convolution_batch(&ctx, p, 1, 4, &[1, 2, 3], &[1, 2, 3, 4]),
         Err(GpuError::LengthMismatch {
             expected: 4,
             got: 3
         })
     );
     assert_eq!(
-        batch_convolution(&ctx, p, 1, 4, &[1, 2, 3, 4], &[1, 2, 3]),
+        convolution_batch(&ctx, p, 1, 4, &[1, 2, 3, 4], &[1, 2, 3]),
         Err(GpuError::LengthMismatch {
             expected: 4,
             got: 3
         })
     );
     assert_eq!(
-        batch_convolution(&ctx, p, 1, 3, &[1, 2, 3], &[1, 2, 3]),
+        convolution_batch(&ctx, p, 1, 3, &[1, 2, 3], &[1, 2, 3]),
         Err(GpuError::NonPowerOfTwo(3))
     );
-    let mut empty = batch_convolution(&ctx, p, 0, 0, &[], &[]).unwrap();
+    let mut empty = convolution_batch(&ctx, p, 0, 0, &[], &[]).unwrap();
     assert!(empty.is_empty());
-    empty = batch_convolution(&ctx, p, 0, 8, &[], &[]).unwrap();
+    empty = convolution_batch(&ctx, p, 0, 8, &[], &[]).unwrap();
     assert!(empty.is_empty());
     // GPU-only entry: no device.
     assert_eq!(
-        batch_convolution_gpu(&ctx, p, 1, 4, &[1, 2, 3, 4], &[1, 2, 3, 4]),
+        convolution_batch_gpu(&ctx, p, 1, 4, &[1, 2, 3, 4], &[1, 2, 3, 4]),
         Err(GpuError::Unavailable)
     );
     // The facade still produces a correct cyclic convolution through the CPU.
-    let out = batch_convolution(&ctx, p, 1, 4, &[1, 2, 3, 4], &[0, 1, 0, 0]).unwrap();
+    let out = convolution_batch(&ctx, p, 1, 4, &[1, 2, 3, 4], &[0, 1, 0, 0]).unwrap();
     assert_eq!(out, vec![4, 1, 2, 3]);
 }
 
@@ -148,7 +148,7 @@ fn batched_linalg_validates_dimensions() {
     let primes = [*p];
     // GEMM: wrong operand lengths are reported, not indexed out of bounds.
     assert_eq!(
-        batched_matmul(&ctx, &primes, &[1, 2, 3], &[1, 2, 3], 2, 2, 2),
+        matmul_batch(&ctx, &primes, &[1, 2, 3], &[1, 2, 3], 2, 2, 2),
         Err(GpuError::LengthMismatch {
             expected: 8,
             got: 6,
@@ -156,20 +156,20 @@ fn batched_linalg_validates_dimensions() {
     );
     // LU: length must be num_primes * n * n.
     assert_eq!(
-        batched_lu(&ctx, &primes, &[1, 2, 3], 2),
+        lu_batch(&ctx, &primes, &[1, 2, 3], 2),
         Err(GpuError::LengthMismatch {
             expected: 4,
             got: 3
         })
     );
     // n = 0: empty elimination, determinant one.
-    let out = batched_lu(&ctx, &primes, &[], 0).expect("0x0 LU");
+    let out = lu_batch(&ctx, &primes, &[], 0).expect("0x0 LU");
     assert_eq!(out.determinants, vec![1]);
     assert!(out.pivots[0].is_empty());
     assert!(out.reduced.is_empty());
     // Singular input is a mathematical result, not a backend failure.
     let singular = [1u32, 2, 2, 4];
-    match batched_lu(&ctx, &primes, &singular, 2) {
+    match lu_batch(&ctx, &primes, &singular, 2) {
         Err(GpuError::SingularMatrix { prime: 0, .. }) => {}
         other => panic!("expected SingularMatrix, got {other:?}"),
     }

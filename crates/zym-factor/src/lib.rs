@@ -49,5 +49,7 @@ pub use gcd_info::{
     content_and_pp, deflate_mpoly, deflate_nmod, inflate_mpoly, inflate_nmod, ContentPp, Deflation,
     GcdInfo,
 };
-pub use hensel::{hensel_lift_multivariate, hensel_lift_univariate, hlift_quartic2, HliftError};
+pub use hensel::{
+    hensel_lift_multivariate, hensel_lift_univariate, hlift_quartic2, HenselLiftError,
+};
 pub use roots::{roots, roots_univariate_factored, PolyRoot};

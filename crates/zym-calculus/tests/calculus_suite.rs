@@ -1,4 +1,4 @@
-//! Phase 5C acceptance suite: formal series, limits, integration and
+//! Calculus acceptance suite: formal series, limits, integration and
 //! summation, plus the zero-leak audit for every public entry point.
 
 use zym_calculus::{
@@ -142,13 +142,9 @@ fn coeff_pair(c: Coeff8) -> (i128, i128) {
 /// Numerical evaluation of `expr` at `x = point` through the zym-jit
 /// interpreter.
 fn eval_num(arena: &Arena, expr: ExprId, xe: ExprId, point: f64) -> f64 {
-    let program = zym_jit::ir::compile(
-        arena,
-        &[xe],
-        &[expr],
-        zym_jit::ir::CompileOptions::default(),
-    )
-    .expect("jit compile");
+    let program =
+        zym_jit::ir::compile(arena, &[xe], &[expr], zym_jit::ir::CompileConfig::default())
+            .expect("jit compile");
     let mut out = [0.0f64];
     let mut scratch = vec![0.0f64; program.scratch_len()];
     zym_jit::interp::eval_scalar(&program, &[point], &mut out, &mut scratch).expect("jit eval");
@@ -590,8 +586,8 @@ fn assert_inert_limit(fx: &Fx, label: &str, expr: ExprId, point: ExprId, dir: Di
 fn limits_finite_and_infinite() {
     let fx = Fx::new();
     let zero = fx.int(0);
-    let oo = fx.arena.const_in(b(), ConstId::Infinity);
-    let n_oo = fx.arena.const_in(b(), ConstId::NegInfinity);
+    let oo = fx.arena.const_in_region(b(), ConstId::Infinity);
+    let n_oo = fx.arena.const_in_region(b(), ConstId::NegInfinity);
 
     assert_limit(
         &fx,
@@ -682,7 +678,7 @@ fn limits_assumption_gated_gruntz() {
     let arena = Arena::new(4);
     let x = arena.symbol("x");
     let xe = arena.intern_sym(b(), x);
-    let oo = arena.const_in(b(), ConstId::Infinity);
+    let oo = arena.const_in_region(b(), ConstId::Infinity);
     let int = |v: i64| arena.int(b(), v);
     let mul = |f: &[ExprId]| arena.mul(b(), f);
     let exp = |a: ExprId| arena.fun(b(), FunKind::Exp, &[a]);
@@ -884,7 +880,7 @@ fn definite_integrals_and_pole_guard() {
     let zero = fx.int(0);
     let one = fx.int(1);
     let pi = fx.arena.pi();
-    let oo = fx.arena.const_in(b(), ConstId::Infinity);
+    let oo = fx.arena.const_in_region(b(), ConstId::Infinity);
 
     let q1 = definite_integrate(&fx.arena, fx.xpow(2), fx.x, zero, one);
     assert!(zero_expr(&fx.arena, fx.arena.sub(b(), q1, fx.num(1, 3))));
@@ -1094,7 +1090,7 @@ fn series_log_singularity_is_explicit() {
 fn limits_gruntz_exp_difference_and_symbolic_parameter() {
     let fx = Fx::new();
     let zero = fx.int(0);
-    let oo = fx.arena.const_in(b(), ConstId::Infinity);
+    let oo = fx.arena.const_in_region(b(), ConstId::Infinity);
 
     // exp(x + exp(-x)) - exp(x) = exp(x)(exp(exp(-x)) - 1) -> 1.
     let decaying = fx.exp(fx.mul(&[fx.int(-1), fx.xe]));
@@ -1138,7 +1134,7 @@ fn limits_symbolic_sign_stays_honest() {
     let arena = Arena::new(4);
     let x = arena.symbol("x");
     let xe = arena.intern_sym(b(), x);
-    let oo = arena.const_in(b(), ConstId::Infinity);
+    let oo = arena.const_in_region(b(), ConstId::Infinity);
     let int = |v: i64| arena.int(b(), v);
     let mul = |f: &[ExprId]| arena.mul(b(), f);
     let exp = |a: ExprId| arena.fun(b(), FunKind::Exp, &[a]);

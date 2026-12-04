@@ -1,4 +1,4 @@
-//! Phase 5B acceptance: irreducible factorization over `F_p`, `Z[x]` and
+//! irreducible factorization over `F_p`, `Z[x]` and
 //! `Z[x_1, ..., x_n]`.
 
 use zym_core::{Arena, BigArena, Coeff8, ExprId, Nmod, RegionKind};

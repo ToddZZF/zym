@@ -1,4 +1,4 @@
-//! Phase 6A syntax suite: precedence, exact numbers, LaTeX coverage, pretty
+//! precedence, exact numbers, LaTeX coverage, pretty
 //! output, 1000-expression bidirectional round-trips, deep-DAG safety, error
 //! spans and the zero-leak audit.
 
@@ -145,7 +145,7 @@ fn implicit_multiplication_forms() {
     let arena = Arena::new(4);
     let x = sym(&arena, "x");
     let two = arena.int(B, 2);
-    let pi = arena.const_in(B, ConstId::Pi);
+    let pi = arena.const_in_region(B, ConstId::Pi);
     let sin_x = arena.fun(B, FunKind::Sin, &[x]);
 
     assert_eq!(parse_ok(&arena, "2x"), arena.mul(B, &[two, x]));
@@ -311,7 +311,7 @@ fn latex_core_coverage() {
     );
     assert_eq!(latex_ok(&arena, r"\lim_{x \to 0^+} \sin x"), right);
 
-    let negative_infinity = arena.neg(B, arena.const_in(B, ConstId::Infinity));
+    let negative_infinity = arena.neg(B, arena.const_in_region(B, ConstId::Infinity));
     let at_neg_inf = arena.intern_ext(
         B,
         ExtNode::new(ExtKind::Limit, 0, 0, 0),
@@ -601,7 +601,7 @@ impl<'a> Gen<'a> {
                 self.rng.below(11) as i64 - 5,
                 self.rng.below(9) as i64 + 1,
             ),
-            2 => arena.const_in(
+            2 => arena.const_in_region(
                 B,
                 [
                     ConstId::Pi,
@@ -1053,7 +1053,7 @@ fn every_ext_kind_round_trips() {
         ConstId::Catalan,
         ConstId::GoldenRatio,
     ] {
-        nodes.push(arena.const_in(B, id));
+        nodes.push(arena.const_in_region(B, id));
     }
     // Float leaves, including exotic bit patterns.
     for value in [
@@ -1225,7 +1225,7 @@ fn reserved_names_escapes_and_toggles() {
 
     // `e`/`i` toggles: constants by default, symbols when disabled.
     let e_letter = sym(&arena, "e");
-    let e_const = arena.const_in(B, ConstId::E);
+    let e_const = arena.const_in_region(B, ConstId::E);
     assert_ne!(e_letter, e_const);
     let infix_default = format_infix(&arena, e_letter);
     assert_eq!(parse_infix(&arena, &infix_default).unwrap(), e_letter);
@@ -1290,7 +1290,7 @@ fn sqrt_and_half_power_are_distinct() {
         zym_syntax::format_infix_with_config(&arena, half, &cfg),
         "sqrt(x)"
     );
-    let exp_half = arena.pow(B, arena.const_in(B, ConstId::E), arena.rat(B, 1, 2));
+    let exp_half = arena.pow(B, arena.const_in_region(B, ConstId::E), arena.rat(B, 1, 2));
     let exp_x = arena.fun(B, FunKind::Exp, &[x]);
     assert_ne!(exp_half, exp_x);
     assert_eq!(format_infix(&arena, exp_x), "exp(x)");
@@ -1378,10 +1378,13 @@ fn latex_integral_and_greek_variants() {
         let delta = sym(&arena, "Delta");
         arena.add(B, &[gamma, delta])
     });
-    assert_eq!(latex_ok(&arena, r"\pi"), arena.const_in(B, ConstId::Pi));
+    assert_eq!(
+        latex_ok(&arena, r"\pi"),
+        arena.const_in_region(B, ConstId::Pi)
+    );
     assert_eq!(
         latex_ok(&arena, r"\infty"),
-        arena.const_in(B, ConstId::Infinity)
+        arena.const_in_region(B, ConstId::Infinity)
     );
 
     // Function aliases.
@@ -1405,7 +1408,7 @@ fn latex_integral_and_greek_variants() {
         arena.fun(
             B,
             FunKind::Cos,
-            &[arena.mul(B, &[arena.const_in(B, ConstId::Pi), x])]
+            &[arena.mul(B, &[arena.const_in_region(B, ConstId::Pi), x])]
         )
     );
     let two_x = arena.mul(B, &[arena.int(B, 2), x]);
@@ -1496,18 +1499,21 @@ fn config_and_operator_aliases() {
     assert_eq!(parse_ok(&arena, "2**10"), arena.int(B, 1024));
 
     // Constant aliases.
-    assert_eq!(parse_ok(&arena, "oo"), arena.const_in(B, ConstId::Infinity));
+    assert_eq!(
+        parse_ok(&arena, "oo"),
+        arena.const_in_region(B, ConstId::Infinity)
+    );
     assert_eq!(
         parse_ok(&arena, "inf"),
-        arena.const_in(B, ConstId::Infinity)
+        arena.const_in_region(B, ConstId::Infinity)
     );
     assert_eq!(
         parse_ok(&arena, "infinity"),
-        arena.const_in(B, ConstId::Infinity)
+        arena.const_in_region(B, ConstId::Infinity)
     );
     assert_eq!(
         parse_ok(&arena, "eulergamma"),
-        arena.const_in(B, ConstId::EulerGamma)
+        arena.const_in_region(B, ConstId::EulerGamma)
     );
 
     // Assignment-style single `=` is accepted as equality.
@@ -1521,7 +1527,7 @@ fn config_and_operator_aliases() {
     );
 
     // `\mathrm{e}`/`\mathrm{i}` follow the toggles.
-    let e_const = arena.const_in(B, ConstId::E);
+    let e_const = arena.const_in_region(B, ConstId::E);
     let mut cfg = LatexConfig::default();
     cfg.e_as_constant = false;
     let no_const = zym_syntax::parse_latex_with_config(&arena, r"\mathrm{e}", &cfg).unwrap();

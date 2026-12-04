@@ -1,4 +1,4 @@
-//! Batch primitives: parallel solving, skeleton-cached compilation and the
+//! Compiled batch primitives: parallel solving, skeleton-cached compilation and the
 //! multi-corner parameter grid.
 
 use zym_circuit::{
@@ -6,7 +6,7 @@ use zym_circuit::{
     sweep_param_grid_real, Netlist, NodeId, GND,
 };
 use zym_core::{Arena, ExprId, RegionKind, SymbolId};
-use zym_jit::{CompileOptions, FlatProgram};
+use zym_jit::{CompileConfig, FlatProgram};
 
 const B: RegionKind = RegionKind::Base;
 
@@ -94,7 +94,7 @@ fn compile_batch_reuses_skeleton_templates() {
     let arena = arena();
     let s = arena.symbol("s");
     let exprs = isomorphic_exprs(&arena, s, 1000);
-    let (programs, stats) = compile_batch(&arena, &exprs, &[s], &[], CompileOptions::default());
+    let (programs, stats) = compile_batch(&arena, &exprs, &[s], &[], CompileConfig::default());
     assert_eq!(programs.len(), 1000);
     assert!(
         stats.hit_rate() > 0.99,
@@ -138,7 +138,7 @@ fn compile_batch_with_symbolic_params_hits_cache() {
             arena.pow(B, denom, arena.int(B, -1))
         })
         .collect();
-    let (programs, stats) = compile_batch(&arena, &exprs, &[s], &[p], CompileOptions::default());
+    let (programs, stats) = compile_batch(&arena, &exprs, &[s], &[p], CompileConfig::default());
     assert!(programs.iter().all(|p| p.is_ok()));
     assert!(
         stats.hit_rate() > 0.99,

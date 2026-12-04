@@ -65,13 +65,14 @@ fn value_expr(arena: &Arena, value: ElemValue) -> Result<ExprId, CircuitError> {
         ElemValue::Sym(s) => Ok(arena.intern_sym(kind, s)),
         ElemValue::Rational(n, d) => Ok(arena.rat(kind, n, d)),
         ElemValue::Numeric(v) => {
-            let (n, d) = crate::netlist::rationalize_f64(v).ok_or(CircuitError::BadValue)?;
+            let (n, d) =
+                crate::netlist::rationalize_f64(v).ok_or(CircuitError::NonRationalValue)?;
             if n < i64::MIN as i128
                 || n > i64::MAX as i128
                 || d > i64::MAX as i128
                 || d < i64::MIN as i128
             {
-                return Err(CircuitError::BadValue);
+                return Err(CircuitError::NonRationalValue);
             }
             Ok(arena.rat(kind, n as i64, d as i64))
         }
@@ -360,7 +361,7 @@ pub fn stamp_symbolic(
 
 fn exact_coeff(value: ElemValue, big: &BigArena) -> Result<Coeff8, CircuitError> {
     let (n, d) = value.exact_ratio().ok_or(CircuitError::SymbolicValue)?;
-    Coeff8::from_rat_i128(n, d, big).ok_or(CircuitError::BadValue)
+    Coeff8::from_rat_i128(n, d, big).ok_or(CircuitError::NonRationalValue)
 }
 
 /// Scales an `SPoly` by an integer, producing an integer-coefficient result.
@@ -453,7 +454,9 @@ pub fn stamp_spoly(netlist: &Netlist, big: &BigArena) -> Result<MnaSystem, Circu
         match element {
             Element::Resistor { p, n: q, val } => {
                 let r = exact_coeff(*val, big)?;
-                let g = Coeff8::ONE.div(r, big).ok_or(CircuitError::BadValue)?;
+                let g = Coeff8::ONE
+                    .div(r, big)
+                    .ok_or(CircuitError::NonRationalValue)?;
                 acc.add_pair(*p, *q, g, zero);
             }
             Element::Conductance { p, n: q, val } => {

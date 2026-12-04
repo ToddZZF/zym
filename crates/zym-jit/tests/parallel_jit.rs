@@ -1,4 +1,4 @@
-//! Phase 6A.1: native `ExtKind::Parallel` lowering across every JIT backend.
+//! native `ExtKind::Parallel` lowering across every JIT backend.
 
 use zym_core::coeff::fp30::PRIME_469762049;
 use zym_core::{Arena, ExprId, RegionKind};
@@ -77,7 +77,7 @@ fn assert_rel(a: f64, b: f64, what: &str) {
 fn parallel_lower_is_compact_and_numerically_identical_on_real_batch() {
     let arena = Arena::new(4);
     let (inputs, parallel, rational) = rlc_network(&arena);
-    let opts = CompileOptions::default();
+    let opts = CompileConfig::default();
     let p_prog = Compiler::new(opts)
         .compile(&arena, &inputs, &[parallel])
         .unwrap();
@@ -115,7 +115,7 @@ fn parallel_lower_is_compact_and_numerically_identical_on_real_batch() {
 fn parallel_complex_bode_matches_rational_form() {
     let arena = Arena::new(4);
     let (inputs, parallel, rational) = rlc_network(&arena);
-    let opts = CompileOptions::default();
+    let opts = CompileConfig::default();
     let p_prog = Compiler::new(opts)
         .compile(&arena, &inputs, &[parallel])
         .unwrap();
@@ -162,7 +162,7 @@ fn parallel_complex_bode_matches_rational_form() {
 fn parallel_scalar_and_complex_interpreter_paths_agree() {
     let arena = Arena::new(4);
     let (inputs, parallel, rational) = rlc_network(&arena);
-    let opts = CompileOptions::default();
+    let opts = CompileConfig::default();
     let p_prog = Compiler::new(opts)
         .compile(&arena, &inputs, &[parallel])
         .unwrap();
@@ -205,7 +205,7 @@ fn parallel_scalar_and_complex_interpreter_paths_agree() {
 fn parallel_lowers_identically_under_fp30() {
     let arena = Arena::new(4);
     let (inputs, parallel, rational) = rlc_network(&arena);
-    let opts = CompileOptions::default().with_fp30(PRIME_469762049);
+    let opts = CompileConfig::default().with_fp30(PRIME_469762049);
     let p_prog = Compiler::new(opts)
         .compile(&arena, &inputs, &[parallel])
         .unwrap();
@@ -238,7 +238,7 @@ fn parallel_lowers_identically_under_fp30() {
 fn parallel_wgsl_emits_and_validates() {
     let arena = Arena::new(4);
     let (inputs, parallel, rational) = rlc_network(&arena);
-    let opts = CompileOptions::default();
+    let opts = CompileConfig::default();
     let p_prog = Compiler::new(opts)
         .compile(&arena, &inputs, &[parallel])
         .unwrap();

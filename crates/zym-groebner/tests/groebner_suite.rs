@@ -379,10 +379,10 @@ fn eval_q_at(p: &Poly<QField>, values: &[zym_core::BigVal]) -> zym_core::BigVal 
         let mut term = t.coeff.clone();
         for (j, &e) in t.exp.iter().enumerate() {
             for _ in 0..e {
-                term = term.mul_ref(&values[j]);
+                term = term.mul_borrowed(&values[j]);
             }
         }
-        acc = acc.add_ref(&term);
+        acc = acc.add_borrowed(&term);
     }
     acc
 }

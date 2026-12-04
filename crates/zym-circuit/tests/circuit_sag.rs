@@ -1,4 +1,4 @@
-//! Batch C3: SAG pruning + `fold_parallel` + Phase 7B JIT certification, and
+//! SAG pruning + `fold_parallel` + micro-JIT certification, and
 //! exact asymptotic dominant-term truncation.
 
 use std::collections::HashSet;
@@ -645,7 +645,7 @@ fn asymptotic_rlc_parasitic() {
 }
 
 // ----------------------------------------------------------------------
-// layout red lines (Batch C3 must not move the node sizes)
+// layout red lines (SAG must not move the node sizes)
 // ----------------------------------------------------------------------
 
 #[test]

@@ -994,7 +994,7 @@ impl CompiledProgram {
     /// Returns one array for a single-output programme, a tuple of arrays
     /// otherwise. Uses NumPy when importable and `array.array('d')` otherwise.
     #[pyo3(signature = (vars, params=None))]
-    fn eval(
+    fn eval_real(
         &self,
         py: Python<'_>,
         vars: Option<&Bound<'_, PyAny>>,
@@ -1030,7 +1030,7 @@ impl CompiledProgram {
 
     /// Pins a real `(vars, out)` pair for repeated parameter sweeps.
     #[pyo3(signature = (vars, out))]
-    fn bind_real(
+    fn create_real_session(
         &self,
         vars: Option<&Bound<'_, PyAny>>,
         out: &Bound<'_, PyAny>,
@@ -1045,7 +1045,7 @@ impl CompiledProgram {
 
     /// Pins a `complex128` `(vars, out)` pair for repeated parameter sweeps.
     #[pyo3(signature = (vars, out))]
-    fn bind_complex(
+    fn create_complex_session(
         &self,
         vars: Option<&Bound<'_, PyAny>>,
         out: &Bound<'_, PyAny>,
@@ -1060,7 +1060,7 @@ impl CompiledProgram {
 
     /// Pins a complex SoA quadruple for repeated parameter sweeps.
     #[pyo3(signature = (vars_re, vars_im, out_re, out_im))]
-    fn bind_complex_soa(
+    fn create_complex_soa_session(
         &self,
         vars_re: Option<&Bound<'_, PyAny>>,
         vars_im: Option<&Bound<'_, PyAny>>,
@@ -1074,49 +1074,6 @@ impl CompiledProgram {
             exporters,
             bound,
         ))
-    }
-
-    /// Canonical name for the real `float64` evaluation ([`Self::eval`]).
-    #[pyo3(signature = (vars, params=None))]
-    fn eval_real(
-        &self,
-        py: Python<'_>,
-        vars: Option<&Bound<'_, PyAny>>,
-        params: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Py<PyAny>> {
-        self.eval(py, vars, params)
-    }
-
-    /// Canonical name for [`Self::bind_real`].
-    #[pyo3(signature = (vars, out))]
-    fn create_real_session(
-        &self,
-        vars: Option<&Bound<'_, PyAny>>,
-        out: &Bound<'_, PyAny>,
-    ) -> PyResult<SweepSession> {
-        self.bind_real(vars, out)
-    }
-
-    /// Canonical name for [`Self::bind_complex`].
-    #[pyo3(signature = (vars, out))]
-    fn create_complex_session(
-        &self,
-        vars: Option<&Bound<'_, PyAny>>,
-        out: &Bound<'_, PyAny>,
-    ) -> PyResult<SweepSession> {
-        self.bind_complex(vars, out)
-    }
-
-    /// Canonical name for [`Self::bind_complex_soa`].
-    #[pyo3(signature = (vars_re, vars_im, out_re, out_im))]
-    fn create_complex_soa_session(
-        &self,
-        vars_re: Option<&Bound<'_, PyAny>>,
-        vars_im: Option<&Bound<'_, PyAny>>,
-        out_re: &Bound<'_, PyAny>,
-        out_im: &Bound<'_, PyAny>,
-    ) -> PyResult<SweepSession> {
-        self.bind_complex_soa(vars_re, vars_im, out_re, out_im)
     }
 }
 
@@ -1336,7 +1293,7 @@ impl SweepSession {
         };
         if params_im.is_some() && self.bound.kind != Kind::ComplexSoa {
             return Err(value(
-                "params_im is only meaningful for a bind_complex_soa() session",
+                "params_im is only meaningful for a create_complex_soa_session() session",
             ));
         }
         // A `Py_buffer` does not pin NumPy memory: `ndarray.resize(...,

@@ -97,7 +97,7 @@ fn dense_integer(poly: &MPoly, big: &BigArena) -> Result<Vec<Integer>, CircuitEr
         let coeff = poly
             .coeff_of(i)
             .to_integer(big)
-            .ok_or(CircuitError::BadValue)?;
+            .ok_or(CircuitError::NonRationalValue)?;
         out[vars[0] as usize] = coeff;
     }
     while out.len() > 1 && out.last() == Some(&Integer::from(0u32)) {

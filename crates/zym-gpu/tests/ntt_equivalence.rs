@@ -1,7 +1,7 @@
 //! Bit-exact batched NTT equivalence: GPU pipeline (or CPU emulation) against
 //! the CPU reference in `zym_poly::fft::ntt30`.
 
-use zym_gpu::{batch_ntt, batch_ntt_four_step_gpu, batch_ntt_gpu, GpuContext, NttDirection};
+use zym_gpu::{ntt_batch, ntt_batch_gpu, ntt_four_step_batch_gpu, GpuContext, NttDirection};
 use zym_poly::fft::ntt30::ntt_batch_forward;
 use zym_poly::fft::primes::NttPrime30;
 
@@ -38,16 +38,16 @@ fn batched_ntt_is_bit_exact_with_cpu_reference() {
 
             let mut gpu = input.clone();
             if ctx.is_gpu() {
-                batch_ntt_gpu(&ctx, prime, m, n, NttDirection::Forward, &mut gpu).unwrap();
+                ntt_batch_gpu(&ctx, prime, m, n, NttDirection::Forward, &mut gpu).unwrap();
             } else {
-                batch_ntt(&ctx, prime, m, n, NttDirection::Forward, &mut gpu).unwrap();
+                ntt_batch(&ctx, prime, m, n, NttDirection::Forward, &mut gpu).unwrap();
             }
             assert_eq!(gpu, reference, "forward m={m} n={n}");
 
             if ctx.is_gpu() {
-                batch_ntt_gpu(&ctx, prime, m, n, NttDirection::Inverse, &mut gpu).unwrap();
+                ntt_batch_gpu(&ctx, prime, m, n, NttDirection::Inverse, &mut gpu).unwrap();
             } else {
-                batch_ntt(&ctx, prime, m, n, NttDirection::Inverse, &mut gpu).unwrap();
+                ntt_batch(&ctx, prime, m, n, NttDirection::Inverse, &mut gpu).unwrap();
             }
             assert_eq!(gpu, input, "inverse m={m} n={n}");
         }
@@ -66,9 +66,9 @@ fn cpu_emulated_ntt_is_bit_exact() {
         let mut reference = input.clone();
         ntt_batch_forward(&mut reference, m, n, prime);
         let mut cpu = input.clone();
-        batch_ntt(&ctx, prime, m, n, NttDirection::Forward, &mut cpu).unwrap();
+        ntt_batch(&ctx, prime, m, n, NttDirection::Forward, &mut cpu).unwrap();
         assert_eq!(cpu, reference, "CPU emulated forward m={m} n={n}");
-        batch_ntt(&ctx, prime, m, n, NttDirection::Inverse, &mut cpu).unwrap();
+        ntt_batch(&ctx, prime, m, n, NttDirection::Inverse, &mut cpu).unwrap();
         assert_eq!(cpu, input, "CPU emulated inverse m={m} n={n}");
     }
 }
@@ -103,9 +103,9 @@ fn fourier_ntt30_reference_matches_gpu_arithmetic() {
 
         let mut gpu_forward = input.clone();
         if ctx.is_gpu() {
-            batch_ntt_gpu(&ctx, prime, m, n, NttDirection::Forward, &mut gpu_forward).unwrap();
+            ntt_batch_gpu(&ctx, prime, m, n, NttDirection::Forward, &mut gpu_forward).unwrap();
         } else {
-            batch_ntt(&ctx, prime, m, n, NttDirection::Forward, &mut gpu_forward).unwrap();
+            ntt_batch(&ctx, prime, m, n, NttDirection::Forward, &mut gpu_forward).unwrap();
         }
         let mut cpu_fourier = input.clone();
         ntt_batch_forward_fourier(&mut cpu_fourier, m, n, prime);
@@ -116,9 +116,9 @@ fn fourier_ntt30_reference_matches_gpu_arithmetic() {
 
         let mut gpu_inverse = input.clone();
         if ctx.is_gpu() {
-            batch_ntt_gpu(&ctx, prime, m, n, NttDirection::Inverse, &mut gpu_inverse).unwrap();
+            ntt_batch_gpu(&ctx, prime, m, n, NttDirection::Inverse, &mut gpu_inverse).unwrap();
         } else {
-            batch_ntt(&ctx, prime, m, n, NttDirection::Inverse, &mut gpu_inverse).unwrap();
+            ntt_batch(&ctx, prime, m, n, NttDirection::Inverse, &mut gpu_inverse).unwrap();
         }
         let mut cpu_inverse = input.clone();
         for row in cpu_inverse.chunks_mut(n) {
@@ -148,17 +148,17 @@ fn four_step_ntt_is_bit_exact_with_cpu_reference() {
 
         if ctx.is_gpu() {
             let mut fwd = input.clone();
-            batch_ntt_four_step_gpu(&ctx, prime, m, n, NttDirection::Forward, &mut fwd)
+            ntt_four_step_batch_gpu(&ctx, prime, m, n, NttDirection::Forward, &mut fwd)
                 .expect("four-step forward");
             assert_eq!(fwd, reference, "four-step forward m={m} n={n}");
 
             let mut back = fwd.clone();
-            batch_ntt_four_step_gpu(&ctx, prime, m, n, NttDirection::Inverse, &mut back)
+            ntt_four_step_batch_gpu(&ctx, prime, m, n, NttDirection::Inverse, &mut back)
                 .expect("four-step inverse");
             assert_eq!(back, input, "four-step inverse m={m} n={n}");
 
             let mut dit = input.clone();
-            batch_ntt_gpu(&ctx, prime, m, n, NttDirection::Forward, &mut dit).unwrap();
+            ntt_batch_gpu(&ctx, prime, m, n, NttDirection::Forward, &mut dit).unwrap();
             assert_eq!(fwd, dit, "four-step vs DIT m={m} n={n}");
         }
     }

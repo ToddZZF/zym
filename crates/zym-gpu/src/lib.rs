@@ -6,26 +6,19 @@
 //! environments without a Vulkan/DX12/Metal driver.
 
 #[cfg(not(target_arch = "wasm32"))]
-pub mod batch_ntt;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod buffer_pool;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod context;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod mat_mod;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod ntt_batch;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod poly_mul;
 pub mod simd_lu;
 
 use std::fmt;
 
-#[cfg(not(target_arch = "wasm32"))]
-pub use batch_ntt::{
-    batch_convolution, batch_convolution_cpu, batch_convolution_gpu, batch_ntt, batch_ntt_gpu,
-    cpu_batch_ntt, transpose_16x16, NttDirection, STOCKHAM_NTT_SRC,
-};
-#[cfg(not(target_arch = "wasm32"))]
-pub use batch_ntt::{batch_ntt_four_step_gpu, staging_floor};
 #[cfg(not(target_arch = "wasm32"))]
 pub use buffer_pool::{
     BufferPool, CpuBufferPool, CpuPooledBuffer, DeviceBufferPool, GpuPooledBuffer,
@@ -34,12 +27,18 @@ pub use buffer_pool::{
 pub use context::{AdapterSummary, Backend, GpuContext};
 #[cfg(not(target_arch = "wasm32"))]
 pub use mat_mod::{
-    batched_lu, batched_lu_cpu, batched_lu_gpu, batched_matmul, batched_matmul_cpu,
-    batched_matmul_gpu,
+    lu_batch, lu_batch_cpu, lu_batch_gpu, matmul_batch, matmul_batch_cpu, matmul_batch_gpu,
 };
 #[cfg(not(target_arch = "wasm32"))]
+pub use ntt_batch::{
+    convolution_batch, convolution_batch_cpu, convolution_batch_gpu, cpu_ntt_batch, ntt_batch,
+    ntt_batch_gpu, transpose_16x16, NttDirection, STOCKHAM_NTT_SRC,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use ntt_batch::{ntt_four_step_batch_gpu, staging_floor};
+#[cfg(not(target_arch = "wasm32"))]
 pub use poly_mul::{sparse_mul, sparse_mul_cpu, sparse_mul_gpu};
-pub use simd_lu::batched_lu_cpu_simd;
+pub use simd_lu::lu_batch_cpu_simd;
 
 pub const FP30_ARITH_WGSL: &str = include_str!("../shaders/fp30_arith.wgsl");
 pub const POLY_MUL_WGSL: &str = concat!(

@@ -253,8 +253,8 @@ class Context(ContextManager["Context"]):
     def assuming(self, **assumptions: bool) -> ContextManager[None]: ...
     def stats(self) -> dict[str, int]: ...
 
-class Assuming(ContextManager["Assuming"]):
-    def __enter__(self) -> Assuming: ...
+class AssumptionGuard(ContextManager["AssumptionGuard"]):
+    def __enter__(self) -> AssumptionGuard: ...
     def __exit__(self, *exc: Any) -> bool: ...
 
 class CompiledProgram:
@@ -295,7 +295,7 @@ class CompiledProgram:
         params_im: Optional[Sequence[float]] = ...,
     ) -> None: ...
     # --- allocating ----------------------------------------------------
-    def eval(
+    def eval_real(
         self,
         vars: Optional[Sequence[npt.NDArray[np.float64]]],
         params: Optional[Sequence[float]] = ...,
@@ -308,16 +308,6 @@ class CompiledProgram:
         npt.NDArray[np.complex128], Tuple[npt.NDArray[np.complex128], ...]
     ]: ...
     # --- pinned sweeps -------------------------------------------------
-    def bind_real(
-        self,
-        vars: Optional[Sequence[npt.NDArray[np.float64]]],
-        out: npt.NDArray[np.float64],
-    ) -> SweepSession: ...
-    def bind_complex(
-        self,
-        vars: Optional[Sequence[npt.NDArray[np.complex128]]],
-        out: npt.NDArray[np.complex128],
-    ) -> SweepSession: ...
     def sweep_param_grid_into(
         self,
         vars_re: Any,
@@ -327,19 +317,6 @@ class CompiledProgram:
         param_grid: Any,
         n_corners: int,
     ) -> None: ...
-    def bind_complex_soa(
-        self,
-        vars_re: Optional[Sequence[npt.NDArray[np.float64]]],
-        vars_im: Optional[Sequence[npt.NDArray[np.float64]]],
-        out_re: npt.NDArray[np.float64],
-        out_im: npt.NDArray[np.float64],
-    ) -> SweepSession: ...
-    # --- canonical cross-language names --------------------------------
-    def eval_real(
-        self,
-        vars: Optional[Sequence[npt.NDArray[np.float64]]],
-        params: Optional[Sequence[float]] = ...,
-    ) -> Union[npt.NDArray[np.float64], Tuple[npt.NDArray[np.float64], ...]]: ...
     def create_real_session(
         self,
         vars: Optional[Sequence[npt.NDArray[np.float64]]],
@@ -786,7 +763,7 @@ class NonlinearNetlist:
         damping: float = ...,
         phase: float = ...,
     ) -> int: ...
-    def compile_dc_plan(self) -> DcPlan: ...
+    def compile_dc_plan(self) -> NonlinearDcPlan: ...
     def compile_transient_plan(
         self,
         method: str = ...,
@@ -804,10 +781,10 @@ class NonlinearNetlist:
         h_min: float = ...,
         h_max: float = ...,
         max_steps: int = ...,
-    ) -> TransientPlan: ...
+    ) -> NonlinearTransientPlan: ...
 
 
-class DcPlan:
+class NonlinearDcPlan:
     """Compiled nonlinear DC / PVT Newton plan."""
 
     @property
@@ -852,7 +829,7 @@ class DcPlan:
     ) -> SparseAcPlan: ...
 
 
-class TransientPlan:
+class NonlinearTransientPlan:
     """Compiled nonlinear transient (BDF-1 / Trapezoidal / BDF-2) plan."""
 
     @property
@@ -910,9 +887,3 @@ class TransientPlan:
         mode: str = ...,
     ) -> dict: ...
 
-
-# Canonical cross-language names. These are the same runtime classes, exported
-# under the names used by the Rust API and the Wasm bindings.
-NonlinearDcPlan = DcPlan
-NonlinearTransientPlan = TransientPlan
-AssumptionGuard = Assuming

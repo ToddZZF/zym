@@ -1,4 +1,4 @@
-//! P0-15 regression: the NTT power-of-two contract is release-enforced.
+//! Regression: the NTT power-of-two contract is release-enforced.
 //!
 //! `ntt_forward`/`ntt_inverse` used to rely on `debug_assert!`, so a release
 //! build accepted `n = 6` and `avx2::transform` stored past the slice. The

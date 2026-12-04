@@ -107,7 +107,7 @@ fn mna_retries_after_frequency_point_zero_pivot() {
     assert!(report.fft_len >= 4);
 }
 
-/// A determinant that is identically zero can never verify. Batch C1 upgrades
+/// A determinant that is identically zero can never verify. The guarded path upgrades
 /// the diagnosis from the generic `VerificationFailed` to the precise
 /// `StructurallySingular`: every prime (and every frequency shift) hits a zero
 /// pivot, so no exact ratio exists.

@@ -1,8 +1,8 @@
 //! Cross-tier parity and element-coverage suite.
 
 use zym_circuit::{
-    compile_transfer_with_sensitivities, solve_semi_symbolic, AcPlanOptions, Netlist, NodeId,
-    SparseAcPlan, SymbolicSolveOptions, GND,
+    compile_transfer_with_sensitivities, solve_semi_symbolic, AcPlanConfig, Netlist, NodeId,
+    SparseAcPlan, SymbolicSolveConfig, GND,
 };
 use zym_core::{Arena, ExprId, RegionKind, SymbolId};
 use zym_jit::interp::Complex64;
@@ -46,7 +46,7 @@ fn tier1_eval(arena: &Arena, net: &Netlist, out: NodeId, s: SymbolId, omega: f64
         GND,
         s,
         &[],
-        SymbolicSolveOptions::default(),
+        SymbolicSolveConfig::default(),
     )
     .expect("tier1 compile");
     let mut out_buf = [[0.0, 0.0]];
@@ -67,7 +67,7 @@ fn tier2_eval(net: &Netlist, arena: &Arena, out: NodeId, omega: f64) -> Complex6
 }
 
 fn tier3_plan(net: &Netlist, out: NodeId) -> SparseAcPlan {
-    SparseAcPlan::compile(net, AcPlanOptions::new(out, GND)).expect("tier3 plan")
+    SparseAcPlan::compile(net, AcPlanConfig::new(out, GND)).expect("tier3 plan")
 }
 
 fn assert_tiers_match(arena: &Arena, net: &Netlist, out: NodeId, s: SymbolId, omegas: &[f64]) {
@@ -188,7 +188,7 @@ fn inverting_opamp_gain() {
         GND,
         s,
         ExprId::ONE,
-        SymbolicSolveOptions::default(),
+        SymbolicSolveConfig::default(),
     )
     .unwrap();
     let residual = arena.add(B, &[transfer.expr, arena.int(B, 10)]);
@@ -267,7 +267,7 @@ fn positive_feedback_guard_condition() {
         GND,
         s,
         ExprId::ONE,
-        SymbolicSolveOptions::default(),
+        SymbolicSolveConfig::default(),
     )
     .unwrap();
     // H = -gm*R_L / (1 - gm*R_L); the guard is 1 - gm*R_L up to sign.
@@ -278,7 +278,7 @@ fn positive_feedback_guard_condition() {
         &arena,
         &net,
         s,
-        SymbolicSolveOptions::default(),
+        SymbolicSolveConfig::default(),
         zym_linalg::BranchConfig::default(),
     )
     .unwrap();
@@ -371,7 +371,7 @@ fn fused_sensitivity_compilation() {
         GND,
         s,
         &[r, c],
-        SymbolicSolveOptions::default(),
+        SymbolicSolveConfig::default(),
     )
     .unwrap();
     assert_eq!(compiled.n_params, 2);
@@ -426,7 +426,7 @@ fn differential_output_all_tiers() {
     net.add_resistor(a, b, (2000, 1));
     net.add_resistor(b, GND, (3000, 1));
     let s = arena.symbol("s");
-    let plan = SparseAcPlan::compile(&net, AcPlanOptions::new(a, b)).unwrap();
+    let plan = SparseAcPlan::compile(&net, AcPlanConfig::new(a, b)).unwrap();
     let transfer = zym_circuit::transfer_function(
         &arena,
         &net,
@@ -434,7 +434,7 @@ fn differential_output_all_tiers() {
         b,
         s,
         ExprId::ONE,
-        SymbolicSolveOptions::default(),
+        SymbolicSolveConfig::default(),
     )
     .unwrap();
     let direct = zym_circuit::solve_semi_symbolic(&arena, &net, a, b).unwrap();

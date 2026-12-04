@@ -58,9 +58,6 @@ mod x86_helpers;
 #[cfg(feature = "gpu")]
 pub mod gpu_eval;
 
-#[cfg(feature = "cranelift")]
-pub mod cranelift_backend;
-
 pub use bridge::{
     compile_mna_transfer, compile_rational_poly, eval_bode_sweep, MnaTransfer, MnaTransferFunction,
 };
@@ -73,7 +70,7 @@ pub use interp::{
     Complex64,
 };
 pub use ir::{
-    coeff_to_f64, coeff_to_fp30, compile, compile_multi, CompileOptions, Compiler, FlatProgram,
+    coeff_to_f64, coeff_to_fp30, compile, compile_multi, CompileConfig, Compiler, FlatProgram,
     Instr8, Opcode,
 };
 pub use simd_eval::{
@@ -113,7 +110,7 @@ pub use bridge::compile_linalg_transfer;
 /// (relations, sets, inert calculus nodes, ...) are reported as
 /// [`JitError::UnsupportedOp`] rather than silently numbered.
 pub fn eval_f64(arena: &Arena, expr: ExprId) -> Result<f64, JitError> {
-    let program = ir::compile(arena, &[], &[expr], CompileOptions::default())?;
+    let program = ir::compile(arena, &[], &[expr], CompileConfig::default())?;
     let mut out = [0.0f64];
     let mut scratch = vec![0.0f64; program.scratch_len()];
     interp::eval_scalar(&program, &[], &mut out, &mut scratch)?;
@@ -552,22 +549,18 @@ impl FlatProgram {
 #[derive(Clone, Debug)]
 pub struct CompiledProgram {
     program: FlatProgram,
-    options: CompileOptions,
+    options: CompileConfig,
     /// Skeleton-cache identity when this expression came from a cache hit or
     /// miss; `None` for a plain compile.
     skeleton_key: Option<u64>,
 }
-
-/// Deprecated name for the compiled numeric programme.
-#[deprecated(note = "use CompiledProgram")]
-pub type CompiledExpr = CompiledProgram;
 
 impl CompiledProgram {
     pub fn compile(
         arena: &Arena,
         inputs: &[ExprId],
         outputs: &[ExprId],
-        opts: CompileOptions,
+        opts: CompileConfig,
     ) -> Result<Self, JitError> {
         let program = compile(arena, inputs, outputs, opts)?;
         Ok(Self {
@@ -580,7 +573,7 @@ impl CompiledProgram {
     pub fn from_program(program: FlatProgram) -> Self {
         Self {
             program,
-            options: CompileOptions::default(),
+            options: CompileConfig::default(),
             skeleton_key: None,
         }
     }
@@ -588,7 +581,7 @@ impl CompiledProgram {
     /// Builds a compiled expression from an already-lowered program while
     /// preserving the options it was compiled with (used by the skeleton
     /// cache).
-    pub fn from_program_with_options(program: FlatProgram, options: CompileOptions) -> Self {
+    pub fn from_program_with_options(program: FlatProgram, options: CompileConfig) -> Self {
         Self {
             program,
             options,
@@ -610,7 +603,7 @@ impl CompiledProgram {
         &self.program
     }
 
-    pub fn options(&self) -> CompileOptions {
+    pub fn options(&self) -> CompileConfig {
         self.options
     }
 

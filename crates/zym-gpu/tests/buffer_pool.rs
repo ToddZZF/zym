@@ -5,7 +5,7 @@
 //! buffers.
 
 use zym_gpu::buffer_pool::CpuPooledBuffer;
-use zym_gpu::{batch_convolution, GpuContext};
+use zym_gpu::{convolution_batch, GpuContext};
 use zym_poly::fft::primes::NttPrime30;
 
 #[test]
@@ -23,7 +23,7 @@ fn buffer_pool_allocates_nothing_after_warmup() {
             a[0] = 1;
             b.fill(0);
             b[0] = 2;
-            let out = batch_convolution(&ctx, prime, 1, n, &a, &b).unwrap();
+            let out = convolution_batch(&ctx, prime, 1, n, &a, &b).unwrap();
             assert_eq!(out[0], 2, "convolution result at iteration {iteration}");
             assert!(out[1..].iter().all(|&x| x == 0));
             if iteration == 0 {

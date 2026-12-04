@@ -36,7 +36,7 @@ def test_real_batch_matches_numpy():
     assert np.max(np.abs(outs[0] - ref0) / np.maximum(np.abs(ref0), 1e-300)) < 1e-13
     assert np.max(np.abs(outs[1] - ref1) / np.maximum(np.abs(ref1), 1e-300)) < 1e-13
     # Allocating wrapper agrees with the zero-copy path.
-    alloc = prog.eval([xs], params=params)
+    alloc = prog.eval_real([xs], params=params)
     for k in range(3):
         assert np.array_equal(alloc[k], outs[k])
 
@@ -100,7 +100,7 @@ def test_reports_bode_and_batch_timings(capsys):
 
     t_fresh = best(lambda: prog.eval_complex_into([s], out, params=params))
     t_alloc = best(lambda: prog.eval_complex([s], params=params), iters=3)
-    with prog.bind_complex([s], out) as sess:
+    with prog.create_complex_session([s], out) as sess:
         t_bind = best(lambda: sess.run_params(params))
 
     # NumPy baseline: the same closed-form sweep.

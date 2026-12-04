@@ -1,4 +1,4 @@
-//! Phase 5B acceptance: `factor_expr`, `collect`, `together`, `apart`, and the
+//! `factor_expr`, `collect`, `together`, `apart`, and the
 //! upgraded solvers.
 
 use zym_core::{Arena, ExprId, RegionKind, SymbolId};
@@ -182,7 +182,7 @@ fn together_and_apart_roundtrip() {
 
 fn eval_complex_root(arena: &Arena, expr: ExprId) -> Option<[f64; 2]> {
     let program =
-        zym_jit::ir::compile(arena, &[], &[expr], zym_jit::ir::CompileOptions::default()).ok()?;
+        zym_jit::ir::compile(arena, &[], &[expr], zym_jit::ir::CompileConfig::default()).ok()?;
     let mut out = [[0.0f64, 0.0f64]];
     let mut scratch = vec![[0.0f64, 0.0f64]; program.scratch_len()];
     zym_jit::interp::eval_complex(&program, &[], &mut out, &mut scratch).ok()?;
@@ -196,7 +196,7 @@ fn poly_value(arena: &Arena, p: ExprId, var: SymbolId, z: [f64; 2]) -> f64 {
         arena,
         &[var_expr],
         &[p],
-        zym_jit::ir::CompileOptions::default(),
+        zym_jit::ir::CompileConfig::default(),
     )
     .expect("compile polynomial");
     let mut out = [[0.0f64, 0.0f64]];

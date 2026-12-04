@@ -154,23 +154,25 @@ wasm-bindgen --target nodejs --out-dir crates/zym-wasm/pkg \
 node crates/zym-wasm/tests/node_suite.mjs   # 150 checks + 基准
 
 # 5. 热路径零分配红线校验（发生非零分配会 panic）
-cargo bench --bench p0_arena_intern
+cargo bench --bench arena_intern
 ```
 
 ### 微基准与跨库对拍
 
 ```bash
-# 各阶段微基准
-cargo bench --bench p1_mpoly_mul
-cargo bench --bench p2_gpu_ntt_radix
-cargo bench --bench p3_modular_gcd_linalg
-cargo bench --bench p4_jit_eval
-cargo bench --bench p4_rules_simplify
-cargo bench --bench p5_circuit_mna
-cargo bench --bench p5c_calculus
-cargo bench --bench p5d_groebner_linalg
-cargo bench --bench p6_syntax
-cargo bench --bench p6_circuit_simp
+# 各领域微基准（`cargo bench` 不带参数可全跑；详见 benchmarks/README.md）
+cargo bench --bench mpoly_mul
+cargo bench --bench gpu_ntt_radix
+cargo bench --bench modular_gcd_linalg
+cargo bench --bench jit_eval
+cargo bench --bench rules_simplify
+cargo bench --bench circuit_mna
+cargo bench --bench calculus
+cargo bench --bench groebner_linalg
+cargo bench --bench syntax
+cargo bench --bench circuit_simp
+cargo bench --bench nonlinear_dc
+cargo bench --bench nonlinear_transient
 
 # 单项快速运行 cross_bench（示例）
 cargo run --release --example cross_bench -- --only-case calc_series,groebner_fp
@@ -237,13 +239,13 @@ zym/
 │   ├── zym/                   # 统一 Rust 门面（examples/circuit_bode.rs、tests/facade_suite.rs）
 │   ├── zym-py/                # PyO3 Python 绑定（maturin）
 │   └── zym-wasm/              # wasm-bindgen WebAssembly 绑定（Float64Array / WebGPU）
-├── benches/                   # P0–P5D 阶段微基准
+├── benches/                   # Criterion 微基准（按领域命名，登记于根 Cargo.toml）
 ├── examples/                  # 可运行示例
 │   ├── cross_bench.rs         # 统一跨库对拍入口（Rust）
 │   └── python/                # uv 项目：`uv sync` 自动构建 zym 并安装 numpy/sympy
 │       ├── zym_python_demo.py # `import zym` 端到端示例：符号/电路/零拷贝求值/参数扫描
 │       └── zym_vs_sympy_demo.py # `sympy_compat` 与 SymPy 同进程并排对比：输出/等价性/耗时
-├── benchmarks/compare/        # 跨库 harness、校验脚本、门禁与历史结果
+├── benchmarks/                # 跨库 harness / 脚本 / 历史结果（详见 benchmarks/README.md）
 └── docs/
     ├── design.md
     ├── research/              # 8 份竞品源码调研报告

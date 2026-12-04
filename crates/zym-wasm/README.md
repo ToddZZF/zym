@@ -34,13 +34,15 @@ existing `./build-pkg.sh /tmp/out` invocations keep working.
 | `simplify*` / `expand` / `cancel` / `together` / `factor` / `apart` | ✓ | ✓ |
 | `diff` (derivatives live in `zym-rules`) | ✓ | ✓ |
 | `solve`, `parallel` / `foldParallel` | ✓ | ✓ |
+| `ZymNetlist.solveSymbolic` / `solveSymbolicGuarded` | ✓ | ✓ |
+| `ZymContext.solveParametric` / `solveParametricGuarded` / `compileBatch` | ✓ | ✓ |
 | `ZymMatrix` (`det`, `solve`, `rref`, `inv`, `charpoly`) + `ZymIntMatrix` | ✓ | ✓ |
 | `bigFloat` / `evalfMp` (incl. `RootOf`) / `asRealImag` / `re` / `im` / `conjugate` | ✓ | ✓ |
 | `ratNormal` / `cancelWithStatus` / `cancelExact` / `asNumerDenomFlat` | ✓ | ✓ |
 | `rootOf` / `rootOfParts` / `rootApprox` / `polyCoeffs` / `factorList` | ✓ | ✓ |
 | `rootsWithMultiplicity` / `xreplace` / `isZeroSymbolic` / `asRational` | ✓ | ✓ |
 | `freshSymbol` / `toInfixCompact` | ✓ | ✓ |
-| `compile` / `ZymProgram` / `ZymSweepSession` / Micro-JIT / `emitWgsl` | ✓ | ✓ |
+| `compile` / `ZymCompiledProgram` / `ZymSweepSession` / Micro-JIT / `emitWgsl` | ✓ | ✓ |
 | `groebner`, `solveSystem` | ✓ | **absent** |
 | `series`, `limit`, `integrate`, `summation` | ✓ | **absent** |
 | `seriesTerms` | ✓ | **absent** |
@@ -51,24 +53,27 @@ The gated symbols are not stubbed: they do not exist in the JS class or the
 
 ## Rust ↔ Python ↔ JavaScript naming
 
-The Wasm classes keep their historical `Zym*` names (renaming them would break
-every existing JS caller). The canonical Rust names are available unchanged at
-the Rust layer, and Python exports non-breaking aliases:
+Every Wasm class is `Zym` + the exact Rust canonical name, so the three
+languages line up 1:1 with no aliases in either direction:
 
 | concept | Rust (`zym`) | Python | Wasm / JS |
 |---|---|---|---|
-| compiled programme | `CompiledProgram` (`zym_jit::CompiledProgram`) | `CompiledProgram` | `ZymProgram` |
-| sparse AC plan | `SparseAcPlan` | `SparseAcPlan` | `ZymAcPlan` |
-| nonlinear DC plan | `NonlinearDcPlan` | `DcPlan` / `NonlinearDcPlan` | `ZymDcPlan` |
-| nonlinear transient plan | `NonlinearTransientPlan` | `TransientPlan` / `NonlinearTransientPlan` | `ZymTransientPlan` |
+| compiled programme | `CompiledProgram` (`zym_jit::CompiledProgram`) | `CompiledProgram` | `ZymCompiledProgram` |
+| sparse AC plan | `SparseAcPlan` | `SparseAcPlan` | `ZymSparseAcPlan` |
+| nonlinear DC plan | `NonlinearDcPlan` | `NonlinearDcPlan` | `ZymNonlinearDcPlan` |
+| nonlinear transient plan | `NonlinearTransientPlan` | `NonlinearTransientPlan` | `ZymNonlinearTransientPlan` |
 | pinned sweep session | `RealSweepSession` / `ComplexSweepSession` / `ComplexSoaSweepSession` | `SweepSession` | `ZymSweepSession` |
-| assumption scope | `AssumptionGuard` / `Context::with_assumptions` | `Assuming` / `AssumptionGuard` | `assumePositive` / `assumeReal` / `clearAssumptions` |
+| assumption scope | `AssumptionGuard` / `Context::with_assumptions` | `AssumptionGuard` | `assumePositive` / `assumeReal` / `clearAssumptions` |
 
-Within `ZymIntMatrix` the canonical JS exports are `camelCase`
-(`getText`, `detText`, `hnfParts`, `snfParts`, `lllParts`); the five historical
-`snake_case` exports remain as forwarding shims for one release. `ZymNetlist`
-also exposes `addCccs` / `addCcvs` alongside the Rust `add_cccs` / `add_ccvs`
-and Python methods.
+Within `ZymIntMatrix` the JS exports are pure `camelCase` (`getText`,
+`detText`, `hnfParts`, `snfParts`, `lllParts`) with no `snake_case` shims.
+`ZymNetlist` also exposes `addCccs` / `addCcvs` alongside the Rust
+`add_cccs` / `add_ccvs` and Python methods.
+
+The cross-language entry points cover the whole symbolic surface in both the
+`full` and `circuit-lite` bundles: `ZymNetlist.solveSymbolic`, `ZymNetlist.
+solveSymbolicGuarded`, `ZymContext.solveParametric` / `solveParametricGuarded`
+and `ZymContext.compileBatch` never touch `zym-groebner` or `zym-calculus`.
 
 ## Build pipeline
 
@@ -147,14 +152,23 @@ real rational sweeps on both artifacts.
 ## Tests
 
 ```bash
-# full builds
-ZYM_PKG=crates/zym-wasm/pkg node crates/zym-wasm/tests/node_suite.mjs         # 163/163
-ZYM_PKG=crates/zym-wasm/pkg node crates/zym-wasm/tests/w1_optimizations.mjs   # 22/22
-ZYM_PKG=crates/zym-wasm/pkg node crates/zym-wasm/tests/w2_micro_jit.mjs       # 212/212
-ZYM_PKG=crates/zym-wasm/pkg node crates/zym-wasm/tests/n1_naming.mjs          # 12/12
+# run every suite against either bundle
+for t in tests/*.mjs; do
+  ZYM_PKG=crates/zym-wasm/pkg node "$t"
+  ZYM_PKG=crates/zym-wasm/pkg-lite node "$t"
+done
 
-# circuit-lite builds
-ZYM_PKG=crates/zym-wasm/pkg-lite node crates/zym-wasm/tests/w3_circuit_lite.mjs
-ZYM_PKG=crates/zym-wasm/pkg-lite-simd node crates/zym-wasm/tests/w3_circuit_lite.mjs
-ZYM_PKG=crates/zym-wasm/pkg-lite node crates/zym-wasm/tests/n1_naming.mjs
+# the suites, by domain
+node crates/zym-wasm/tests/node_suite.mjs        # shared expression core
+node crates/zym-wasm/tests/wasm_api.mjs          # exported surface
+node crates/zym-wasm/tests/guarded.mjs           # guarded solves
+node crates/zym-wasm/tests/circuit.mjs           # netlist + sparse AC
+node crates/zym-wasm/tests/sag.mjs               # SAG / asymptotic
+node crates/zym-wasm/tests/adjoint.mjs           # adjoint sensitivities
+node crates/zym-wasm/tests/nonlinear_dc.mjs      # nonlinear DC
+node crates/zym-wasm/tests/transient.mjs         # nonlinear transient
+node crates/zym-wasm/tests/optimizations.mjs     # zero-copy layouts
+node crates/zym-wasm/tests/micro_jit.mjs         # Micro-JIT kernels
+node crates/zym-wasm/tests/circuit_lite.mjs      # circuit-lite gating
+node crates/zym-wasm/tests/api_parity.mjs        # 3-way naming parity
 ```

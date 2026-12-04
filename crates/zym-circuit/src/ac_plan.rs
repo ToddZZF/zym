@@ -28,7 +28,7 @@ pub use crate::ac_simd::ElemDerivStamp;
 
 /// Options for compiling an AC plan.
 #[derive(Clone, Copy, Debug)]
-pub struct AcPlanOptions {
+pub struct AcPlanConfig {
     pub out_p: NodeId,
     pub out_n: NodeId,
     /// Element index used as the unit excitation. `None` selects the first
@@ -38,7 +38,7 @@ pub struct AcPlanOptions {
     pub gmin: f64,
 }
 
-impl AcPlanOptions {
+impl AcPlanConfig {
     pub fn new(out_p: NodeId, out_n: NodeId) -> Self {
         Self {
             out_p,
@@ -49,13 +49,9 @@ impl AcPlanOptions {
     }
 }
 
-/// Deprecated name for the unified [`SimdMode`] backend selection.
-#[deprecated(note = "use SimdMode")]
-pub type AcSimdMode = SimdMode;
-
 /// Reads the `ZYM_AC_SIMD` diagnostic override.
 fn ac_simd_env() -> SimdMode {
-    SimdMode::from_env("ZYM_AC_SIMD", None)
+    SimdMode::from_env("ZYM_AC_SIMD")
 }
 
 /// Resolves one AC sweep's concrete kernel.
@@ -214,12 +210,12 @@ fn visit_stamps(
         } else {
             element
                 .value()
-                .as_f64()
+                .to_f64()
                 .ok_or(CircuitError::SymbolicValue)?
         };
         if !unit {
             if !scalar.is_finite() {
-                return Err(CircuitError::BadValue);
+                return Err(CircuitError::NonRationalValue);
             }
             if let Some(ex) = excitation {
                 if element.is_excitation() {
@@ -230,7 +226,7 @@ fn visit_stamps(
         match element {
             Element::Resistor { p, n: q, .. } => {
                 if scalar == 0.0 {
-                    return Err(CircuitError::BadValue);
+                    return Err(CircuitError::NonRationalValue);
                 }
                 pair(add, *p, *q, 1.0 / scalar, 0.0);
             }
@@ -415,7 +411,7 @@ fn compile_derivs(
         };
         match element {
             Element::Resistor { p, n: q, val } => {
-                match val.as_f64() {
+                match val.to_f64() {
                     Some(r) if r != 0.0 => d.a0 = -1.0 / (r * r),
                     _ => {
                         missing.get_or_insert(index);
@@ -557,7 +553,7 @@ pub struct SparseAcPlan {
 
 impl SparseAcPlan {
     /// Compiles the topology plan (ordering + static slot schedule).
-    pub fn compile(netlist: &Netlist, options: AcPlanOptions) -> Result<Self, CircuitError> {
+    pub fn compile(netlist: &Netlist, options: AcPlanConfig) -> Result<Self, CircuitError> {
         let n = netlist.unknowns();
         if n == 0 {
             return Err(CircuitError::Empty);
@@ -854,7 +850,7 @@ impl SparseAcPlan {
                 match element {
                     Element::Resistor { p, n: q, .. } => {
                         let Some((re, im)) = complex_inv_host(v[0], v[1]) else {
-                            return Err(AcSweepError::Circuit(CircuitError::BadValue));
+                            return Err(AcSweepError::Circuit(CircuitError::NonRationalValue));
                         };
                         pair!(*p, *q, [re, im]);
                     }
@@ -1940,67 +1936,6 @@ impl SparseAcPlan {
             sens_im,
             n_freq,
         )
-    }
-
-    /// Deprecated name for [`SparseAcPlan::sweep_sensitivities`].
-    #[deprecated(note = "use sweep_sensitivities")]
-    pub fn sweep_with_sensitivities(
-        &self,
-        omegas: &[f64],
-        elem_indices: &[usize],
-    ) -> Result<AcSensitivitySweep, AcSweepError> {
-        self.sweep_sensitivities(omegas, elem_indices)
-    }
-
-    /// Deprecated name for [`SparseAcPlan::sweep_sensitivities_into`].
-    #[allow(clippy::too_many_arguments)]
-    #[deprecated(note = "use sweep_sensitivities_into")]
-    pub fn sweep_with_sensitivities_into(
-        &self,
-        omegas: &[f64],
-        elem_indices: &[usize],
-        out_re: &mut [f64],
-        out_im: &mut [f64],
-        sens_re: &mut [f64],
-        sens_im: &mut [f64],
-    ) -> Result<(), AcSweepError> {
-        self.sweep_sensitivities_into(omegas, elem_indices, out_re, out_im, sens_re, sens_im)
-    }
-
-    /// Deprecated name for [`SparseAcPlan::sweep_sensitivities_into_with_mode`].
-    #[allow(clippy::too_many_arguments)]
-    #[deprecated(note = "use sweep_sensitivities_into_with_mode")]
-    pub fn sweep_with_sensitivities_into_mode(
-        &self,
-        omegas: &[f64],
-        elem_indices: &[usize],
-        out_re: &mut [f64],
-        out_im: &mut [f64],
-        sens_re: &mut [f64],
-        sens_im: &mut [f64],
-        mode: SimdMode,
-    ) -> Result<(), AcSweepError> {
-        self.sweep_sensitivities_into_with_mode(
-            omegas,
-            elem_indices,
-            out_re,
-            out_im,
-            sens_re,
-            sens_im,
-            mode,
-        )
-    }
-
-    /// Deprecated name for [`SparseAcPlan::sweep_complex_corners_into`].
-    #[deprecated(note = "use sweep_complex_corners_into")]
-    pub fn sweep_corners_complex_into(
-        &self,
-        corners: &[f64],
-        n_corners: usize,
-        points: &[Complex64],
-        out: &mut [Complex64],
-    ) -> Result<(), AcSweepError> {
-        self.sweep_complex_corners_into(corners, n_corners, points, out)
     }
 
     /// Exact direct-method derivative `Y dx = dJ - dY x` for verification.

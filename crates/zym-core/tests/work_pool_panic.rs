@@ -1,4 +1,4 @@
-//! P0-14 regression: the dispatching thread must contain its own task panics.
+//! Regression: the dispatching thread must contain its own task panics.
 //!
 //! Workers already wrapped their calls in `catch_unwind`; the dispatcher used
 //! to call the closure bare. Unwinding out of `for_each` dropped the stack

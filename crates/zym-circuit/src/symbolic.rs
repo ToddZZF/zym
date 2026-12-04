@@ -6,7 +6,7 @@
 //! `H` and every `∂H/∂p`, evaluated through the Phase 7B Micro-JIT).
 
 use zym_core::{Arena, ExprId, RegionKind, SymbolId};
-use zym_linalg::{BranchConfig, GuardedSolveResult, SolveBranch, SymMatrix};
+use zym_linalg::{BranchConfig, GuardedSolution, SolveBranch, SymMatrix};
 
 use crate::netlist::{ElemValue, Element, Netlist, NodeId, GND};
 use crate::stamp::{stamp_symbolic, ResistorStamp};
@@ -14,7 +14,7 @@ use crate::CircuitError;
 
 /// Tier-1 solve options.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct SymbolicSolveOptions {
+pub struct SymbolicSolveConfig {
     pub resistor: ResistorStamp,
 }
 
@@ -68,7 +68,7 @@ pub fn solve_symbolic(
     arena: &Arena,
     netlist: &Netlist,
     freq: SymbolId,
-    opts: SymbolicSolveOptions,
+    opts: SymbolicSolveConfig,
 ) -> Result<Vec<ExprId>, CircuitError> {
     let (matrix, rhs) = stamp_symbolic(arena, netlist, freq, opts.resistor)?;
     solve_matrix(arena, &matrix, &rhs)
@@ -80,7 +80,7 @@ pub fn solve_symbolic_default(
     netlist: &Netlist,
     freq: SymbolId,
 ) -> Result<Vec<ExprId>, CircuitError> {
-    solve_symbolic(arena, netlist, freq, SymbolicSolveOptions::default())
+    solve_symbolic(arena, netlist, freq, SymbolicSolveConfig::default())
 }
 
 /// Guarded symbolic solve; `None` when the generic system is singular.
@@ -88,8 +88,8 @@ pub fn solve_symbolic_guarded(
     arena: &Arena,
     netlist: &Netlist,
     freq: SymbolId,
-    opts: SymbolicSolveOptions,
-) -> Result<Option<GuardedSolveResult>, CircuitError> {
+    opts: SymbolicSolveConfig,
+) -> Result<Option<GuardedSolution>, CircuitError> {
     let (matrix, rhs) = stamp_symbolic(arena, netlist, freq, opts.resistor)?;
     matrix.solve_guarded(arena, &rhs).map_err(map_linalg)
 }
@@ -99,7 +99,7 @@ pub fn solve_symbolic_branched(
     arena: &Arena,
     netlist: &Netlist,
     freq: SymbolId,
-    opts: SymbolicSolveOptions,
+    opts: SymbolicSolveConfig,
     cfg: BranchConfig,
 ) -> Result<Vec<SolveBranch>, CircuitError> {
     let (matrix, rhs) = stamp_symbolic(arena, netlist, freq, opts.resistor)?;
@@ -115,7 +115,7 @@ pub fn transfer_function(
     out_n: NodeId,
     freq: SymbolId,
     excitation: ExprId,
-    opts: SymbolicSolveOptions,
+    opts: SymbolicSolveConfig,
 ) -> Result<GuardedTransfer, CircuitError> {
     transfer_function_with_source(arena, netlist, out_p, out_n, freq, excitation, None, opts)
 }
@@ -129,7 +129,7 @@ pub fn transfer_function_with_source(
     freq: SymbolId,
     excitation: ExprId,
     source: Option<usize>,
-    opts: SymbolicSolveOptions,
+    opts: SymbolicSolveConfig,
 ) -> Result<GuardedTransfer, CircuitError> {
     let mut net = netlist.clone();
     let source = source
@@ -172,7 +172,7 @@ pub fn compile_transfer_with_sensitivities(
     out_n: NodeId,
     freq: SymbolId,
     params: &[SymbolId],
-    opts: SymbolicSolveOptions,
+    opts: SymbolicSolveConfig,
 ) -> Result<CompiledSensitivity, CircuitError> {
     let transfer = transfer_function(arena, netlist, out_p, out_n, freq, ExprId::ONE, opts)?;
     let mut outputs = Vec::with_capacity(params.len() + 1);

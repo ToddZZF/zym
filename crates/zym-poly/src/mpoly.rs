@@ -311,7 +311,7 @@ impl MPoly {
         gens: &[ExprId],
         ord: Ordering,
     ) -> Result<MPoly, PolyError> {
-        Self::from_dag_in(arena, RegionKind::Base, root, gens, ord)
+        Self::from_dag_in_region(arena, RegionKind::Base, root, gens, ord)
     }
 
     /// Converts a polynomial DAG whose coefficients are owned by `region`.
@@ -320,14 +320,14 @@ impl MPoly {
     /// c)`, so a Scratch conversion never reads (or writes) `base_big`. All
     /// subsequent coefficient arithmetic uses `arena.big_for(region)` through
     /// the shared `MPolyCtx`.
-    pub fn from_dag_in(
+    pub fn from_dag_in_region(
         arena: &Arena,
         region: RegionKind,
         root: ExprId,
         gens: &[ExprId],
         ord: Ordering,
     ) -> Result<MPoly, PolyError> {
-        let ctx = MPolyCtx::new_in(region, gens.len(), ord);
+        let ctx = MPolyCtx::new_in_region(region, gens.len(), ord);
         let big = arena.big_for(region);
         let mut gen_index: StdHashMap<u32, usize, FixedState> =
             StdHashMap::with_hasher(FixedState::default());
@@ -442,7 +442,7 @@ impl MPoly {
     /// This is the native opaque-atom lift used by the rational engine:
     /// `MPoly::to_dag` already accepts arbitrary generator expressions, so the
     /// round trip maps each atom straight back to its original `ExprId`.
-    pub fn from_dag_atoms_in(
+    pub fn from_dag_atoms_in_region(
         arena: &Arena,
         region: RegionKind,
         root: ExprId,
@@ -452,9 +452,9 @@ impl MPoly {
         if gens.iter().all(|&g| arena.op(g) == Op::Sym) {
             // No opaque atoms: keep the original fast path (and its error
             // semantics) unchanged.
-            return Self::from_dag_in(arena, region, root, gens, ord);
+            return Self::from_dag_in_region(arena, region, root, gens, ord);
         }
-        let ctx = MPolyCtx::new_in(region, gens.len(), ord);
+        let ctx = MPolyCtx::new_in_region(region, gens.len(), ord);
         let big = arena.big_for(region);
         let mut gen_index: StdHashMap<u32, usize, FixedState> =
             StdHashMap::with_hasher(FixedState::default());
@@ -1014,7 +1014,7 @@ impl NmodMPoly {
         } else {
             RegionKind::Base
         };
-        let ctx = MPolyCtx::new_in(region, gens.len(), ord);
+        let ctx = MPolyCtx::new_in_region(region, gens.len(), ord);
         let big = arena.big_for(region);
         let mut gen_index: StdHashMap<u32, usize, FixedState> =
             StdHashMap::with_hasher(FixedState::default());

@@ -1,4 +1,4 @@
-//! P0-6 / P2-12 regression: every factorization must reconstruct its input
+//! Regression: every factorization must reconstruct its input
 //! exactly, including the scalar contents of non-monic components.
 //!
 //! `factor_squarefree` and `factor_multivariate_z` used to call

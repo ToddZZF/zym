@@ -32,7 +32,7 @@
 //! * [`context`] — `ZymContext`, assumptions, the process-wide default context;
 //! * [`expr`] — `ZymExpr` operators, simplifiers, circuit and calculus;
 //! * [`matrix`] — `ZymMatrix` / `ZymIntMatrix`;
-//! * [`compiled`] — `ZymProgram`, `ZymSweepSession`, WGSL descriptors;
+//! * [`compiled`] — `ZymCompiledProgram`, `ZymSweepSession`, WGSL descriptors;
 //! * [`error`] — `JsError` categorisation.
 //!
 //! Every symbolic class is a thin view over the same `zym-core` engine the
@@ -53,7 +53,7 @@ mod error;
 mod expr;
 mod matrix;
 
-pub use compiled::{WgslBindings, WgslDescriptor, ZymProgram, ZymSweepSession};
+pub use compiled::{WgslBindings, WgslDescriptor, ZymCompiledProgram, ZymSweepSession};
 pub use context::{ArenaStats, ZymContext};
 pub use expr::{ZymCancelResult, ZymExpr, ZymFactor, ZymRootOfParts};
 pub use matrix::{ZymIntMatrix, ZymMatrix};
@@ -150,12 +150,12 @@ fn compile_core(
     out_ids: Vec<zym_core::ExprId>,
     var_syms: Vec<zym_core::SymbolId>,
     param_syms: Vec<zym_core::SymbolId>,
-) -> Result<ZymProgram> {
+) -> Result<ZymCompiledProgram> {
     let program = {
         let arena = ctx.read()?;
         zym_jit::compile_multi(&arena, &out_ids, &var_syms, &param_syms).map_err(error::from_jit)?
     };
-    Ok(ZymProgram::new(program))
+    Ok(ZymCompiledProgram::new(program))
 }
 
 /// `compile` over Rust expressions (native helper).
@@ -164,7 +164,7 @@ pub fn compile_exprs(
     outputs: &[ZymExpr],
     vars: &[ZymExpr],
     params: &[ZymExpr],
-) -> Result<ZymProgram> {
+) -> Result<ZymCompiledProgram> {
     let Some(first) = outputs.first() else {
         return Err(invalid("compile() needs at least one output"));
     };
@@ -202,7 +202,7 @@ pub fn compile_exprs(
 /// `compile([H, dH], [s], [R1, R2, C])`: lowers every output in one fused
 /// pass. The programme keeps no arena reference.
 #[wasm_bindgen]
-pub fn compile(outputs: JsValue, vars: JsValue, params: JsValue) -> Result<ZymProgram> {
+pub fn compile(outputs: JsValue, vars: JsValue, params: JsValue) -> Result<ZymCompiledProgram> {
     let out_items = value_items(&outputs, true, "outputs")?;
     if out_items.is_empty() {
         return Err(invalid("compile() needs at least one output"));

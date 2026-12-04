@@ -1094,12 +1094,14 @@ impl Arena {
     /// table.
     pub fn bigfloat(&self, kind: RegionKind, bf: BigFloat) -> ExprId {
         match &bf.val {
-            crate::mp::BigFloatVal::NaN => return self.const_in(kind, crate::node::ConstId::NaN),
+            crate::mp::BigFloatVal::NaN => {
+                return self.const_in_region(kind, crate::node::ConstId::NaN)
+            }
             crate::mp::BigFloatVal::Inf => {
-                return self.const_in(kind, crate::node::ConstId::Infinity)
+                return self.const_in_region(kind, crate::node::ConstId::Infinity)
             }
             crate::mp::BigFloatVal::NegInf => {
-                return self.const_in(kind, crate::node::ConstId::NegInfinity)
+                return self.const_in_region(kind, crate::node::ConstId::NegInfinity)
             }
             crate::mp::BigFloatVal::Zero => return self.float(kind, 0.0),
             crate::mp::BigFloatVal::Finite { .. } => {}

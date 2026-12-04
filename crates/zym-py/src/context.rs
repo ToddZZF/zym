@@ -215,15 +215,15 @@ pub(crate) fn assumptions_from_kwargs(kwargs: Option<&Bound<'_, PyDict>>) -> PyR
 }
 
 /// `with ctx.assuming(positive=True): ...`
-#[pyclass(name = "Assuming", module = "zym", unsendable)]
-pub struct Assuming {
+#[pyclass(name = "AssumptionGuard", module = "zym", unsendable)]
+pub struct AssumptionGuard {
     state: Arc<CtxState>,
     bits: Assumptions,
     active: bool,
 }
 
 #[pymethods]
-impl Assuming {
+impl AssumptionGuard {
     fn __enter__(mut slf: PyRefMut<'_, Self>) -> PyRefMut<'_, Self> {
         slf.push();
         slf
@@ -240,7 +240,7 @@ impl Assuming {
     }
 }
 
-impl Assuming {
+impl AssumptionGuard {
     fn push(&mut self) {
         if self.active {
             return;
@@ -270,7 +270,7 @@ impl Assuming {
     }
 }
 
-impl Drop for Assuming {
+impl Drop for AssumptionGuard {
     fn drop(&mut self) {
         self.pop();
     }
@@ -385,7 +385,7 @@ impl Context {
                 &expr_ids,
                 &var_syms,
                 &param_syms,
-                zym_jit::CompileOptions::default(),
+                zym_jit::CompileConfig::default(),
             )
         };
         let out = pyo3::types::PyList::empty(py);
@@ -556,12 +556,12 @@ impl Context {
 
     /// `with ctx.assuming(positive=True, real=True): ...`
     #[pyo3(signature = (**kwargs))]
-    fn assuming(&self, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Assuming> {
+    fn assuming(&self, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<AssumptionGuard> {
         let bits = assumptions_from_kwargs(kwargs)?;
         // Validate the set eagerly so a contradictory request fails at the
         // `with` line rather than on the first symbol lookup.
         bits.closed().map_err(|e| value(e.to_string()))?;
-        Ok(Assuming {
+        Ok(AssumptionGuard {
             state: Arc::clone(&self.state),
             bits,
             active: false,

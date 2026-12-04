@@ -14,13 +14,13 @@ use crate::engine::{expr_rational, rebuild_node};
 /// Applies assumption-aware refinements to `expr`.
 pub fn refine(arena: &Arena, expr: ExprId) -> ExprId {
     let _scratch = ScratchScope::enter(arena);
-    let out = refine_in(arena, RegionKind::Scratch, expr);
+    let out = refine_in_region(arena, RegionKind::Scratch, expr);
     arena.promote_to_base(out)
 }
 
 /// Applies refinement in an explicit region (used by tests to inspect
 /// scratch-region reclamation).
-pub fn refine_in(arena: &Arena, region: RegionKind, expr: ExprId) -> ExprId {
+pub fn refine_in_region(arena: &Arena, region: RegionKind, expr: ExprId) -> ExprId {
     let mut memo: HashMap<ExprId, ExprId> = HashMap::new();
     let mut stack: Vec<(ExprId, usize)> = vec![(expr, 0)];
     while let Some(&(id, next)) = stack.last() {

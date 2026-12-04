@@ -304,7 +304,7 @@ pub fn conjugate_expr(arena: &Arena, region: RegionKind, id: ExprId) -> ExprId {
             if is_zero(arena, im) {
                 re
             } else {
-                let i = arena.const_in(region, ConstId::I);
+                let i = arena.const_in_region(region, ConstId::I);
                 let imag = arena.mul(region, &[i, im]);
                 arena.sub(region, re, imag)
             }
@@ -325,7 +325,7 @@ pub fn arg_expr(arena: &Arena, region: RegionKind, id: ExprId) -> ExprId {
                 return zero(arena, region);
             }
             if arena.ask(re, Predicate::Negative) == Tri::True {
-                return arena.const_in(region, ConstId::Pi);
+                return arena.const_in_region(region, ConstId::Pi);
             }
         }
     }

@@ -76,7 +76,7 @@ struct Entry {
 /// pairs in n-ary `Add`/`Mul` nodes into shared temporaries.
 ///
 /// This is the public entry point; the compiler calls it with the CPE flag
-/// from [`crate::CompileOptions`].
+/// from [`crate::CompileConfig`].
 pub fn eliminate_common_pairs(
     arena: &Arena,
     order: &[ExprId],

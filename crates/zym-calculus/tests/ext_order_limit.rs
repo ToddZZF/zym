@@ -1,4 +1,4 @@
-//! P1-2 / P1-3 regressions: `remove_o` arity preservation and limits at
+//! Regression: `remove_o` arity preservation and limits at
 //! infinity that leak the variable.
 
 use zym_calculus::{limit, remove_o, Direction};
@@ -55,7 +55,7 @@ fn infinity_limit_does_not_leak_the_variable() {
     let arena = Arena::new(4);
     let var = arena.symbol("x");
     let x = arena.intern_sym(B, var);
-    let oo = arena.const_in(B, ConstId::Infinity);
+    let oo = arena.const_in_region(B, ConstId::Infinity);
 
     let f = arena.symbol("f");
     let fx = arena.intern_custom_fun(B, f, &[x]);
@@ -143,7 +143,7 @@ fn limit_variable_powers_use_exp_log() {
     let tower = arena.pow(B, one_plus, inv_x);
     assert_eq!(
         limit(&arena, tower, var, zero, Direction::Right),
-        arena.const_in(B, ConstId::E),
+        arena.const_in_region(B, ConstId::E),
         "(1+x)^(1/x) at 0+ must be e"
     );
 }

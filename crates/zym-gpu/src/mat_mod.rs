@@ -72,7 +72,7 @@ fn mat_params(
 }
 
 /// Batched `(num_primes, m, k) x (num_primes, k, n) -> (num_primes, m, n)`.
-pub fn batched_matmul(
+pub fn matmul_batch(
     ctx: &GpuContext,
     primes: &[NttPrime30],
     a: &[u32],
@@ -89,15 +89,15 @@ pub fn batched_matmul(
         });
     }
     if ctx.is_gpu() {
-        if let Ok(out) = gpu_batched_matmul(ctx, primes, a, b, m, k, n) {
+        if let Ok(out) = gpu_matmul_batch(ctx, primes, a, b, m, k, n) {
             return Ok(out);
         }
     }
-    batched_matmul_cpu(primes, a, b, m, k, n)
+    matmul_batch_cpu(primes, a, b, m, k, n)
 }
 
 /// Runs only the WGSL GEMM pipeline, without fallback.
-pub fn batched_matmul_gpu(
+pub fn matmul_batch_gpu(
     ctx: &GpuContext,
     primes: &[NttPrime30],
     a: &[u32],
@@ -113,10 +113,10 @@ pub fn batched_matmul_gpu(
             got: a.len() + b.len(),
         });
     }
-    gpu_batched_matmul(ctx, primes, a, b, m, k, n)
+    gpu_matmul_batch(ctx, primes, a, b, m, k, n)
 }
 
-pub fn batched_matmul_cpu(
+pub fn matmul_batch_cpu(
     primes: &[NttPrime30],
     a: &[u32],
     b: &[u32],
@@ -155,7 +155,7 @@ pub fn batched_matmul_cpu(
 
 /// In-place batched Gaussian elimination with partial pivoting. All pivot steps
 /// happen in one call, mirroring one command encoder on the GPU.
-pub fn batched_lu(
+pub fn lu_batch(
     ctx: &GpuContext,
     primes: &[NttPrime30],
     matrix: &[u32],
@@ -169,7 +169,7 @@ pub fn batched_lu(
         });
     }
     if ctx.is_gpu() {
-        match gpu_batched_lu(ctx, primes, matrix, n) {
+        match gpu_lu_batch(ctx, primes, matrix, n) {
             Ok(out) => return Ok(out),
             // A singular pivot is a mathematical result, not a backend
             // failure: report it instead of silently retrying on the CPU.
@@ -177,11 +177,11 @@ pub fn batched_lu(
             Err(_) => {}
         }
     }
-    batched_lu_cpu(primes, matrix, n)
+    lu_batch_cpu(primes, matrix, n)
 }
 
 /// Runs only the WGSL resident-LU pipeline, without fallback.
-pub fn batched_lu_gpu(
+pub fn lu_batch_gpu(
     ctx: &GpuContext,
     primes: &[NttPrime30],
     matrix: &[u32],
@@ -194,14 +194,10 @@ pub fn batched_lu_gpu(
             got: matrix.len(),
         });
     }
-    gpu_batched_lu(ctx, primes, matrix, n)
+    gpu_lu_batch(ctx, primes, matrix, n)
 }
 
-pub fn batched_lu_cpu(
-    primes: &[NttPrime30],
-    matrix: &[u32],
-    n: usize,
-) -> Result<LuResult, GpuError> {
+pub fn lu_batch_cpu(primes: &[NttPrime30], matrix: &[u32], n: usize) -> Result<LuResult, GpuError> {
     let np = primes.len();
     // Measured crossover (see tests/mod_kernel_bench.rs):
     //   n=64:  scalar 0.89 ms  vs SIMD 1.38 ms
@@ -211,7 +207,7 @@ pub fn batched_lu_cpu(
     // they stay on the branchless u128 `%` kernel.
     const SIMD_LU_MIN_DIM: usize = 48;
     if n >= SIMD_LU_MIN_DIM {
-        return crate::simd_lu::batched_lu_cpu_simd(primes, matrix, n);
+        return crate::simd_lu::lu_batch_cpu_simd(primes, matrix, n);
     }
     let results: Vec<Result<(Vec<usize>, u32, Vec<u32>), GpuError>> = (0..np)
         .map(|pi| lu_one_prime(pi, &primes[pi], matrix, n))
@@ -358,7 +354,7 @@ fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-fn gpu_batched_matmul(
+fn gpu_matmul_batch(
     ctx: &GpuContext,
     primes: &[NttPrime30],
     a: &[u32],
@@ -369,14 +365,14 @@ fn gpu_batched_matmul(
 ) -> Result<Vec<u32>, GpuError> {
     use std::panic::{catch_unwind, AssertUnwindSafe};
     match catch_unwind(AssertUnwindSafe(|| {
-        gpu_batched_matmul_inner(ctx, primes, a, b, m, k, n)
+        gpu_matmul_batch_inner(ctx, primes, a, b, m, k, n)
     })) {
         Ok(r) => r,
         Err(_) => Err(GpuError::Unavailable),
     }
 }
 
-fn gpu_batched_matmul_inner(
+fn gpu_matmul_batch_inner(
     ctx: &GpuContext,
     primes: &[NttPrime30],
     a: &[u32],
@@ -489,7 +485,7 @@ fn gpu_batched_matmul_inner(
     Ok(out)
 }
 
-fn gpu_batched_lu(
+fn gpu_lu_batch(
     ctx: &GpuContext,
     primes: &[NttPrime30],
     matrix: &[u32],
@@ -497,14 +493,14 @@ fn gpu_batched_lu(
 ) -> Result<LuResult, GpuError> {
     use std::panic::{catch_unwind, AssertUnwindSafe};
     match catch_unwind(AssertUnwindSafe(|| {
-        gpu_batched_lu_inner(ctx, primes, matrix, n)
+        gpu_lu_batch_inner(ctx, primes, matrix, n)
     })) {
         Ok(r) => r,
         Err(_) => Err(GpuError::Unavailable),
     }
 }
 
-fn gpu_batched_lu_inner(
+fn gpu_lu_batch_inner(
     ctx: &GpuContext,
     primes: &[NttPrime30],
     matrix: &[u32],

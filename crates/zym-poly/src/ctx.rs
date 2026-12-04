@@ -75,21 +75,21 @@ pub struct MPolyCtx {
 impl MPolyCtx {
     /// Creates a Base-region context starting at `MPOLY_MIN_BITS`.
     pub fn new(nvars: usize, ord: Ordering) -> Self {
-        Self::with_bits_in(RegionKind::Base, nvars, ord, MPOLY_MIN_BITS)
+        Self::with_bits_in_region(RegionKind::Base, nvars, ord, MPOLY_MIN_BITS)
     }
 
     /// Creates a Base-region context with an explicit field width.
     pub fn with_bits(nvars: usize, ord: Ordering, bits: u8) -> Self {
-        Self::with_bits_in(RegionKind::Base, nvars, ord, bits)
+        Self::with_bits_in_region(RegionKind::Base, nvars, ord, bits)
     }
 
     /// Creates a context whose coefficients live in `region`.
-    pub fn new_in(region: RegionKind, nvars: usize, ord: Ordering) -> Self {
-        Self::with_bits_in(region, nvars, ord, MPOLY_MIN_BITS)
+    pub fn new_in_region(region: RegionKind, nvars: usize, ord: Ordering) -> Self {
+        Self::with_bits_in_region(region, nvars, ord, MPOLY_MIN_BITS)
     }
 
     /// Creates a region-owned context with an explicit field width.
-    pub fn with_bits_in(region: RegionKind, nvars: usize, ord: Ordering, bits: u8) -> Self {
+    pub fn with_bits_in_region(region: RegionKind, nvars: usize, ord: Ordering, bits: u8) -> Self {
         assert!(nvars > 0, "at least one variable is required");
         assert!(
             BIT_WIDTHS.contains(&bits),
@@ -426,7 +426,7 @@ impl MPolyCtx {
     }
 
     pub fn with_ord_bits(&self, bits: u8) -> Self {
-        Self::with_bits_in(self.region, self.nvars, self.ord, bits)
+        Self::with_bits_in_region(self.region, self.nvars, self.ord, bits)
     }
 }
 

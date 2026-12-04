@@ -249,7 +249,7 @@ impl Opcode {
 
 /// Compilation knobs; each flag is independently A/B-testable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CompileOptions {
+pub struct CompileConfig {
     /// Promote repeated `(a, b)` operand pairs in n-ary `Add`/`Mul` nodes.
     pub enable_cpe: bool,
     /// Skip CPE when the program has fewer lowered SSA operations than this.
@@ -265,7 +265,7 @@ pub struct CompileOptions {
     pub fp30_prime: Option<FourierPrime>,
 }
 
-impl Default for CompileOptions {
+impl Default for CompileConfig {
     fn default() -> Self {
         Self {
             enable_cpe: true,
@@ -277,7 +277,7 @@ impl Default for CompileOptions {
     }
 }
 
-impl CompileOptions {
+impl CompileConfig {
     pub const fn new() -> Self {
         Self {
             enable_cpe: true,
@@ -348,7 +348,7 @@ pub struct FlatProgram {
     /// Whether every operation is meaningful modulo a prime.
     pub supports_fp30: bool,
     /// Montgomery-form constants parallel to [`FlatProgram::consts`]; populated
-    /// only when the program was compiled with [`CompileOptions::fp30_prime`].
+    /// only when the program was compiled with [`CompileConfig::fp30_prime`].
     pub fp30_consts: Vec<u32>,
     /// SSA ids of the outputs (used by the straight-line WGSL emitter).
     pub output_ssa: Vec<u32>,
@@ -441,15 +441,15 @@ impl SsaNode {
 /// Compiles hash-consed DAGs into [`FlatProgram`]s.
 #[derive(Clone, Debug, Default)]
 pub struct Compiler {
-    opts: CompileOptions,
+    opts: CompileConfig,
 }
 
 impl Compiler {
-    pub fn new(opts: CompileOptions) -> Self {
+    pub fn new(opts: CompileConfig) -> Self {
         Self { opts }
     }
 
-    pub fn options(&self) -> CompileOptions {
+    pub fn options(&self) -> CompileConfig {
         self.opts
     }
 
@@ -489,7 +489,7 @@ impl Compiler {
         outputs: &[ExprId],
         prime: FourierPrime,
     ) -> Result<FlatProgram, JitError> {
-        let opts = CompileOptions {
+        let opts = CompileConfig {
             fp30_prime: Some(prime),
             ..self.opts
         };
@@ -502,14 +502,14 @@ pub fn compile(
     arena: &Arena,
     inputs: &[ExprId],
     outputs: &[ExprId],
-    opts: CompileOptions,
+    opts: CompileConfig,
 ) -> Result<FlatProgram, JitError> {
     Compiler::new(opts).compile(arena, inputs, outputs)
 }
 
 /// One-shot multi-output compile with `vars` / `params` separation.
 ///
-/// Equivalent to `Compiler::new(CompileOptions::default()).compile_multi(..)`.
+/// Equivalent to `Compiler::new(CompileConfig::default()).compile_multi(..)`.
 pub fn compile_multi(
     arena: &Arena,
     outputs: &[ExprId],
@@ -643,7 +643,7 @@ enum Binding {
 
 struct Lowering<'a> {
     arena: &'a Arena,
-    opts: CompileOptions,
+    opts: CompileConfig,
     input_index: HashMap<ExprId, u16>,
     /// Parameter leaves (`0..n_params`), lowered to [`Opcode::LoadParam`].
     param_index: HashMap<ExprId, u16>,
@@ -693,7 +693,7 @@ impl<'a> Lowering<'a> {
         vars: &[ExprId],
         params: &[ExprId],
         outputs: &[ExprId],
-        opts: CompileOptions,
+        opts: CompileConfig,
     ) -> Result<Self, JitError> {
         if vars.len() > u16::MAX as usize {
             return Err(JitError::TooLarge {

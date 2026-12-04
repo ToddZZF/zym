@@ -1,4 +1,4 @@
-//! Phase 6A.1: circuit parallel folding (`fold_parallel` / `expand_parallel`).
+//! circuit parallel folding (`fold_parallel` / `expand_parallel`).
 
 use zym_core::{Arena, ExprId, ExtKind, Op, RegionKind};
 use zym_rules::{

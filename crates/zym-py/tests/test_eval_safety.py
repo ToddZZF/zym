@@ -192,7 +192,7 @@ def test_empty_batches_are_noops():
     cx.eval_complex_into(
         [np.zeros(0, dtype=np.complex128)], np.zeros(0, dtype=np.complex128), params=[1.0, 2.0]
     )
-    assert prog.eval([empty], params=[1.0, 2.0]).shape == (0,)
+    assert prog.eval_real([empty], params=[1.0, 2.0]).shape == (0,)
 
 
 # ----------------------------------------------------------------------
@@ -203,9 +203,9 @@ def test_session_rejects_overlap_at_bind_time():
     prog = real_program()
     buf = np.zeros(16)
     with pytest.raises(ValueError, match="overlaps"):
-        prog.bind_real([buf[1:]], buf[:-1])
+        prog.create_real_session([buf[1:]], buf[:-1])
     with pytest.raises(ValueError, match="overlaps"):
-        prog.bind_real([buf], buf)
+        prog.create_real_session([buf], buf)
 
 
 def test_session_closed_state():
@@ -213,7 +213,7 @@ def test_session_closed_state():
     n = 8
     ins = np.linspace(0, 1, n)
     out = np.zeros(n)
-    sess = prog.bind_real([ins], out)
+    sess = prog.create_real_session([ins], out)
     sess.run_params([2.0, 3.0])
     assert not sess.closed
     assert sess.num_points == n
@@ -223,7 +223,7 @@ def test_session_closed_state():
         sess.run_params([2.0, 3.0])
     sess.close()  # idempotent
     # Context-manager form closes on exit.
-    with prog.bind_real([ins], out) as ctx_sess:
+    with prog.create_real_session([ins], out) as ctx_sess:
         ctx_sess.run_params([1.0, 1.0])
     assert ctx_sess.closed
 
@@ -234,7 +234,7 @@ def test_params_may_alias_the_output_buffer():
     n = 8
     ins = np.linspace(1.0, 2.0, n)
     out = np.zeros(n)
-    with prog.bind_real([ins], out) as sess:
+    with prog.create_real_session([ins], out) as sess:
         params = out[:2]  # view into the output buffer itself
         params[0] = 2.0
         params[1] = 5.0
@@ -248,7 +248,7 @@ def test_thousand_parameter_updates_match_fresh_calls():
     s = np.zeros(n, dtype=np.complex128)
     s.imag = np.linspace(1.0, 1e4, n)
     out = np.zeros((1, n), dtype=np.complex128)
-    with prog.bind_complex([s], out) as sess:
+    with prog.create_complex_session([s], out) as sess:
         for i in range(1000):
             sess.run_params([10.0 + i, 1e-9 * (1 + (i % 7))])
         last = [10.0 + 999, 1e-9 * (1 + (999 % 7))]
@@ -266,7 +266,7 @@ def test_session_soa_params_im():
     im = np.linspace(1, 100, n)
     out_re = np.zeros(n)
     out_im = np.zeros(n)
-    with prog.bind_complex_soa([re], [im], out_re, out_im) as sess:
+    with prog.create_complex_soa_session([re], [im], out_re, out_im) as sess:
         sess.run_params([2.0, 3.0], params_im=[0.0, 0.0])
         ref_re = np.zeros(n)
         ref_im = np.zeros(n)
@@ -282,7 +282,7 @@ def test_session_soa_params_im():
 def test_session_requires_matching_params_count():
     prog = real_program()
     out = np.zeros(4)
-    with prog.bind_real([np.zeros(4)], out) as sess:
+    with prog.create_real_session([np.zeros(4)], out) as sess:
         with pytest.raises(ValueError, match="params"):
             sess.run_params([1.0])
         with pytest.raises(ValueError, match="params"):
@@ -299,7 +299,7 @@ def test_session_rejects_resized_output_instead_of_using_stale_pointer():
     n = 32
     ins = np.linspace(0.0, 1.0, n)
     out = np.zeros(n)
-    with prog.bind_real([ins], out) as sess:
+    with prog.create_real_session([ins], out) as sess:
         sess.run_params([2.0, 3.0])
         assert np.allclose(out, ins * 2.0 + 3.0)
 
@@ -325,7 +325,7 @@ def test_session_rejects_resized_input():
     ins = np.array(np.linspace(0.0, 1.0, n))
     assert ins.flags.owndata
     out = np.zeros(n)
-    with prog.bind_real([ins], out) as sess:
+    with prog.create_real_session([ins], out) as sess:
         sess.run_params([2.0, 3.0])
         ins.resize((2 * n,), refcheck=False)
         with pytest.raises(ValueError, match="points"):
@@ -342,7 +342,7 @@ def test_session_rejects_moved_output_shape_in_complex_sweep():
     s = np.zeros(n, dtype=np.complex128)
     s.imag = np.linspace(1.0, 10.0, n)
     out = np.zeros((1, n), dtype=np.complex128)
-    with prog.bind_complex([s], out) as sess:
+    with prog.create_complex_session([s], out) as sess:
         sess.run_params([2.0, 3.0])
         out.resize((2 * n,), refcheck=False)
         with pytest.raises(ValueError, match="points"):
@@ -359,7 +359,7 @@ import itertools
 def test_eval_accepts_generator_inputs():
     prog = real_program()
     ins = np.arange(8.0) + 1.0
-    out = prog.eval(iter([ins]), params=[2.0, 3.0])
+    out = prog.eval_real(iter([ins]), params=[2.0, 3.0])
     assert np.allclose(out, ins * 2.0 + 3.0)
 
     cx = complex_program()
@@ -373,7 +373,7 @@ def test_unbounded_params_iterator_is_rejected():
     prog = real_program()
     with pytest.raises(ValueError, match="params"):
         prog.eval_into([np.zeros(4)], np.zeros(4), params=itertools.repeat(1.0))
-    with prog.bind_real([np.zeros(4)], np.zeros(4)) as sess:
+    with prog.create_real_session([np.zeros(4)], np.zeros(4)) as sess:
         with pytest.raises(ValueError, match="params"):
             sess.run_params(itertools.repeat(1.0))
 

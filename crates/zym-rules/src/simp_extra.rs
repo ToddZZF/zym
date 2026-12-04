@@ -982,7 +982,7 @@ fn nsimplify_node(arena: &Arena, region: RegionKind, id: ExprId, tol: f64) -> Op
             continue;
         }
         let base_expr = match base {
-            NsimplifyBase::Const(c) => arena.const_in(region, c),
+            NsimplifyBase::Const(c) => arena.const_in_region(region, c),
             NsimplifyBase::Sqrt(n) => {
                 let arg = arena.int(region, n);
                 arena.intern_fun(region, FunKind::Sqrt, &[arg])

@@ -1,4 +1,4 @@
-//! Phase 6A.1: SymPy-parity simplification utilities (`simp_extra`).
+//! SymPy-parity simplification utilities (`simp_extra`).
 
 use zym_core::{Arena, Assumptions, ConstId, ExprId, FunKind, RegionKind};
 use zym_rules::{expand_log, logcombine, nsimplify, powdenest, powsimp, radsimp, sqrtdenest};
@@ -361,7 +361,7 @@ fn radsimp_three_term_denominator_removes_radicals() {
 
 fn eval_with(arena: &Arena, expr: ExprId, syms: &[ExprId], values: &[f64]) -> f64 {
     let program =
-        zym_jit::compile(arena, syms, &[expr], zym_jit::CompileOptions::default()).unwrap();
+        zym_jit::compile(arena, syms, &[expr], zym_jit::CompileConfig::default()).unwrap();
     let mut out = [0.0f64];
     let mut scratch = vec![0.0f64; program.scratch_len()];
     program.eval_scalar(values, &mut out, &mut scratch).unwrap();
@@ -400,7 +400,10 @@ fn nsimplify_recognizes_rationals_and_constants() {
     assert_eq!(nsimplify(&arena, third, 1e-10), arena.rat(B, 1, 3));
 
     let pi = arena.float(B, std::f64::consts::PI);
-    assert_eq!(nsimplify(&arena, pi, 1e-10), arena.const_in(B, ConstId::Pi));
+    assert_eq!(
+        nsimplify(&arena, pi, 1e-10),
+        arena.const_in_region(B, ConstId::Pi)
+    );
 
     let sqrt2_float = arena.float(B, std::f64::consts::SQRT_2);
     assert_eq!(

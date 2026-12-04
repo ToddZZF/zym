@@ -207,7 +207,7 @@ def test_public_api_surface():
     expected = [
         "Expr",
         "Context",
-        "Assuming",
+        "AssumptionGuard",
         "CompiledProgram",
         "SweepSession",
         "Matrix",
@@ -272,11 +272,11 @@ def test_public_api_surface():
         "eval_into",
         "eval_complex_into",
         "eval_complex_soa_into",
-        "eval",
+        "eval_real",
         "eval_complex",
-        "bind_real",
-        "bind_complex",
-        "bind_complex_soa",
+        "create_real_session",
+        "create_complex_session",
+        "create_complex_soa_session",
         "emit_wgsl",
     ]:
         assert hasattr(zym.CompiledProgram, name), name

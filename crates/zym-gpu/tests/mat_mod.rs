@@ -1,7 +1,7 @@
 //! Batched modular GEMM and resident LU against independent CPU references.
 
 use zym_gpu::{
-    batched_lu, batched_lu_cpu, batched_lu_gpu, batched_matmul_cpu, batched_matmul_gpu, GpuContext,
+    lu_batch, lu_batch_cpu, lu_batch_gpu, matmul_batch_cpu, matmul_batch_gpu, GpuContext,
 };
 use zym_poly::fft::primes::{NttPrime30, NTT_PRIMES_30_BATCH8};
 
@@ -57,9 +57,9 @@ fn batched_gemm_matches_naive() {
         b.extend(bv);
     }
     let got = if ctx.is_gpu() {
-        batched_matmul_gpu(&ctx, primes, &a, &b, m, k, n).unwrap()
+        matmul_batch_gpu(&ctx, primes, &a, &b, m, k, n).unwrap()
     } else {
-        batched_matmul_cpu(primes, &a, &b, m, k, n).unwrap()
+        matmul_batch_cpu(primes, &a, &b, m, k, n).unwrap()
     };
     assert_eq!(got.len(), expected.len());
     for i in 0..got.len() {
@@ -116,7 +116,7 @@ fn batched_resident_lu_matches_determinants() {
         matrix.extend(a);
         expected_dets.push(det);
     }
-    let cpu = batched_lu_cpu(primes, &matrix, n).unwrap();
+    let cpu = lu_batch_cpu(primes, &matrix, n).unwrap();
     assert_eq!(cpu.determinants, expected_dets);
     for result in [&cpu] {
         for (pi, _) in primes.iter().enumerate() {
@@ -130,12 +130,12 @@ fn batched_resident_lu_matches_determinants() {
         }
     }
     if ctx.is_gpu() {
-        let gpu = batched_lu_gpu(&ctx, primes, &matrix, n).unwrap();
+        let gpu = lu_batch_gpu(&ctx, primes, &matrix, n).unwrap();
         assert_eq!(gpu.determinants, expected_dets);
         assert_eq!(gpu.reduced, cpu.reduced);
         assert_eq!(gpu.pivots, cpu.pivots);
     } else {
-        let _ = batched_lu(&ctx, primes, &matrix, n).unwrap();
+        let _ = lu_batch(&ctx, primes, &matrix, n).unwrap();
     }
 }
 
@@ -157,7 +157,7 @@ fn gpu_lu_if_available(
     matrix: &[u32],
     n: usize,
 ) -> Option<zym_gpu::LuResult> {
-    match batched_lu_gpu(ctx, primes, matrix, n) {
+    match lu_batch_gpu(ctx, primes, matrix, n) {
         Ok(result) => Some(result),
         Err(zym_gpu::GpuError::Unavailable) if !ctx.is_gpu() => None,
         Err(err) => panic!("GPU LU pipeline failed: {err:?}"),
@@ -171,7 +171,7 @@ fn resident_lu_row_swap_matches_cpu_determinant() {
     let n = 3usize;
     // A[0,0] == 0 forces a row swap; det = -1 = p - 1.
     let matrix: Vec<u32> = vec![0, 1, 0, 1, 0, 0, 0, 0, 1];
-    let cpu = batched_lu_cpu(&[*prime], &matrix, n).unwrap();
+    let cpu = lu_batch_cpu(&[*prime], &matrix, n).unwrap();
     assert_eq!(cpu.determinants, vec![prime.p - 1]);
     assert_eq!(cpu.pivots, vec![vec![1, 1, 2]]);
 
@@ -189,7 +189,7 @@ fn resident_lu_singular_matrix_matches_cpu_error() {
     let n = 3usize;
     // Row 1 = 2 * row 0, so the matrix is rank deficient.
     let matrix: Vec<u32> = vec![1, 2, 3, 2, 4, 6, 0, 1, 1];
-    let cpu_err = batched_lu_cpu(&[*prime], &matrix, n).unwrap_err();
+    let cpu_err = lu_batch_cpu(&[*prime], &matrix, n).unwrap_err();
     let zym_gpu::GpuError::SingularMatrix {
         prime: cpu_prime,
         column: cpu_column,
@@ -198,7 +198,7 @@ fn resident_lu_singular_matrix_matches_cpu_error() {
         panic!("CPU LU must report SingularMatrix, got {cpu_err:?}");
     };
 
-    match batched_lu_gpu(&ctx, &[*prime], &matrix, n) {
+    match lu_batch_gpu(&ctx, &[*prime], &matrix, n) {
         Ok(result) => panic!("GPU LU must report SingularMatrix, got {result:?}"),
         Err(zym_gpu::GpuError::SingularMatrix { prime: p, column }) => {
             assert_eq!((p, column), (cpu_prime, cpu_column));

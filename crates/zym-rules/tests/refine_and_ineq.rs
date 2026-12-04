@@ -1,4 +1,4 @@
-//! Phase 5A acceptance: constants in the rule engine, assumption-aware
+//! constants in the rule engine, assumption-aware
 //! `refine`, and the univariate inequality solver.
 
 use zym_core::{
@@ -189,7 +189,7 @@ fn constants_differentiate_to_zero_and_evaluate_exactly() {
         &arena,
         &[],
         &[arena.imag_i()],
-        zym_jit::CompileOptions::default(),
+        zym_jit::CompileConfig::default(),
     )
     .expect("I compiles");
     let mut out = [[0.0f64, 0.0f64]];
@@ -300,7 +300,7 @@ fn refine_reclaims_scratch_ext_nodes() {
                 arena.coeff_of(arena.int(s, i)).unwrap(),
                 arena.coeff_of(arena.int(s, i + 1)).unwrap(),
             );
-            let rel = lt(&arena, c, arena.const_in(s, zym_core::ConstId::Pi));
+            let rel = lt(&arena, c, arena.const_in_region(s, zym_core::ConstId::Pi));
             assert_eq!(arena.ask(rel, Predicate::Real), Tri::False);
             let _ = refine(&arena, plain);
         }

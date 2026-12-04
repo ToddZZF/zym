@@ -193,7 +193,7 @@ impl BigVal {
 
     /// Borrow-based addition. Integer operands skip `from_parts` entirely, so
     /// the common integer-only path never touches a GCD.
-    pub fn add_ref(&self, other: &Self) -> Self {
+    pub fn add_borrowed(&self, other: &Self) -> Self {
         if self.den == 1 && other.den == 1 {
             return Self::from_integer(&self.num + &other.num);
         }
@@ -203,7 +203,7 @@ impl BigVal {
     }
 
     /// Borrow-based subtraction with the same integer fast path.
-    pub fn sub_ref(&self, other: &Self) -> Self {
+    pub fn sub_borrowed(&self, other: &Self) -> Self {
         if self.den == 1 && other.den == 1 {
             return Self::from_integer(&self.num - &other.num);
         }
@@ -214,7 +214,7 @@ impl BigVal {
 
     /// Borrow-based multiplication. Integer x integer stays integer without a
     /// GCD; mixed/rational products fall back to canonicalisation.
-    pub fn mul_ref(&self, other: &Self) -> Self {
+    pub fn mul_borrowed(&self, other: &Self) -> Self {
         // The fused radix-4 50-bit f64 NTT (`coeff::sd_ntt`) is A/B-tested
         // here: it needs ~0.60 ms at 131072 bits, while malachite-nz 0.15's
         // SIMD FFT needs ~0.10 ms, so the exact fallback stays authoritative.
@@ -229,7 +229,7 @@ impl BigVal {
     /// Exact integer division: `Some(q)` only when `self == q * other` and
     /// `q` is an integer. Returns `None` for division by zero or a non-integral
     /// quotient.
-    pub fn div_exact_ref(&self, other: &Self) -> Option<Self> {
+    pub fn div_exact_borrowed(&self, other: &Self) -> Option<Self> {
         if other.is_zero() {
             return None;
         }
@@ -251,15 +251,15 @@ impl BigVal {
     }
 
     pub fn add(&self, other: &Self) -> Self {
-        self.add_ref(other)
+        self.add_borrowed(other)
     }
 
     pub fn sub(&self, other: &Self) -> Self {
-        self.sub_ref(other)
+        self.sub_borrowed(other)
     }
 
     pub fn mul(&self, other: &Self) -> Self {
-        self.mul_ref(other)
+        self.mul_borrowed(other)
     }
 
     pub fn div(&self, other: &Self) -> Option<Self> {

@@ -948,13 +948,11 @@ impl PyMatrix {
         let worker = Arc::clone(&ctx);
         let m = self.m.clone();
         let rhs = self.rhs_entries(b)?;
-        let result = py.detach(
-            move || -> PyResult<Option<zym_linalg::GuardedSolveResult>> {
-                let arena = worker.read()?;
-                m.solve_guarded(&arena, &rhs)
-                    .map_err(|e| value(format!("solve_guarded failed: {e:?}")))
-            },
-        )?;
+        let result = py.detach(move || -> PyResult<Option<zym_linalg::GuardedSolution>> {
+            let arena = worker.read()?;
+            m.solve_guarded(&arena, &rhs)
+                .map_err(|e| value(format!("solve_guarded failed: {e:?}")))
+        })?;
         {
             let Some(guarded) = result else {
                 return Ok(py.None());

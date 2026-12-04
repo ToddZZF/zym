@@ -30,7 +30,7 @@
 use hashbrown::{HashMap, HashSet};
 use zym_core::{Arena, ExprId, Op, RegionKind, SymbolId};
 
-use crate::ir::{coeff_to_f64, CompileOptions, Compiler, FlatProgram};
+use crate::ir::{coeff_to_f64, CompileConfig, Compiler, FlatProgram};
 use crate::norm::{const_info, mix, ordered_children};
 use crate::{CompiledProgram, JitError};
 
@@ -123,7 +123,7 @@ impl SkeletonCache {
         arena: &Arena,
         inputs: &[ExprId],
         outputs: &[ExprId],
-        opts: CompileOptions,
+        opts: CompileConfig,
     ) -> Result<CompiledProgram, JitError> {
         self.compile_roles(arena, inputs, &[], outputs, opts)
     }
@@ -137,7 +137,7 @@ impl SkeletonCache {
         inputs: &[ExprId],
         params: &[ExprId],
         outputs: &[ExprId],
-        opts: CompileOptions,
+        opts: CompileConfig,
     ) -> Result<CompiledProgram, JitError> {
         self.compile_roles(arena, inputs, params, outputs, opts)
     }
@@ -148,7 +148,7 @@ impl SkeletonCache {
         inputs: &[ExprId],
         params: &[ExprId],
         outputs: &[ExprId],
-        opts: CompileOptions,
+        opts: CompileConfig,
     ) -> Result<CompiledProgram, JitError> {
         if opts.fp30_prime.is_some() || outputs.is_empty() {
             self.fallbacks += 1;
@@ -272,7 +272,7 @@ fn lower_multi(
     inputs: &[ExprId],
     params: &[ExprId],
     outputs: &[ExprId],
-    opts: CompileOptions,
+    opts: CompileConfig,
 ) -> Result<FlatProgram, JitError> {
     let vars: Vec<SymbolId> = inputs
         .iter()
@@ -289,7 +289,7 @@ fn key_id(key: &Key) -> u64 {
     key.structure ^ key.shape.rotate_left(23)
 }
 
-const fn option_flags(opts: CompileOptions) -> u8 {
+const fn option_flags(opts: CompileConfig) -> u8 {
     (opts.enable_cpe as u8) | ((opts.enable_fma as u8) << 1) | ((opts.enable_slot_reuse as u8) << 2)
 }
 

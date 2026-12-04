@@ -18,7 +18,7 @@ pub(crate) fn sym_expr(arena: &Arena, name: &str) -> ExprId {
 
 #[inline]
 pub(crate) fn const_expr(arena: &Arena, id: ConstId) -> ExprId {
-    arena.const_in(B::Base, id)
+    arena.const_in_region(B::Base, id)
 }
 
 #[inline]

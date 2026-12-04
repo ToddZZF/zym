@@ -41,62 +41,62 @@ zym-groebner = { path = "crates/zym-groebner" }
 zym-syntax = { path = "crates/zym-syntax" }
 
 [[bench]]
-name = "p0_arena_intern"
-path = "benches/p0_arena_intern.rs"
+name = "arena_intern"
+path = "benches/arena_intern.rs"
 harness = false
 
 [[bench]]
-name = "p1_mpoly_mul"
-path = "benches/p1_mpoly_mul.rs"
+name = "mpoly_mul"
+path = "benches/mpoly_mul.rs"
 harness = false
 
 [[bench]]
-name = "p2_gpu_ntt_radix"
-path = "benches/p2_gpu_ntt_radix.rs"
+name = "gpu_ntt_radix"
+path = "benches/gpu_ntt_radix.rs"
 harness = false
 
 [[bench]]
-name = "p3_modular_gcd_linalg"
-path = "benches/p3_modular_gcd_linalg.rs"
+name = "modular_gcd_linalg"
+path = "benches/modular_gcd_linalg.rs"
 harness = false
 
 [[bench]]
-name = "p5_circuit_mna"
-path = "benches/p5_circuit_mna.rs"
+name = "circuit_mna"
+path = "benches/circuit_mna.rs"
 harness = false
 
 [[bench]]
-name = "p4_jit_eval"
-path = "benches/p4_jit_eval.rs"
+name = "jit_eval"
+path = "benches/jit_eval.rs"
 harness = false
 
 [[bench]]
-name = "p7b_native_jit"
-path = "benches/p7b_native_jit.rs"
+name = "native_jit"
+path = "benches/native_jit.rs"
 harness = false
 
 [[bench]]
-name = "p4_rules_simplify"
-path = "benches/p4_rules_simplify.rs"
+name = "rules_simplify"
+path = "benches/rules_simplify.rs"
 harness = false
 
 [[bench]]
-name = "p5c_calculus"
-path = "benches/p5c_calculus.rs"
+name = "calculus"
+path = "benches/calculus.rs"
 harness = false
 
 [[bench]]
-name = "p5d_groebner_linalg"
-path = "benches/p5d_groebner_linalg.rs"
+name = "groebner_linalg"
+path = "benches/groebner_linalg.rs"
 harness = false
 
 [[bench]]
-name = "p6_syntax"
-path = "benches/p6_syntax.rs"
+name = "syntax"
+path = "benches/syntax.rs"
 harness = false
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 rust-version = "1.100"
@@ -148,46 +148,56 @@ opt-level = 1
 opt-level = 1
 
 [[bench]]
-name = "p6_circuit_simp"
-path = "benches/p6_circuit_simp.rs"
+name = "circuit_simp"
+path = "benches/circuit_simp.rs"
 harness = false
 
 [[bench]]
-name = "p6c_multi_eval"
-path = "benches/p6c_multi_eval.rs"
+name = "multi_eval"
+path = "benches/multi_eval.rs"
 harness = false
 
 [[bench]]
-name = "c2_circuit_scale"
-path = "benches/c2_circuit_scale.rs"
+name = "circuit_scale"
+path = "benches/circuit_scale.rs"
 harness = false
 
 [[bench]]
-name = "p7a_simd_math"
-path = "benches/p7a_simd_math.rs"
+name = "simd_math"
+path = "benches/simd_math.rs"
 harness = false
 
 [[bench]]
-name = "r1_rational_perf"
-path = "benches/r1_rational_perf.rs"
+name = "rational_perf"
+path = "benches/rational_perf.rs"
 harness = false
 
 [[bench]]
-name = "c4_simd_sparse_ac"
-path = "benches/c4_simd_sparse_ac.rs"
+name = "simd_sparse_ac"
+path = "benches/simd_sparse_ac.rs"
 harness = false
 
 [[bench]]
-name = "c5_nonlinear_dc"
-path = "benches/c5_nonlinear_dc.rs"
+name = "nonlinear_dc"
+path = "benches/nonlinear_dc.rs"
 harness = false
 
 [[bench]]
-name = "c6_nonlinear_transient"
-path = "benches/c6_nonlinear_transient.rs"
+name = "nonlinear_transient"
+path = "benches/nonlinear_transient.rs"
 harness = false
 
 [[bench]]
-name = "c3_sag_asymptotic"
-path = "benches/c3_sag_asymptotic.rs"
+name = "sag_asymptotic"
+path = "benches/sag_asymptotic.rs"
+harness = false
+
+[[bench]]
+name = "mna_singularity"
+path = "benches/mna_singularity.rs"
+harness = false
+
+[[bench]]
+name = "modular_lu_kernel"
+path = "benches/modular_lu_kernel.rs"
 harness = false

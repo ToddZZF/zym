@@ -112,18 +112,18 @@ fn emit_complex(
     chop: bool,
 ) -> ExprId {
     if z.re.is_nan() || z.im.is_nan() {
-        return arena.const_in(region, ConstId::NaN);
+        return arena.const_in_region(region, ConstId::NaN);
     }
     if !z.is_finite() {
         if z.im.is_zero() {
             if z.re.is_negative() {
-                return arena.const_in(region, ConstId::NegInfinity);
+                return arena.const_in_region(region, ConstId::NegInfinity);
             }
             if z.re.is_positive() {
-                return arena.const_in(region, ConstId::Infinity);
+                return arena.const_in_region(region, ConstId::Infinity);
             }
         }
-        return arena.const_in(region, ConstId::NaN);
+        return arena.const_in_region(region, ConstId::NaN);
     }
     let tiny = BigFloat::from_natural(Natural::from(1u32), false, 8 - prec as i64, prec);
     let real = z.im.is_zero() || (chop && z.im.abs().cmp(&tiny) == std::cmp::Ordering::Less);
@@ -585,7 +585,7 @@ mod tests {
     fn partial_evaluation_preserves_symbols() {
         let arena = Arena::new(4);
         let x = arena.intern_sym(RegionKind::Scratch, arena.symbol("x"));
-        let pi = arena.const_in(RegionKind::Scratch, ConstId::Pi);
+        let pi = arena.const_in_region(RegionKind::Scratch, ConstId::Pi);
         let pix = arena.mul(RegionKind::Scratch, &[pi, x]);
         let third = scratch_rat(&arena, 1, 3);
         let expr = arena.add(RegionKind::Scratch, &[pix, third]);

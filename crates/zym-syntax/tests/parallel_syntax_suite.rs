@@ -1,4 +1,4 @@
-//! Phase 6A.1: bidirectional circuit parallel syntax (`||` and `\parallel`).
+//! bidirectional circuit parallel syntax (`||` and `\parallel`).
 
 use zym_core::{Arena, ExprId, ExtKind, ExtNode, FunKind, LogicOp, RegionKind};
 use zym_syntax::{

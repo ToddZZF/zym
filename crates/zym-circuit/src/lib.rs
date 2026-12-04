@@ -65,7 +65,7 @@ pub enum CircuitError {
     Jit(zym_jit::JitError),
     /// A value could not be converted to the exact rational form required by
     /// the semi-symbolic tier.
-    BadValue,
+    NonRationalValue,
 }
 
 impl std::fmt::Display for CircuitError {
@@ -81,7 +81,7 @@ impl std::fmt::Display for CircuitError {
             Self::Unsupported(msg) => write!(f, "unsupported circuit request: {msg}"),
             Self::Linalg(e) => write!(f, "linear algebra error: {e:?}"),
             Self::Jit(e) => write!(f, "JIT error: {e}"),
-            Self::BadValue => write!(f, "element value could not be represented exactly"),
+            Self::NonRationalValue => write!(f, "element value could not be represented exactly"),
         }
     }
 }
@@ -118,19 +118,15 @@ impl From<zym_jit::JitError> for CircuitError {
     }
 }
 
-#[allow(deprecated)]
-pub use ac_plan::{
-    AcPlanOptions, AcSensitivitySweep, AcSimdMode, AcSweepError, ElemDerivStamp, SparseAcPlan,
-};
+pub use ac_plan::{AcPlanConfig, AcSensitivitySweep, AcSweepError, ElemDerivStamp, SparseAcPlan};
 pub use asymptotic::asymptotic_dominant;
 pub use batch::{
     compile_batch, compile_batch_parallel, solve_mna_batch, solve_semi_symbolic_batch,
     sweep_param_grid_complex_soa, sweep_param_grid_real, BatchCompileStats,
 };
-#[allow(deprecated)]
 pub use dc_nonlinear::{
-    DcAcCornersResult, DcBatchResult, DcSimdMode, DcSolveConfig, NonlinearAcTemplate,
-    NonlinearCurrent, NonlinearDcPlan, NonlinearNetlist,
+    DcAcCornersResult, DcBatchResult, DcSolveConfig, NonlinearAcTemplate, NonlinearCurrent,
+    NonlinearDcPlan, NonlinearNetlist,
 };
 pub use netlist::{BranchId, ElemValue, Element, Netlist, NodeId, Subcircuit, GND};
 pub use sag::{sag_simplify, SagConfig, SagReport, SagResult};
@@ -139,7 +135,7 @@ pub use stamp::ResistorStamp;
 pub use symbolic::{
     compile_transfer_with_sensitivities, solve_symbolic, solve_symbolic_branched,
     solve_symbolic_guarded, transfer_function, transfer_function_with_source, CompiledSensitivity,
-    GuardedTransfer, SymbolicSolveOptions,
+    GuardedTransfer, SymbolicSolveConfig,
 };
 pub use transient::{
     AdaptiveBatchResult, AdaptiveTransientResult, CornerScale, InitialCondition,

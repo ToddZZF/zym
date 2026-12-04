@@ -1,8 +1,8 @@
 //! Core stamping / solver smoke tests (expanded by the C2 suite).
 
 use zym_circuit::{
-    solve_semi_symbolic, transfer_function, AcPlanOptions, ElemValue, Element, Netlist, NodeId,
-    SparseAcPlan, SymbolicSolveOptions, GND,
+    solve_semi_symbolic, transfer_function, AcPlanConfig, ElemValue, Element, Netlist, NodeId,
+    SparseAcPlan, SymbolicSolveConfig, GND,
 };
 use zym_core::{Arena, ExprId, RegionKind, SymbolId};
 
@@ -64,7 +64,7 @@ fn symbolic_rc_lowpass() {
         GND,
         s,
         ExprId::ONE,
-        SymbolicSolveOptions::default(),
+        SymbolicSolveConfig::default(),
     )
     .unwrap();
     let s_expr = arena.intern_sym(B, s);
@@ -138,7 +138,7 @@ fn compiled_ac_rc_lowpass() {
     net.add_vsrc(vin, GND, 1i64);
     net.add_resistor(vin, out, 1000.0);
     net.add_capacitor(out, GND, 1.0e-9);
-    let plan = SparseAcPlan::compile(&net, AcPlanOptions::new(out, GND)).unwrap();
+    let plan = SparseAcPlan::compile(&net, AcPlanConfig::new(out, GND)).unwrap();
     for &omega in &[0.0, 10.0, 1000.0, 1.0e6] {
         let h = plan.solve_omega(omega).unwrap();
         let expected = cdiv([1.0, 0.0], [1.0, omega * 1000.0 * 1.0e-9]);

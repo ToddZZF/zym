@@ -358,7 +358,7 @@ fn diff_node(
 
 /// Differentiates `expr` with respect to `var`, interning the result in
 /// `region`.
-pub fn diff_in(arena: &Arena, region: RegionKind, expr: ExprId, var: SymbolId) -> ExprId {
+pub fn diff_in_region(arena: &Arena, region: RegionKind, expr: ExprId, var: SymbolId) -> ExprId {
     let mut memo = DIFF_MEMO.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
     memo.begin(arena);
     let mut stack: Vec<(ExprId, usize)> = vec![(expr, 0)];
@@ -390,7 +390,7 @@ pub fn diff_in(arena: &Arena, region: RegionKind, expr: ExprId, var: SymbolId) -
 /// subgraph, so a scratch scope plus promotion copies the same nodes and only
 /// adds the scope mutex.
 pub fn diff(arena: &Arena, expr: ExprId, var: SymbolId) -> ExprId {
-    diff_in(arena, RegionKind::Base, expr, var)
+    diff_in_region(arena, RegionKind::Base, expr, var)
 }
 
 /// Jacobian matrix `J[i][j] = d exprs[i] / d vars[j]`.

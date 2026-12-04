@@ -1,4 +1,4 @@
-//! Phase 3 GCD and squarefree-factorization acceptance tests.
+//! GCD and squarefree-factorization acceptance tests.
 
 use zym_core::{Arena, BigArena, Coeff8, Nmod};
 use zym_factor::{

@@ -1,4 +1,4 @@
-//! Phase 6A.1: first-class `ExtKind::Parallel` canonical constructor.
+//! first-class `ExtKind::Parallel` canonical constructor.
 
 use zym_core::{Arena, Coeff8, ConstId, ExprId, ExtKind, ExtNode, FeatFlags, RegionKind};
 
@@ -83,21 +83,21 @@ fn parallel_flattens_nested_nodes() {
 fn parallel_identities_and_absorbers() {
     let arena = Arena::new(1);
     let a = sym(&arena, "a");
-    let oo = arena.const_in(B, ConstId::Infinity);
-    let neg_oo = arena.const_in(B, ConstId::NegInfinity);
-    let nan = arena.const_in(B, ConstId::NaN);
+    let oo = arena.const_in_region(B, ConstId::Infinity);
+    let neg_oo = arena.const_in_region(B, ConstId::NegInfinity);
+    let nan = arena.const_in_region(B, ConstId::NaN);
 
     assert_eq!(arena.parallel(B, &[a, oo]), a);
     assert_eq!(arena.parallel(B, &[neg_oo, a]), a);
     assert_eq!(arena.parallel(B, &[a, ExprId::ZERO]), ExprId::ZERO);
     assert_eq!(
         arena.parallel(B, &[a, nan]),
-        arena.const_in(B, ConstId::NaN)
+        arena.const_in_region(B, ConstId::NaN)
     );
     // Only open circuits: the parallel identity.
     assert_eq!(
         arena.parallel(B, &[oo, neg_oo]),
-        arena.const_in(B, ConstId::Infinity)
+        arena.const_in_region(B, ConstId::Infinity)
     );
     // Short circuit wins over the open circuit.
     assert_eq!(arena.parallel(B, &[ExprId::ZERO, oo]), ExprId::ZERO);

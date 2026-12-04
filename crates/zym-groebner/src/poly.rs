@@ -147,13 +147,13 @@ impl Field for QField {
         BigVal::from_i64(v)
     }
     fn add(&self, a: &BigVal, b: &BigVal) -> BigVal {
-        a.add_ref(b)
+        a.add_borrowed(b)
     }
     fn sub(&self, a: &BigVal, b: &BigVal) -> BigVal {
-        a.sub_ref(b)
+        a.sub_borrowed(b)
     }
     fn mul(&self, a: &BigVal, b: &BigVal) -> BigVal {
-        a.mul_ref(b)
+        a.mul_borrowed(b)
     }
     fn div(&self, a: &BigVal, b: &BigVal) -> BigVal {
         assert!(!b.is_zero(), "division by zero in Q");

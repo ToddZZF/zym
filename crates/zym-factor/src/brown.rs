@@ -577,7 +577,7 @@ pub fn gcd_z_core(a: &MPoly, b: &MPoly, arena: &Arena, sparse: bool) -> MPoly {
     // CRT in order (preserving the degree-drop reset and early-termination
     // rules). Small inputs stay sequential: an image gcd already uses Rayon
     // internally, and outer parallelism measured 2–3x slower for the 3-variable
-    // benchmark cases (see `p3_modular_gcd_linalg`).
+    // benchmark cases (see `modular_gcd_linalg`).
     const PARALLEL_GCD_MIN_TERMS: usize = 1024;
     let chunk = if a.len().max(b.len()) >= PARALLEL_GCD_MIN_TERMS {
         zym_core::parallel::par_width().max(1)

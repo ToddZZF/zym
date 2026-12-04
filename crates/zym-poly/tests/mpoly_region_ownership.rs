@@ -1,4 +1,4 @@
-//! P0-1 regression: `MPoly` must read/write coefficients in the `BigArena`
+//! Regression: `MPoly` must read/write coefficients in the `BigArena`
 //! owned by its `MPolyCtx`, never a hard-coded `base_big`.
 //!
 //! The audit reproducer populated `base_big` with decoys, built a Scratch
@@ -30,13 +30,13 @@ fn scratch_polynomial_does_not_read_base_big_decoys() {
     let cc = arena.mul(S, &[c1, c2]);
     let expr = arena.mul(S, &[cc, x]);
 
-    let p = MPoly::from_dag_in(&arena, S, expr, &[x], Ordering::Lex).expect("polynomial");
+    let p = MPoly::from_dag_in_region(&arena, S, expr, &[x], Ordering::Lex).expect("polynomial");
     assert_eq!(p.ctx.region, S, "conversion must keep the Scratch owner");
     assert_eq!(p.len(), 1);
     assert!(p.coeffs[0].is_big() && p.coeffs[0].is_scratch_big());
 
     let out = p.to_dag(&arena, S, &[x]);
-    let back = MPoly::from_dag_in(&arena, S, out, &[x], Ordering::Lex).expect("round trip");
+    let back = MPoly::from_dag_in_region(&arena, S, out, &[x], Ordering::Lex).expect("round trip");
     let expected = Coeff8::from_i128((1i128 << 62) * ((1i128 << 62) + 12345), &arena.scratch_big);
     assert!(
         back.coeffs[0].content_eq(expected, &arena.scratch_big),
@@ -65,9 +65,9 @@ fn scratch_polynomial_with_empty_base_big() {
     );
     let expr = arena.mul(S, &[arena.mul(S, &[c1, c2]), x]);
 
-    let p = MPoly::from_dag_in(&arena, S, expr, &[x], Ordering::Lex).expect("polynomial");
+    let p = MPoly::from_dag_in_region(&arena, S, expr, &[x], Ordering::Lex).expect("polynomial");
     let out = p.to_dag(&arena, S, &[x]);
-    let back = MPoly::from_dag_in(&arena, S, out, &[x], Ordering::Lex).expect("round trip");
+    let back = MPoly::from_dag_in_region(&arena, S, out, &[x], Ordering::Lex).expect("round trip");
 
     let expected = Coeff8::from_i128((1i128 << 62) * ((1i128 << 62) + 12345), &arena.scratch_big);
     assert!(back.coeffs[0].content_eq(expected, &arena.scratch_big));
@@ -84,7 +84,7 @@ fn generator_region_does_not_change_conversion() {
     let xb = arena.intern_sym(B, sym);
     let xs = arena.intern_sym(S, sym);
     let expr = arena.add(S, &[arena.mul(S, &[arena.int(S, 2), xs]), arena.int(S, 7)]);
-    let p = MPoly::from_dag_in(&arena, S, expr, &[xb], Ordering::Lex).expect("polynomial");
+    let p = MPoly::from_dag_in_region(&arena, S, expr, &[xb], Ordering::Lex).expect("polynomial");
     let out = p.to_dag(&arena, S, &[xs]);
     assert_ne!(out, ExprId::ZERO);
 }

@@ -6,8 +6,8 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyComplex, PyDict, PyList};
 use zym_circuit::{
-    AcPlanOptions, DcSolveConfig, Netlist, NodeId, NonlinearDcPlan, NonlinearNetlist, SimdMode,
-    SparseAcPlan, SymbolicSolveOptions,
+    AcPlanConfig, DcSolveConfig, Netlist, NodeId, NonlinearDcPlan, NonlinearNetlist, SimdMode,
+    SparseAcPlan, SymbolicSolveConfig,
 };
 use zym_core::{ExprId, RegionKind, SymbolId};
 
@@ -299,7 +299,7 @@ impl PyNetlist {
     #[pyo3(signature = (freq, *, resistor_mode=None))]
     fn solve_symbolic(&self, freq: &PyExpr, resistor_mode: Option<&str>) -> PyResult<Vec<PyExpr>> {
         let freq = symbol_of(freq)?;
-        let opts = SymbolicSolveOptions {
+        let opts = SymbolicSolveConfig {
             resistor: resistor_stamp(resistor_mode)?,
         };
         let solution = {
@@ -333,7 +333,7 @@ impl PyNetlist {
             }
             None => ExprId::ONE,
         };
-        let options = SymbolicSolveOptions {
+        let options = SymbolicSolveConfig {
             resistor: resistor_stamp(resistor_mode)?,
         };
         let transfer = {
@@ -414,7 +414,7 @@ impl PyNetlist {
     ) -> PyResult<PyAcPlan> {
         let plan = SparseAcPlan::compile(
             &self.net,
-            AcPlanOptions {
+            AcPlanConfig {
                 out_p: NodeId(out_p),
                 out_n: NodeId(out_n),
                 excitation,
@@ -619,7 +619,7 @@ impl PyAcPlan {
 }
 
 // ======================================================================
-// Batch C3: SAG + asymptotic dominant-term truncation
+// SAG + asymptotic dominant-term truncation
 // ======================================================================
 
 fn read_symbol_list(
@@ -1137,9 +1137,9 @@ impl PyNonlinearNetlist {
 
     /// Compiles the merged topology, exact symbolic Jacobian and factorisation
     /// schedule once.
-    fn compile_dc_plan(&self) -> PyResult<PyDcPlan> {
+    fn compile_dc_plan(&self) -> PyResult<PyNonlinearDcPlan> {
         let plan = NonlinearDcPlan::compile(&self.net).map_err(map_error)?;
-        Ok(PyDcPlan { plan })
+        Ok(PyNonlinearDcPlan { plan })
     }
     /// Adds an independent voltage source driven by a waveform dict (or a
     /// `zym.Expr` of the time symbol).
@@ -1252,7 +1252,7 @@ impl PyNonlinearNetlist {
         h_min: f64,
         h_max: f64,
         max_steps: usize,
-    ) -> PyResult<PyTransientPlan> {
+    ) -> PyResult<PyNonlinearTransientPlan> {
         let values = match ic_values {
             Some(obj) => Some(read_f64s(obj)?),
             None => None,
@@ -1275,18 +1275,18 @@ impl PyNonlinearNetlist {
         };
         let plan =
             zym_circuit::NonlinearTransientPlan::compile(&self.net, config).map_err(map_error)?;
-        Ok(PyTransientPlan { plan })
+        Ok(PyNonlinearTransientPlan { plan })
     }
 }
 
 /// A compiled nonlinear DC / PVT plan.
-#[pyclass(name = "DcPlan", module = "zym")]
-pub struct PyDcPlan {
+#[pyclass(name = "NonlinearDcPlan", module = "zym")]
+pub struct PyNonlinearDcPlan {
     plan: NonlinearDcPlan,
 }
 
 #[pymethods]
-impl PyDcPlan {
+impl PyNonlinearDcPlan {
     #[getter]
     fn unknowns(&self) -> usize {
         self.plan.unknowns()
@@ -1427,7 +1427,7 @@ impl PyDcPlan {
     ) -> PyResult<PyAcPlan> {
         let dc = read_f64s(dc_solution)?;
         let params = read_f64s(params)?;
-        let options = AcPlanOptions {
+        let options = AcPlanConfig {
             out_p: NodeId(out_p),
             out_n: NodeId(out_n),
             excitation,
@@ -1441,7 +1441,7 @@ impl PyDcPlan {
 }
 
 // ----------------------------------------------------------------------
-// Batch C6: compiled nonlinear transient simulation
+// compiled nonlinear transient simulation
 // ----------------------------------------------------------------------
 
 fn transient_stats(
@@ -1611,13 +1611,13 @@ impl PyNonlinearNetlist {
 }
 
 /// A compiled nonlinear transient plan.
-#[pyclass(name = "TransientPlan", module = "zym")]
-pub struct PyTransientPlan {
+#[pyclass(name = "NonlinearTransientPlan", module = "zym")]
+pub struct PyNonlinearTransientPlan {
     plan: zym_circuit::NonlinearTransientPlan,
 }
 
 #[pymethods]
-impl PyTransientPlan {
+impl PyNonlinearTransientPlan {
     #[getter]
     fn unknowns(&self) -> usize {
         self.plan.unknowns()

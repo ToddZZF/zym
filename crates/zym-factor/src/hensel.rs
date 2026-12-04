@@ -18,7 +18,7 @@ use zym_core::{Arena, BigArena, BigVal, Coeff8};
 use zym_poly::mpoly::MPoly;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum HliftError {
+pub enum HenselLiftError {
     NotUnivariate,
     NotMonic,
     NotCongruent,
@@ -40,28 +40,28 @@ pub fn hlift_quartic2(
     prime: u64,
     digits: u32,
     arena: &Arena,
-) -> Result<(MPoly, MPoly), HliftError> {
+) -> Result<(MPoly, MPoly), HenselLiftError> {
     assert!(prime > 1);
     let p = prime;
     let fd = dense_from_mpoly(f, arena)?;
     let mut gd = dense_from_mpoly(g, arena)?;
     let mut hd = dense_from_mpoly(h, arena)?;
     if !is_monic(&fd) || !is_monic(&gd) || !is_monic(&hd) {
-        return Err(HliftError::NotMonic);
+        return Err(HenselLiftError::NotMonic);
     }
     if gd.len() + hd.len() - 2 != fd.len() - 1 {
-        return Err(HliftError::DegreeMismatch);
+        return Err(HenselLiftError::DegreeMismatch);
     }
     let gp = poly_mod_p(&gd, p);
     let hp = poly_mod_p(&hd, p);
     let fp = poly_mod_p(&fd, p);
     let prod = mul_mod(&gp, &hp, p);
     if !poly_eq(&prod, &fp) {
-        return Err(HliftError::NotCongruent);
+        return Err(HenselLiftError::NotCongruent);
     }
     let (gcd, _s, t) = egcd_mod(&gp, &hp, p);
     if gcd.len() != 1 || gcd[0] != 1 {
-        return Err(HliftError::NotCoprime);
+        return Err(HenselLiftError::NotCoprime);
     }
 
     let mut m = Integer::from(p);
@@ -70,7 +70,7 @@ pub fn hlift_quartic2(
     while m < target {
         guard += 1;
         if guard > 1_000_000 {
-            return Err(HliftError::NoConvergence);
+            return Err(HenselLiftError::NoConvergence);
         }
         // Residual digit.
         let prod = poly_mul_int(&gd, &hd);
@@ -79,7 +79,7 @@ pub fn hlift_quartic2(
             let diff = &fd[i] - prod.get(i).cloned().unwrap_or_else(|| Integer::from(0u32));
             let q = &diff / &m;
             if &q * &m != diff {
-                return Err(HliftError::NoConvergence);
+                return Err(HenselLiftError::NoConvergence);
             }
             e[i] = int_mod_u64(&q, p);
         }
@@ -91,7 +91,7 @@ pub fn hlift_quartic2(
         let num = sub_mod(&e, &dg_h, p);
         let (dh, r) = divrem_mod(&num, &gp, p);
         if !r.is_empty() {
-            return Err(HliftError::NoConvergence);
+            return Err(HenselLiftError::NoConvergence);
         }
         // Update the lifted factors modulo m*p.
         let next_m = &m * Integer::from(p);
@@ -102,7 +102,7 @@ pub fn hlift_quartic2(
 
     let prod = poly_mul_int(&gd, &hd);
     if !poly_eq_int(&prod, &fd) {
-        return Err(HliftError::NoConvergence);
+        return Err(HenselLiftError::NoConvergence);
     }
     Ok((
         dense_to_mpoly(&gd, &f.ctx, arena),
@@ -114,9 +114,9 @@ pub fn hlift_quartic2(
 // Integer dense polynomials
 // ----------------------------------------------------------------------
 
-fn dense_from_mpoly(p: &MPoly, arena: &Arena) -> Result<Vec<Integer>, HliftError> {
+fn dense_from_mpoly(p: &MPoly, arena: &Arena) -> Result<Vec<Integer>, HenselLiftError> {
     if p.ctx.nvars != 1 {
-        return Err(HliftError::NotUnivariate);
+        return Err(HenselLiftError::NotUnivariate);
     }
     let deg = p.max_per_var()[0] as usize;
     let mut dense = vec![Integer::from(0u32); deg + 1];
@@ -125,7 +125,7 @@ fn dense_from_mpoly(p: &MPoly, arena: &Arena) -> Result<Vec<Integer>, HliftError
         p.ctx.unpack(p.exps_of(i), &mut vars);
         let v = p.coeffs[i].to_bigval(&arena.base_big);
         if v.den != 1 {
-            return Err(HliftError::NonIntegerCoefficient);
+            return Err(HenselLiftError::NonIntegerCoefficient);
         }
         dense[vars[0] as usize] += v.num;
     }
@@ -367,16 +367,16 @@ pub fn hensel_lift_univariate(
     prime: u64,
     digits: u32,
     arena: &Arena,
-) -> Result<Vec<MPoly>, HliftError> {
+) -> Result<Vec<MPoly>, HenselLiftError> {
     let fd = dense_from_mpoly(f, arena)?;
     if factors.is_empty() {
-        return Err(HliftError::DegreeMismatch);
+        return Err(HenselLiftError::DegreeMismatch);
     }
     let mut gs: Vec<Vec<Integer>> = Vec::with_capacity(factors.len());
     for g in factors {
         let d = dense_from_mpoly(g, arena)?;
         if !is_monic(&d) {
-            return Err(HliftError::NotMonic);
+            return Err(HenselLiftError::NotMonic);
         }
         gs.push(d);
     }
@@ -399,7 +399,7 @@ pub fn hensel_lift_univariate_dense(
     gs: &[Vec<Integer>],
     prime: u64,
     digits: u32,
-) -> Result<Vec<Vec<Integer>>, HliftError> {
+) -> Result<Vec<Vec<Integer>>, HenselLiftError> {
     if u64_hensel_enabled() {
         if let Some(fast) = hensel_lift_univariate_dense_u64(fd, gs, prime, digits) {
             return Ok(fast);
@@ -415,29 +415,29 @@ pub(crate) fn hensel_lift_univariate_dense_integer(
     gs: &[Vec<Integer>],
     prime: u64,
     digits: u32,
-) -> Result<Vec<Vec<Integer>>, HliftError> {
+) -> Result<Vec<Vec<Integer>>, HenselLiftError> {
     if prime < 2 {
-        return Err(HliftError::NoConvergence);
+        return Err(HenselLiftError::NoConvergence);
     }
     if fd.is_empty() {
-        return Err(HliftError::NotCongruent);
+        return Err(HenselLiftError::NotCongruent);
     }
     if gs.is_empty() {
-        return Err(HliftError::DegreeMismatch);
+        return Err(HenselLiftError::DegreeMismatch);
     }
     for g in gs {
         if !is_monic(g) {
-            return Err(HliftError::NotMonic);
+            return Err(HenselLiftError::NotMonic);
         }
     }
     let total_deg: usize = gs.iter().map(|g| g.len() - 1).sum();
     if total_deg != fd.len() - 1 {
-        return Err(HliftError::DegreeMismatch);
+        return Err(HenselLiftError::DegreeMismatch);
     }
     let c = fd[fd.len() - 1].clone();
     let p = prime;
     if int_mod_u64(&c, p) == 0 {
-        return Err(HliftError::NotCongruent);
+        return Err(HenselLiftError::NotCongruent);
     }
     let fp = poly_mod_p_vec(fd, p);
     let gp: Vec<Vec<u64>> = gs.iter().map(|g| poly_mod_p_vec(g, p)).collect();
@@ -447,7 +447,7 @@ pub(crate) fn hensel_lift_univariate_dense_integer(
     }
     let new_prod = scale_mod(&prod, int_mod_u64(&c, p), p);
     if !poly_eq(&new_prod, &fp) {
-        return Err(HliftError::NotCongruent);
+        return Err(HenselLiftError::NotCongruent);
     }
 
     // Balanced binary product tree over the modular factors.
@@ -460,7 +460,7 @@ pub(crate) fn hensel_lift_univariate_dense_integer(
     while m < target {
         guard += 1;
         if guard > 4096 {
-            return Err(HliftError::NoConvergence);
+            return Err(HenselLiftError::NoConvergence);
         }
         // Doubling factor capped at the remaining precision.
         let remainder = &target / &m;
@@ -472,7 +472,7 @@ pub(crate) fn hensel_lift_univariate_dense_integer(
         let c_inv = scalar_inverse_mod(&c, &m2)?;
         let h = poly_mul_scalar_mod(fd, &c_inv, &m2);
         if !is_monic(&h) {
-            return Err(HliftError::NoConvergence);
+            return Err(HenselLiftError::NoConvergence);
         }
         lift_tree_node(_root, &h, &m, &q, &m2, &mut nodes)?;
         m = m2;
@@ -481,7 +481,7 @@ pub(crate) fn hensel_lift_univariate_dense_integer(
     let mut leaf_order = Vec::with_capacity(gs.len());
     collect_leaves(_root, &nodes, &mut leaf_order);
     if leaf_order.len() != gs.len() {
-        return Err(HliftError::DegreeMismatch);
+        return Err(HenselLiftError::DegreeMismatch);
     }
     let mut out = Vec::with_capacity(leaf_order.len());
     for leaf in leaf_order {
@@ -989,13 +989,13 @@ fn poly_divide_by_scalar_mod(
     a: &[Integer],
     m: &Integer,
     q: &Integer,
-) -> Result<Vec<Integer>, HliftError> {
+) -> Result<Vec<Integer>, HenselLiftError> {
     let zero = Integer::from(0u32);
     let mut out = Vec::with_capacity(a.len());
     for c in a {
         let (b, r) = (c / m, c % m);
         if r != zero {
-            return Err(HliftError::NoConvergence);
+            return Err(HenselLiftError::NoConvergence);
         }
         out.push(imod(&b, q));
     }
@@ -1044,12 +1044,12 @@ fn poly_mod_monic(a: &[Integer], b: &[Integer], m: &Integer) -> Option<Vec<Integ
     poly_divrem_monic_mod(a, b, m).map(|(_, r)| r)
 }
 
-fn scalar_inverse_mod(c: &Integer, m: &Integer) -> Result<Integer, HliftError> {
+fn scalar_inverse_mod(c: &Integer, m: &Integer) -> Result<Integer, HenselLiftError> {
     let c = imod(c, m);
     let (g, x, _y) = c.clone().extended_gcd(m.clone());
     let one = Natural::from(1u32);
     if g != one {
-        return Err(HliftError::NotCoprime);
+        return Err(HenselLiftError::NotCoprime);
     }
     Ok(imod(&x, m))
 }
@@ -1060,7 +1060,7 @@ fn build_lift_tree(
     hi: usize,
     p: u64,
     nodes: &mut Vec<HNode>,
-) -> Result<usize, HliftError> {
+) -> Result<usize, HenselLiftError> {
     if hi - lo == 1 {
         let idx = nodes.len();
         let prod: Vec<Integer> = leaves[lo].iter().map(|&c| Integer::from(c)).collect();
@@ -1099,7 +1099,7 @@ fn build_lift_tree(
     let prod = mul_mod(&lp, &rp, p);
     let (g, s, t) = egcd_mod(&lp, &rp, p);
     if g.len() != 1 || g[0] != 1 {
-        return Err(HliftError::NotCoprime);
+        return Err(HenselLiftError::NotCoprime);
     }
     let idx = nodes.len();
     nodes.push(HNode {
@@ -1135,7 +1135,7 @@ fn lift_tree_node(
     q: &Integer,
     m2: &Integer,
     nodes: &mut Vec<HNode>,
-) -> Result<(), HliftError> {
+) -> Result<(), HenselLiftError> {
     let (Some(l), Some(r)) = (nodes[idx].left, nodes[idx].right) else {
         nodes[idx].prod = poly_red(target, m2);
         return Ok(());
@@ -1151,14 +1151,15 @@ fn lift_tree_node(
     let rq = poly_red(&rp, q);
     let sq = poly_red(&nodes[idx].s, q);
     let tq = poly_red(&nodes[idx].t, q);
-    let u = poly_mod_monic(&poly_mul_mod(&e, &tq, q), &lq, q).ok_or(HliftError::NoConvergence)?;
+    let u =
+        poly_mod_monic(&poly_mul_mod(&e, &tq, q), &lq, q).ok_or(HenselLiftError::NoConvergence)?;
     let ur = poly_mul_mod(&u, &rq, q);
     let num = poly_sub_mod(&e, &ur, q);
-    let v = poly_exact_div_monic_mod(&num, &lq, q).ok_or(HliftError::NoConvergence)?;
+    let v = poly_exact_div_monic_mod(&num, &lq, q).ok_or(HenselLiftError::NoConvergence)?;
     let a = poly_lift_linear(&lp, m, &u, m2);
     let b = poly_lift_linear(&rp, m, &v, m2);
     if a.len() != lp.len() || b.len() != rp.len() {
-        return Err(HliftError::NoConvergence);
+        return Err(HenselLiftError::NoConvergence);
     }
     nodes[l].prod = a.clone();
     nodes[r].prod = b.clone();
@@ -1176,11 +1177,11 @@ fn lift_tree_node(
     let bq = poly_red(&b, q);
     let ds = match poly_mod_monic(&poly_mul_mod(&delta, &sq, q), &bq, q) {
         Some(d) => d,
-        None => return Err(HliftError::NoConvergence),
+        None => return Err(HenselLiftError::NoConvergence),
     };
     let ds_a = poly_mul_mod(&ds, &aq, q);
     let dt_num = poly_sub_mod(&delta, &ds_a, q);
-    let dt = poly_exact_div_monic_mod(&dt_num, &bq, q).ok_or(HliftError::NoConvergence)?;
+    let dt = poly_exact_div_monic_mod(&dt_num, &bq, q).ok_or(HenselLiftError::NoConvergence)?;
     nodes[idx].s = poly_lift_linear(&s_old, m, &ds, m2);
     nodes[idx].t = poly_lift_linear(&t_old, m, &dt, m2);
 
@@ -1472,7 +1473,7 @@ pub(crate) fn shift_nonmain(
     out
 }
 
-fn mpoly_to_zmap(p: &MPoly, main_var: usize, arena: &Arena) -> Result<ZMap, HliftError> {
+fn mpoly_to_zmap(p: &MPoly, main_var: usize, arena: &Arena) -> Result<ZMap, HenselLiftError> {
     let nz = p.ctx.nvars - 1;
     let mut map = ZMap::zero(nz);
     let mut vars = vec![0u64; p.ctx.nvars];
@@ -1490,7 +1491,7 @@ fn mpoly_to_zmap(p: &MPoly, main_var: usize, arena: &Arena) -> Result<ZMap, Hlif
             entry.resize(m + 1, Coeff8::ZERO);
         }
         if !entry[m].is_zero(&arena.base_big) {
-            return Err(HliftError::NonIntegerCoefficient);
+            return Err(HenselLiftError::NonIntegerCoefficient);
         }
         entry[m] = p.coeffs[i];
     }
@@ -1605,7 +1606,7 @@ pub fn hensel_lift_multivariate(
     factors: &[MPoly],
     l_targets: &[MPoly],
     arena: &Arena,
-) -> Result<Vec<MPoly>, HliftError> {
+) -> Result<Vec<MPoly>, HenselLiftError> {
     let _stage = zym_core::timer("hensel.multivar");
     // Single-word packings run on the flat `u64`-keyed representation, which
     // avoids the per-monomial `Vec<u64>` keys and the `MPoly` round-trips of
@@ -1636,10 +1637,10 @@ fn hensel_lift_multivariate_generic(
     factors: &[MPoly],
     l_targets: &[MPoly],
     arena: &Arena,
-) -> Result<Vec<MPoly>, HliftError> {
+) -> Result<Vec<MPoly>, HenselLiftError> {
     let big: &BigArena = &arena.base_big;
     if factors.is_empty() || factors.len() != l_targets.len() {
-        return Err(HliftError::DegreeMismatch);
+        return Err(HenselLiftError::DegreeMismatch);
     }
     let a = crate::zpoly::lc_in_var(f, main_var, arena);
     let mut target_prod = MPoly::one(&f.ctx);
@@ -1651,7 +1652,7 @@ fn hensel_lift_multivariate_generic(
     let mut a_norm = a.clone();
     a_norm.normalize(arena);
     if target_prod != a_norm {
-        return Err(HliftError::NotCongruent);
+        return Err(HenselLiftError::NotCongruent);
     }
     let f_shift = {
         let _t = zym_core::timer("hensel.shift_in");
@@ -1669,14 +1670,14 @@ fn hensel_lift_multivariate_generic(
         let shifted = shift_nonmain(l, main_var, alpha, true, arena);
         let map = mpoly_to_zmap(&shifted, main_var, arena)?;
         if map.terms.values().any(|v| v.len() != 1) {
-            return Err(HliftError::NotUnivariate);
+            return Err(HenselLiftError::NotUnivariate);
         }
         let v = map
             .terms
             .get(&zero_key)
             .map(|d| d[0])
             .filter(|c| !c.is_zero(big))
-            .ok_or(HliftError::NotCongruent)?;
+            .ok_or(HenselLiftError::NotCongruent)?;
         l_values.push(v);
         l_maps.push(map);
     }
@@ -1688,21 +1689,21 @@ fn hensel_lift_multivariate_generic(
             g.ctx.unpack(g.exps_of(i), &mut vars);
             for (j, &e) in vars.iter().enumerate() {
                 if j != main_var && e != 0 {
-                    return Err(HliftError::NotUnivariate);
+                    return Err(HenselLiftError::NotUnivariate);
                 }
             }
             dense[vars[main_var] as usize] = g.coeffs[i];
         }
         let dense = monic_coeff(dense, big);
         if deg_coeff(&dense).is_none() {
-            return Err(HliftError::DegreeMismatch);
+            return Err(HenselLiftError::DegreeMismatch);
         }
         gs.push(dense);
     }
     let total: usize = gs.iter().map(|g| g.len() - 1).sum();
     let f_deg = f_map.terms.values().map(|v| v.len() - 1).max().unwrap_or(0);
     if total != f_deg {
-        return Err(HliftError::DegreeMismatch);
+        return Err(HenselLiftError::DegreeMismatch);
     }
     // Initial factors G_i = L_i(z) * g_i.
     let mut lifted: Vec<ZMap> = Vec::with_capacity(gs.len());
@@ -1727,7 +1728,7 @@ fn hensel_lift_multivariate_generic(
     }
     let right = f_map.terms.get(&zero_key).cloned().unwrap_or_default();
     if dtrim(p0, big) != dtrim(right, big) {
-        return Err(HliftError::NotCongruent);
+        return Err(HenselLiftError::NotCongruent);
     }
     // Univariate Bézout inverses of (prod_{j != i} L_j(alpha)) * u_i mod g_i.
     let r = gs.len();
@@ -1746,18 +1747,18 @@ fn hensel_lift_multivariate_generic(
             }
         }
         if scalar.is_zero(big) {
-            return Err(HliftError::NotCongruent);
+            return Err(HenselLiftError::NotCongruent);
         }
         let au = dscale_coeff(&u, scalar, big);
         let au_mod = dmod_coeff(&au, &gs[i], big);
         let (g, s, _t) = egcd_coeff(&au_mod, &gs[i], big);
         if deg_coeff(&g) != Some(0) {
-            return Err(HliftError::NotCoprime);
+            return Err(HenselLiftError::NotCoprime);
         }
         let g0 = g[0];
         let inv_g = match Coeff8::ONE.div(g0, big) {
             Some(v) => v,
-            None => return Err(HliftError::NotCoprime),
+            None => return Err(HenselLiftError::NotCoprime),
         };
         let s: Vec<Coeff8> = s.iter().map(|&c| c.mul(inv_g, big)).collect();
         let s = dmod_coeff(&s, &gs[i], big);

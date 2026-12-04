@@ -10,7 +10,7 @@
 //! provides a clear nonzero witness.
 
 use zym_core::{Arena, ExprId, SymbolId, FOURIER_PRIMES};
-use zym_jit::{CompileOptions, CompiledProgram};
+use zym_jit::{CompileConfig, CompiledProgram};
 
 use crate::diff::free_symbols;
 
@@ -61,7 +61,7 @@ fn compile_many(
     arena: &Arena,
     exprs: &[ExprId],
     syms: &[SymbolId],
-    opts: CompileOptions,
+    opts: CompileConfig,
 ) -> Option<CompiledProgram> {
     let gens: Vec<ExprId> = syms
         .iter()
@@ -92,7 +92,7 @@ pub fn probably_equal(arena: &Arena, a: ExprId, b: ExprId, vars: &[SymbolId]) ->
             syms.push(s);
         }
     }
-    let opts = CompileOptions::default();
+    let opts = CompileConfig::default();
     let (Some(pa), Some(pb)) = (
         compile_many(arena, &[a], &syms, opts),
         compile_many(arena, &[b], &syms, opts),
@@ -118,18 +118,18 @@ pub fn probably_equal(arena: &Arena, a: ExprId, b: ExprId, vars: &[SymbolId]) ->
             arena,
             &[a],
             &syms,
-            CompileOptions {
+            CompileConfig {
                 fp30_prime: Some(FOURIER_PRIMES[0]),
-                ..CompileOptions::default()
+                ..CompileConfig::default()
             },
         ),
         compile_many(
             arena,
             &[b],
             &syms,
-            CompileOptions {
+            CompileConfig {
                 fp30_prime: Some(FOURIER_PRIMES[0]),
-                ..CompileOptions::default()
+                ..CompileConfig::default()
             },
         ),
     ) {
@@ -175,7 +175,7 @@ pub fn is_definitely_nonzero(arena: &Arena, f: ExprId, vars: &[SymbolId]) -> boo
             syms.push(s);
         }
     }
-    let opts = CompileOptions::default();
+    let opts = CompileConfig::default();
     let Some(pf) = compile_many(arena, &[f], &syms, opts) else {
         return false;
     };
@@ -194,9 +194,9 @@ pub fn is_definitely_nonzero(arena: &Arena, f: ExprId, vars: &[SymbolId]) -> boo
         arena,
         &[f],
         &syms,
-        CompileOptions {
+        CompileConfig {
             fp30_prime: Some(FOURIER_PRIMES[0]),
-            ..CompileOptions::default()
+            ..CompileConfig::default()
         },
     ) {
         if mf.program().supports_fp30 {

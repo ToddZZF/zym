@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use wasm_bindgen::prelude::*;
 use zym_circuit::{
-    AcPlanOptions, DcSolveConfig, ElemValue, Netlist, NodeId, NonlinearDcPlan, NonlinearNetlist,
-    SimdMode, SparseAcPlan, SymbolicSolveOptions,
+    AcPlanConfig, DcSolveConfig, ElemValue, Netlist, NodeId, NonlinearDcPlan, NonlinearNetlist,
+    ResistorStamp, SimdMode, SparseAcPlan, SymbolicSolveConfig,
 };
 use zym_core::{ExprId, RegionKind, SymbolId};
 
@@ -223,6 +223,41 @@ impl ZymNetlist {
             .map_err(|e| invalid(e.to_string()))
     }
 
+    /// Strict symbolic solve; returns every MNA unknown as a `ZymExpr` array.
+    ///
+    /// `resistorMode` is `"conductance"` (default) or `"branch"`, matching the
+    /// Rust `ResistorStamp` and the Python `Netlist.solve_symbolic`.
+    #[wasm_bindgen(js_name = solveSymbolic)]
+    pub fn solve_symbolic(
+        &self,
+        freq: &ZymExpr,
+        resistor_mode: Option<String>,
+    ) -> Result<js_sys::Array> {
+        if !Arc::ptr_eq(&freq.ctx, &self.ctx) {
+            return Err(invalid("freq must belong to this ZymContext"));
+        }
+        let freq = freq_symbol(freq)?;
+        let resistor = match resistor_mode.as_deref().unwrap_or("conductance") {
+            "conductance" => ResistorStamp::Conductance,
+            "branch" => ResistorStamp::Branch,
+            other => {
+                return Err(invalid(format!(
+                    "resistorMode must be 'conductance' or 'branch', got {other}"
+                )))
+            }
+        };
+        let solution = {
+            let arena = self.ctx.read()?;
+            zym_circuit::solve_symbolic(&arena, &self.net, freq, SymbolicSolveConfig { resistor })
+                .map_err(|e| invalid(e.to_string()))?
+        };
+        let out = js_sys::Array::new();
+        for id in solution {
+            out.push(&ZymExpr::new(Arc::clone(&self.ctx), id).into());
+        }
+        Ok(out)
+    }
+
     /// Guarded transfer `{ expr, nonDegeneracy }` or `null`.
     #[wasm_bindgen(js_name = solveSymbolicGuarded)]
     pub fn solve_symbolic_guarded(
@@ -254,7 +289,7 @@ impl ZymNetlist {
                 NodeId(out_n),
                 freq,
                 excitation,
-                SymbolicSolveOptions::default(),
+                SymbolicSolveConfig::default(),
             )
             .map_err(|e| invalid(e.to_string()))?
         };
@@ -279,10 +314,10 @@ impl ZymNetlist {
         out_n: u32,
         excitation: Option<usize>,
         gmin: Option<f64>,
-    ) -> Result<ZymAcPlan> {
+    ) -> Result<ZymSparseAcPlan> {
         let plan = SparseAcPlan::compile(
             &self.net,
-            AcPlanOptions {
+            AcPlanConfig {
                 out_p: NodeId(out_p),
                 out_n: NodeId(out_n),
                 excitation,
@@ -290,18 +325,18 @@ impl ZymNetlist {
             },
         )
         .map_err(|e| invalid(e.to_string()))?;
-        Ok(ZymAcPlan { plan })
+        Ok(ZymSparseAcPlan { plan })
     }
 }
 
 /// A compiled sparse complex AC plan.
 #[wasm_bindgen]
-pub struct ZymAcPlan {
+pub struct ZymSparseAcPlan {
     plan: SparseAcPlan,
 }
 
 #[wasm_bindgen]
-impl ZymAcPlan {
+impl ZymSparseAcPlan {
     #[wasm_bindgen(getter)]
     pub fn unknowns(&self) -> usize {
         self.plan.unknowns()
@@ -402,7 +437,7 @@ fn _coerce(ctx: &Arc<CtxState>, arena: &zym_core::Arena, v: &JsValue) -> Result<
 }
 
 // ======================================================================
-// Batch C3: SAG + asymptotic dominant-term truncation
+// SAG + asymptotic dominant-term truncation
 // ======================================================================
 
 fn read_float_rows(value: &JsValue, what: &str) -> Result<Vec<Vec<f64>>> {
@@ -877,20 +912,20 @@ impl ZymNonlinearNetlist {
     }
 
     #[wasm_bindgen(js_name = compileDcPlan)]
-    pub fn compile_dc_plan(&self) -> Result<ZymDcPlan> {
+    pub fn compile_dc_plan(&self) -> Result<ZymNonlinearDcPlan> {
         let plan = NonlinearDcPlan::compile(&self.net).map_err(|e| invalid(e.to_string()))?;
-        Ok(ZymDcPlan { plan })
+        Ok(ZymNonlinearDcPlan { plan })
     }
 }
 
 /// A compiled nonlinear DC / PVT plan.
 #[wasm_bindgen]
-pub struct ZymDcPlan {
+pub struct ZymNonlinearDcPlan {
     plan: NonlinearDcPlan,
 }
 
 #[wasm_bindgen]
-impl ZymDcPlan {
+impl ZymNonlinearDcPlan {
     #[wasm_bindgen(getter)]
     pub fn unknowns(&self) -> usize {
         self.plan.unknowns()
@@ -1027,8 +1062,8 @@ impl ZymDcPlan {
         out_n: u32,
         excitation: Option<usize>,
         gmin: Option<f64>,
-    ) -> Result<ZymAcPlan> {
-        let options = AcPlanOptions {
+    ) -> Result<ZymSparseAcPlan> {
+        let options = AcPlanConfig {
             out_p: NodeId(out_p),
             out_n: NodeId(out_n),
             excitation,
@@ -1038,12 +1073,12 @@ impl ZymDcPlan {
             .plan
             .linearize_ac_plan(&dc_solution.to_vec(), &params.to_vec(), options)
             .map_err(|e| invalid(e.to_string()))?;
-        Ok(ZymAcPlan { plan })
+        Ok(ZymSparseAcPlan { plan })
     }
 }
 
 // ----------------------------------------------------------------------
-// Batch C6: compiled nonlinear transient simulation
+// compiled nonlinear transient simulation
 // ----------------------------------------------------------------------
 
 fn transient_method(name: &str) -> Result<zym_circuit::TransientMethod> {
@@ -1121,7 +1156,7 @@ impl ZymNonlinearNetlist {
         method: &str,
         ic: &str,
         ic_values: Option<js_sys::Float64Array>,
-    ) -> Result<ZymTransientPlan> {
+    ) -> Result<ZymNonlinearTransientPlan> {
         let initial = match ic {
             "zero" => zym_circuit::InitialCondition::Zero,
             "dc" | "dcop" | "op" => zym_circuit::InitialCondition::DcOp,
@@ -1143,18 +1178,18 @@ impl ZymNonlinearNetlist {
         };
         let plan = zym_circuit::NonlinearTransientPlan::compile(&self.net, config)
             .map_err(|e| invalid(e.to_string()))?;
-        Ok(ZymTransientPlan { plan })
+        Ok(ZymNonlinearTransientPlan { plan })
     }
 }
 
 /// A compiled nonlinear transient plan.
 #[wasm_bindgen]
-pub struct ZymTransientPlan {
+pub struct ZymNonlinearTransientPlan {
     plan: zym_circuit::NonlinearTransientPlan,
 }
 
 #[wasm_bindgen]
-impl ZymTransientPlan {
+impl ZymNonlinearTransientPlan {
     #[wasm_bindgen(getter)]
     pub fn unknowns(&self) -> usize {
         self.plan.unknowns()

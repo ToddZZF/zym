@@ -1,4 +1,4 @@
-//! Phase 4.5 acceptance: monotonic TRS soundness, zero-bloat properties,
+//! monotonic TRS soundness, zero-bloat properties,
 //! skeleton normalization, branch-cut traps and scratch hygiene.
 
 use std::collections::HashMap;
@@ -537,8 +537,8 @@ fn extract_skeleton_masks_float_and_const_ext_leaves() {
     assert_eq!(s1.consts, vec![1.5]);
     assert_eq!(s2.consts, vec![2.5]);
 
-    let pi = arena.const_in(RegionKind::Base, zym_core::ConstId::Pi);
-    let e = arena.const_in(RegionKind::Base, zym_core::ConstId::E);
+    let pi = arena.const_in_region(RegionKind::Base, zym_core::ConstId::Pi);
+    let e = arena.const_in_region(RegionKind::Base, zym_core::ConstId::E);
     let p1 = extract_skeleton(&arena, arena.mul(RegionKind::Base, &[x, pi]));
     let p2 = extract_skeleton(&arena, arena.mul(RegionKind::Base, &[x, e]));
     assert_eq!(p1.skeleton_hash, p2.skeleton_hash);

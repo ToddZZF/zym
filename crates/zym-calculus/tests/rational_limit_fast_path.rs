@@ -39,9 +39,9 @@ fn is_zero(arena: &Arena, expr: ExprId) -> bool {
 
 fn infinity(arena: &Arena, negative: bool) -> ExprId {
     if negative {
-        arena.const_in(B, ConstId::NegInfinity)
+        arena.const_in_region(B, ConstId::NegInfinity)
     } else {
-        arena.const_in(B, ConstId::Infinity)
+        arena.const_in_region(B, ConstId::Infinity)
     }
 }
 
@@ -156,7 +156,7 @@ fn symbolic_leading_ratio_stays_symbolic() {
     let x = arena.intern_sym(B, x_sym);
     let a = sym(&arena, "a");
     let b = sym(&arena, "b");
-    let oo = arena.const_in(B, ConstId::Infinity);
+    let oo = arena.const_in_region(B, ConstId::Infinity);
     let ratio = div(
         &arena,
         add(&arena, &[mul(&arena, &[a, x]), arena.int(B, 1)]),

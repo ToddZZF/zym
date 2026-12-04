@@ -260,7 +260,7 @@ fn evalf_cancellation_sqrt_sin() {
     assert_abs_close(v, &bf("5e-21", p), "1e-38", p, "sqrt cancellation");
 
     // sin(pi) at 40 digits: pure real and below the chop threshold.
-    let pi = arena.const_in(RegionKind::Base, ConstId::Pi);
+    let pi = arena.const_in_region(RegionKind::Base, ConstId::Pi);
     let sp = arena.fun(RegionKind::Base, FunKind::Sin, &[pi]);
     let out = zym_core::evalf_mp(&arena, RegionKind::Base, sp, p, true);
     let v = if let Some(bf) = arena.bigfloat_of(out) {
@@ -281,7 +281,7 @@ fn evalf_scratch_leak_and_partial() {
     {
         let _scope = ScratchScope::enter(&arena);
         let x = arena.intern_sym(RegionKind::Scratch, arena.symbol("x"));
-        let pi = arena.const_in(RegionKind::Scratch, ConstId::Pi);
+        let pi = arena.const_in_region(RegionKind::Scratch, ConstId::Pi);
         let pix = arena.mul(RegionKind::Scratch, &[pi, x]);
         let third = arena.intern_int(
             RegionKind::Scratch,

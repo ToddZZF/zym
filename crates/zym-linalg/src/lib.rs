@@ -24,13 +24,12 @@ pub use dense::{
 };
 pub use int_forms::{abs_det, hnf, lll, lll_with_delta, snf, IntFormsError, IntMatrix, LllResult};
 pub use modular_sparse::{sparse_echelon_mod, SparseEchelonRow};
-#[allow(deprecated)]
 pub use sparse::{
     compile_sparse_lu, compile_with_ordering, exact_min_degree_order, fill_for_order,
     markowitz_order, permutation_odd, solve_transfer_function, solve_transfer_function_with_report,
     solve_with_plan, solve_with_plan_cached, Coeff8Csr, CsrMatrix, ExprIdCsr, FourierPlan,
-    MnaError, MnaPlan, MnaReport, MnaSystem, ModMnaSimdMode, Ordering, SPoly, SPolyCsr,
-    SparseElimOp, SparseLuPlan, SparseSolveMod, SparseSolveScratch, TransferFunction,
+    MnaError, MnaPlan, MnaReport, MnaSystem, Ordering, SPoly, SPolyCsr, SparseElimOp, SparseLuPlan,
+    SparseSolveMod, SparseSolveScratch, TransferFunction,
 };
 pub use sparse::{mod_mna_simd_mode, mod_mna_width, set_mod_mna_simd_mode};
 pub use symbolic::{
@@ -38,6 +37,6 @@ pub use symbolic::{
     gauss_jordan_solve_matrix as sym_gauss_jordan_solve_matrix, inv as sym_inv,
     is_zero_rational_expr, nullspace, rational_function_signature, rref as sym_rref,
     simplify_rational_expr, solve as sym_solve, BranchConfig, BranchOutcome, GaussJordanError,
-    GaussJordanSolution, GuardedSolution, GuardedSolveResult, LinalgError, SolveBranch, SymMatrix,
+    GaussJordanSolution, GuardedSolution, LinalgError, SolveBranch, SymMatrix,
 };
 pub use zym_core::SimdMode;

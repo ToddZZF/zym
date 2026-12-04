@@ -1119,7 +1119,7 @@ fn cbrt_expr(arena: &Arena, region: RegionKind, arg: ExprId) -> ExprId {
 
 /// Primitive cube-root-of-unity `w = (-1 + sqrt(3) i) / 2`.
 fn omega(arena: &Arena, region: RegionKind) -> ExprId {
-    let i = arena.const_in(region, ConstId::I);
+    let i = arena.const_in_region(region, ConstId::I);
     let sqrt3 = sqrt_expr(arena, region, arena.int(region, 3));
     let im = arena.mul(region, &[arena.rat(region, 1, 2), i, sqrt3]);
     arena.add(region, &[arena.rat(region, -1, 2), im])

@@ -2,9 +2,7 @@
 //!
 //! The AC, nonlinear DC/transient and modular-MNA engines all expose the same
 //! diagnostic override grammar (`off`, `scalar`, `avx2`, `avx512`, `auto`).
-//! [`SimdMode`] is the single canonical enum; the historical per-module names
-//! (`AcSimdMode`, `DcSimdMode`, `ModMnaSimdMode`) are deprecated type aliases
-//! kept for source compatibility.
+//! [`SimdMode`] is the single canonical enum shared by every engine.
 
 /// Diagnostic SIMD backend selection.
 ///
@@ -25,21 +23,13 @@ pub enum SimdMode {
 }
 
 impl SimdMode {
-    /// Parses the unified override grammar.
+    /// Parses the unified override grammar from the environment variable `var`.
     ///
-    /// Reads `primary` first and falls back to `legacy` when the canonical
-    /// variable is unset. Values are case-insensitive: `auto`, `off`, `0`,
-    /// `scalar`, `avx2`, `avx512` and `avx-512`; anything unrecognised (and an
-    /// unset variable) selects [`SimdMode::Auto`].
-    pub fn from_env(primary: &str, legacy: Option<&str>) -> Self {
-        let value = match std::env::var(primary) {
-            Ok(value) => value,
-            Err(_) => match legacy {
-                Some(legacy) => std::env::var(legacy).unwrap_or_default(),
-                None => String::new(),
-            },
-        };
-        Self::parse(&value)
+    /// Values are case-insensitive: `auto`, `off`, `0`, `scalar`, `avx2`,
+    /// `avx512` and `avx-512`; anything unrecognised (and an unset variable)
+    /// selects [`SimdMode::Auto`].
+    pub fn from_env(var: &str) -> Self {
+        Self::parse(&std::env::var(var).unwrap_or_default())
     }
 
     /// Parses one override value (case-insensitive, surrounding whitespace

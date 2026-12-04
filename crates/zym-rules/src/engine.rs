@@ -1544,7 +1544,7 @@ fn complex_expr(ctx: &RuleCtx<'_>, z: Cplx) -> Option<ExprId> {
     let arena = ctx.arena;
     let region = ctx.region;
     let re = (z.re.0 != 0).then(|| rat(ctx, z.re.0, z.re.1));
-    let i = arena.const_in(region, ConstId::I);
+    let i = arena.const_in_region(region, ConstId::I);
     let im_term = if z.im.0 == 0 {
         None
     } else if z.im == (1, 1) {

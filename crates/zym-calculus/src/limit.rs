@@ -75,8 +75,8 @@ impl Val {
     fn into_expr(self, arena: &Arena) -> Option<ExprId> {
         match self {
             Val::Fin(e) => Some(e),
-            Val::PosInf => Some(arena.const_in(RegionKind::Base, ConstId::Infinity)),
-            Val::NegInf => Some(arena.const_in(RegionKind::Base, ConstId::NegInfinity)),
+            Val::PosInf => Some(arena.const_in_region(RegionKind::Base, ConstId::Infinity)),
+            Val::NegInf => Some(arena.const_in_region(RegionKind::Base, ConstId::NegInfinity)),
             Val::Indet => None,
         }
     }
@@ -84,9 +84,9 @@ impl Val {
 
 fn inf(arena: &Arena, sign: i8) -> ExprId {
     if sign >= 0 {
-        arena.const_in(RegionKind::Base, ConstId::Infinity)
+        arena.const_in_region(RegionKind::Base, ConstId::Infinity)
     } else {
-        arena.const_in(RegionKind::Base, ConstId::NegInfinity)
+        arena.const_in_region(RegionKind::Base, ConstId::NegInfinity)
     }
 }
 
@@ -125,7 +125,7 @@ fn normalise_e(arena: &Arena, v: ExprId) -> ExprId {
     if arena.fun_kind(v) == Some(FunKind::Exp) {
         let ch = arena.children_of(v);
         if ch.len() == 1 && ch[0] == ExprId::ONE {
-            return arena.const_in(RegionKind::Base, ConstId::E);
+            return arena.const_in_region(RegionKind::Base, ConstId::E);
         }
     }
     v
@@ -503,7 +503,7 @@ fn limit_at_infinity(
         let var_expr = arena.intern_sym(RegionKind::Base, var);
         let neg = arena.neg(RegionKind::Base, var_expr);
         let flipped = util::subs_symbol(arena, RegionKind::Base, expr, var, neg);
-        let p = arena.const_in(RegionKind::Base, ConstId::Infinity);
+        let p = arena.const_in_region(RegionKind::Base, ConstId::Infinity);
         return limit_local(arena, flipped, var, p, Direction::Right, depth + 1);
     }
     // Non-integer / symbolic powers become exponentials so the mrv machinery
@@ -516,12 +516,12 @@ fn limit_at_infinity(
             arena,
             rewritten,
             var,
-            arena.const_in(RegionKind::Base, ConstId::Infinity),
+            arena.const_in_region(RegionKind::Base, ConstId::Infinity),
             Direction::Right,
             depth + 1,
         );
     }
-    let point = arena.const_in(RegionKind::Base, ConstId::Infinity);
+    let point = arena.const_in_region(RegionKind::Base, ConstId::Infinity);
     for order in [4u32, 8, 12, 20, 32, 48, 64] {
         let _t = zym_core::stage::timer("calc_limit_series_inf");
         let res = series::series_raw(arena, rewritten, var, point, order, 1);
@@ -930,7 +930,7 @@ fn ratio_limit(
     // Distributing is a pure algebraic rewrite and keeps the direct
     // extended-real evaluator applicable to the decaying terms.
     let expanded = zym_rules::expand(arena, ratio);
-    let p = arena.const_in(RegionKind::Base, ConstId::Infinity);
+    let p = arena.const_in_region(RegionKind::Base, ConstId::Infinity);
     let value = limit_local(arena, expanded, var, p, Direction::Right, depth + 1)?;
     if value == p {
         return Some((RatOrder::Faster, value));
@@ -1017,7 +1017,7 @@ fn apply_leading_term(
     // exp == 0
     if m == 0 {
         if at_infinity {
-            let p = arena.const_in(RegionKind::Base, ConstId::Infinity);
+            let p = arena.const_in_region(RegionKind::Base, ConstId::Infinity);
             return limit_local(arena, q, var, p, Direction::Right, depth + 1);
         }
         return Some(q);
@@ -1141,7 +1141,7 @@ fn sign_at_infinity(arena: &Arena, var: SymbolId, expr: ExprId, depth: usize) ->
 }
 
 fn limit_sign(arena: &Arena, var: SymbolId, expr: ExprId, depth: usize) -> Option<i8> {
-    let p = arena.const_in(RegionKind::Base, ConstId::Infinity);
+    let p = arena.const_in_region(RegionKind::Base, ConstId::Infinity);
     let v = limit_local(arena, expr, var, p, Direction::Right, depth + 1)?;
     if let Some(s) = util::infinity_sign(arena, v) {
         return Some(s);

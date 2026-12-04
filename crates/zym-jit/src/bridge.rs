@@ -13,7 +13,7 @@ use zym_core::{Arena, Coeff8, ExprId, RegionKind};
 use zym_poly::mpoly::MPoly;
 
 use crate::interp::{eval_complex, Complex64};
-use crate::ir::{CompileOptions, Compiler, FlatProgram};
+use crate::ir::{CompileConfig, Compiler, FlatProgram};
 use crate::JitError;
 
 /// A rational transfer function `num(s) / den(s)` in `zym-jit` form.
@@ -142,7 +142,7 @@ pub fn compile_rational_poly(
     num: &MPoly,
     den: &MPoly,
     arena: &Arena,
-    opts: CompileOptions,
+    opts: CompileConfig,
 ) -> Result<CompiledTransfer, JitError> {
     if num.ctx.nvars != den.ctx.nvars {
         return Err(JitError::UnsupportedOp {
@@ -173,7 +173,7 @@ pub fn compile_rational_poly(
 pub fn compile_mna_transfer<T: MnaTransfer + ?Sized>(
     tf: &T,
     arena: &Arena,
-    opts: CompileOptions,
+    opts: CompileConfig,
 ) -> Result<CompiledTransfer, JitError> {
     compile_rational_poly(tf.num(), tf.den(), arena, opts)
 }
@@ -183,7 +183,7 @@ pub fn compile_mna_transfer<T: MnaTransfer + ?Sized>(
 pub fn compile_linalg_transfer(
     tf: &zym_linalg::TransferFunction,
     arena: &Arena,
-    opts: CompileOptions,
+    opts: CompileConfig,
 ) -> Result<CompiledTransfer, JitError> {
     compile_mna_transfer(tf, arena, opts)
 }
@@ -287,7 +287,7 @@ pub fn eval_bode_sweep<T: MnaTransfer + ?Sized>(
     arena: &Arena,
     freqs_hz: &[f64],
 ) -> Result<Vec<Complex64>, JitError> {
-    let compiled = compile_mna_transfer(tf, arena, CompileOptions::default())?;
+    let compiled = compile_mna_transfer(tf, arena, CompileConfig::default())?;
     if compiled.n_vars != 1 {
         return Err(JitError::UnsupportedOp {
             op: "Bode sweep requires a univariate transfer function",

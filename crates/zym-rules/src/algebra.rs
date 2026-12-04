@@ -253,9 +253,9 @@ impl AtomGens {
         ord: Ordering,
     ) -> Result<MPoly, zym_poly::mpoly::PolyError> {
         if self.atom_count == 0 {
-            MPoly::from_dag_in(arena, region, expr, &self.gens, ord)
+            MPoly::from_dag_in_region(arena, region, expr, &self.gens, ord)
         } else {
-            MPoly::from_dag_atoms_in(arena, region, expr, &self.gens, ord)
+            MPoly::from_dag_atoms_in_region(arena, region, expr, &self.gens, ord)
         }
     }
 }
@@ -1441,7 +1441,7 @@ pub fn expand(arena: &Arena, expr: ExprId) -> ExprId {
             // canonicalises through one `add`, so the term order here does
             // not affect the returned DAG.
             if let Ok(poly) =
-                MPoly::from_dag_in(arena, poly_region, expr, &gens, Ordering::DegRevLex)
+                MPoly::from_dag_in_region(arena, poly_region, expr, &gens, Ordering::DegRevLex)
             {
                 // A base-region input can be expanded straight into Base,
                 // skipping a full scratch-to-base promotion of every term.

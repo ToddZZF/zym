@@ -885,7 +885,7 @@ impl Context {
             &ids,
             &var_syms,
             &param_syms,
-            zym_jit::CompileOptions::default(),
+            zym_jit::CompileConfig::default(),
         );
         compiled
             .into_iter()

@@ -1,4 +1,4 @@
-//! Phase 5B acceptance: resultants, discriminants, Sturm isolation,
+//! resultants, discriminants, Sturm isolation,
 //! interval refinement and Aberth–Ehrlich numerical roots.
 
 use zym_core::{Arena, BigArena, Coeff8, ConstId, ExprId, ExtKind, Op, RegionKind};

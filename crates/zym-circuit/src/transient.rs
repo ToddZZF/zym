@@ -715,14 +715,14 @@ fn with_worker<R>(f: impl FnOnce(&mut TransientWorkerScratch) -> R) -> R {
     TRAN_WORKER.with(|cell| f(&mut cell.borrow_mut()))
 }
 
-/// Diagnostic backend override: `ZYM_TRANSIENT_SIMD` (legacy
-/// `ZYM_TRAN_SIMD`) with the shared `off|scalar|avx2|avx512|auto` grammar.
+/// Diagnostic backend override: `ZYM_TRANSIENT_SIMD` with the shared
+/// `off|scalar|avx2|avx512|auto` grammar.
 fn transient_mode(mode: SimdMode) -> SimdMode {
     if mode != SimdMode::Auto {
         return mode;
     }
     static ENV: std::sync::OnceLock<SimdMode> = std::sync::OnceLock::new();
-    *ENV.get_or_init(|| SimdMode::from_env("ZYM_TRANSIENT_SIMD", Some("ZYM_TRAN_SIMD")))
+    *ENV.get_or_init(|| SimdMode::from_env("ZYM_TRANSIENT_SIMD"))
 }
 
 // ----------------------------------------------------------------------
@@ -1011,7 +1011,7 @@ impl NonlinearTransientPlan {
         let program = if outputs.is_empty() {
             FlatProgram::default()
         } else {
-            let compiler = zym_jit::Compiler::new(zym_jit::CompileOptions::default());
+            let compiler = zym_jit::Compiler::new(zym_jit::CompileConfig::default());
             let program = compiler
                 .compile_multi(arena, &outputs, &input_symbols, &[])
                 .map_err(CircuitError::Jit)?;

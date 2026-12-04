@@ -6,7 +6,7 @@
 //! each `vpmuludq` multiplies independent frequency points. Pivot inverses are
 //! batched: one scalar `mod_inv` per pivot row produces all `W` lane inverses,
 //! and a zero prefix product pinpoints the exact failing frequency index so the
-//! Batch C1 prime-retry / Taylor-shift recovery is preserved unchanged.
+//! prime-retry / Taylor-shift recovery is preserved unchanged.
 //!
 //! The scalar path in `mna_solver.rs` remains the reference (and is used for
 //! short FFT lengths, non-x86 targets, and any detected singularity).
@@ -20,12 +20,6 @@ use zym_core::Nmod;
 use zym_core::SimdMode;
 
 use crate::sparse::etree::SparseLuPlan;
-
-/// Diagnostic backend selection for the modular MNA replay.
-///
-/// Deprecated alias for the shared [`zym_core::SimdMode`].
-#[deprecated(note = "use SimdMode")]
-pub type ModMnaSimdMode = SimdMode;
 
 /// Number of frequency points solved per modular-MNA SIMD block.
 ///
@@ -65,12 +59,12 @@ fn override_mode() -> Option<SimdMode> {
     }
 }
 
-/// Resolves the runtime backend (`ZYM_MNA_SIMD`, legacy `ZYM_MOD_MNA_SIMD`).
+/// Resolves the runtime backend (`ZYM_MNA_SIMD`).
 pub fn mod_mna_simd_mode() -> SimdMode {
     if let Some(mode) = override_mode() {
         return mode;
     }
-    SimdMode::from_env("ZYM_MNA_SIMD", Some("ZYM_MOD_MNA_SIMD"))
+    SimdMode::from_env("ZYM_MNA_SIMD")
 }
 
 fn resolve(mode: SimdMode) -> Option<usize> {

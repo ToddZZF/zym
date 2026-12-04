@@ -13,9 +13,9 @@ pub enum CalculusError {
     /// was not one.
     NotPolynomial,
     /// Copying into the private working arena failed.
-    Copy,
+    CopyFailed,
     /// A recursion/expansion budget was exhausted.
-    Depth,
+    DepthExceeded,
     /// A definite integral crosses an interior pole.
     InteriorPole,
     /// The summation has no hypergeometric closed form.
@@ -27,8 +27,8 @@ impl std::fmt::Display for CalculusError {
         match self {
             Self::Unsupported(what) => write!(f, "unsupported: {what}"),
             Self::NotPolynomial => write!(f, "not a polynomial in the working variable"),
-            Self::Copy => write!(f, "expression could not be copied into the working arena"),
-            Self::Depth => write!(f, "recursion depth exhausted"),
+            Self::CopyFailed => write!(f, "expression could not be copied into the working arena"),
+            Self::DepthExceeded => write!(f, "recursion depth exhausted"),
             Self::InteriorPole => write!(f, "integral crosses an interior pole"),
             Self::NoClosedForm => write!(f, "no closed form exists in the supported fragment"),
         }

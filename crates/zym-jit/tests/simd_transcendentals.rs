@@ -1,4 +1,4 @@
-//! Phase 7A: ULP and edge-case audit of the SIMD transcendental kernels.
+//! ULP and edge-case audit of the SIMD transcendental kernels.
 //!
 //! Every function is exercised through both implementations on at least
 //! 100,000 deterministic points:
@@ -10,7 +10,7 @@
 //! special values next to regular lanes so partial cold fallbacks are
 //! exercised, and the end-to-end [`FlatProgram`] parity tests compare the
 //! scalar, `wide4` and AVX2 batch evaluators over the real and complex
-//! workloads from the Phase 7A benchmark.
+//! workloads from the benchmark.
 
 use wide::f64x4;
 use zym_core::{Arena, ExprId, FunKind, RegionKind};
@@ -1001,7 +1001,7 @@ fn real_programs(arena: &Arena) -> Vec<(&'static str, Vec<ExprId>, ExprId)> {
 fn flatprogram_real_parity_all_lengths() {
     let arena = Arena::new(64);
     for (name, vars, expr) in real_programs(&arena) {
-        let program = compile(&arena, &vars, &[expr], CompileOptions::default()).unwrap();
+        let program = compile(&arena, &vars, &[expr], CompileConfig::default()).unwrap();
         for &n in &[1usize, 3, 4, 7, 8, 9, 31, 32, 33, 4099] {
             let cols: Vec<Vec<f64>> = vars
                 .iter()
@@ -1048,7 +1048,7 @@ fn flatprogram_complex_parity_all_lengths() {
         &arena,
         &[s],
         &[tx, csin, ccos, clog],
-        CompileOptions::default(),
+        CompileConfig::default(),
     )
     .unwrap();
 

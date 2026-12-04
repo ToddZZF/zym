@@ -13,10 +13,6 @@ description = "Zym JIT: Flat SSA IR, global CSE/CPE, liveness slot reuse, SIMD a
 default = ["gpu", "linalg"]
 gpu = ["dep:zym-gpu", "dep:wgpu"]
 linalg = ["dep:zym-linalg"]
-# Optional native code generation backend. The Cranelift crates are not part
-# of the offline registry cache, so the feature links a clean stub instead of
-# adding unavailable dependencies; offline builds never see it.
-cranelift = []
 
 [dependencies]
 bytemuck.workspace = true

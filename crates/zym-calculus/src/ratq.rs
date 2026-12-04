@@ -139,7 +139,7 @@ impl QFast {
                 }
             }
         }
-        QFast::from_big(self.to_big().add_ref(&other.to_big()))
+        QFast::from_big(self.to_big().add_borrowed(&other.to_big()))
     }
 
     pub(crate) fn sub(&self, other: &Self) -> Self {
@@ -172,7 +172,7 @@ impl QFast {
                 return QFast::Small(n, d);
             }
         }
-        QFast::from_big(self.to_big().mul_ref(&other.to_big()))
+        QFast::from_big(self.to_big().mul_borrowed(&other.to_big()))
     }
 
     pub(crate) fn div(&self, other: &Self) -> Option<Self> {

@@ -500,7 +500,7 @@ impl ZymExpr {
     }
 
     /// `self || other`: `1 / (1/self + 1/other)`.
-    #[wasm_bindgen(js_name = parallelWith)]
+    #[wasm_bindgen(js_name = parallel)]
     pub fn parallel_with(&self, other: &ZymExpr) -> Result<ZymExpr> {
         self.ensure_same_ctx(other)?;
         let arena = self.ctx.read()?;

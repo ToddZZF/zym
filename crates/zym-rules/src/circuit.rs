@@ -127,12 +127,6 @@ pub fn expand_parallel(arena: &Arena, expr: ExprId) -> ExprId {
     expand_impl(arena, expr)
 }
 
-/// Deprecated name for [`expand_parallel`].
-#[deprecated(note = "use expand_parallel")]
-pub fn expand_parallel_ref(arena: &Arena, expr: ExprId) -> ExprId {
-    expand_parallel(arena, expr)
-}
-
 /// [`expand_parallel`] followed by [`cancel`], returning a canonical rational
 /// form.
 pub fn expand_parallel_cancel(arena: &mut Arena, expr: ExprId) -> ExprId {
@@ -174,7 +168,7 @@ fn expand_impl(arena: &Arena, expr: ExprId) -> ExprId {
         }
         let out = if parallel_ext(arena, id) && arena.ext_of(id).map(|e| e.aux_u64()) == Some(0) {
             if new_children.is_empty() {
-                arena.const_in(region, zym_core::ConstId::Infinity)
+                arena.const_in_region(region, zym_core::ConstId::Infinity)
             } else {
                 let neg_one = min_one(arena, region);
                 let mut sum: Option<ExprId> = None;
@@ -206,15 +200,6 @@ fn expand_impl(arena: &Arena, expr: ExprId) -> ExprId {
 /// Folds impedance networks into compact parallel nodes.
 pub fn fold_parallel(arena: &Arena, expr: ExprId) -> ExprId {
     fold_parallel_impl(arena, expr, &ParallelConfig::default())
-}
-
-/// Deprecated name for [`fold_parallel`].
-///
-/// The historical `&mut` signature was never required because every arena
-/// mutation goes through the interior-mutability constructors.
-#[deprecated(note = "use fold_parallel")]
-pub fn fold_parallel_ref(arena: &Arena, expr: ExprId) -> ExprId {
-    fold_parallel(arena, expr)
 }
 
 /// [`fold_parallel`] with an explicit [`ParallelConfig`].
@@ -383,7 +368,7 @@ fn rational_pair(arena: &Arena, region: RegionKind, expr: ExprId) -> (ExprId, Ex
                     }
                     if nums.is_empty() {
                         (
-                            arena.const_in(region, zym_core::ConstId::Infinity),
+                            arena.const_in_region(region, zym_core::ConstId::Infinity),
                             ExprId::ONE,
                         )
                     } else {

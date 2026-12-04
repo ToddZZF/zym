@@ -39,7 +39,7 @@ zym-factor = { path = "../zym-factor" }
 zym-linalg = { path = "../zym-linalg" }
 zym-circuit = { path = "../zym-circuit" }
 zym-jit = { path = "../zym-jit", default-features = false }
-zym-rules = { path = "../zym-rules", default-features = false, features = ["linalg", "coupled"] }
+zym-rules = { path = "../zym-rules", default-features = false, features = ["linalg"] }
 zym-calculus = { path = "../zym-calculus", optional = true }
 zym-groebner = { path = "../zym-groebner", optional = true }
 zym-syntax = { path = "../zym-syntax" }

@@ -28,7 +28,7 @@ use zym_core::{Arena, ExprId, FunKind, RegionKind, SimdMode, SymbolId};
 use zym_jit::FlatProgram;
 use zym_linalg::{compile_with_ordering, markowitz_order, SparseLuPlan};
 
-use crate::ac_plan::{AcPlanOptions, SparseAcPlan};
+use crate::ac_plan::{AcPlanConfig, SparseAcPlan};
 use crate::dc_simd::{self, CurrentStamp, JacStamp, RealKernel, RealSched};
 use crate::netlist::{ElemValue, Element, Netlist, NodeId, GND};
 use crate::transient::Waveform;
@@ -39,14 +39,10 @@ const NODE_SYM_PREFIX: &str = "__zym_dc_v";
 /// Name prefix of the interned symbol for device port `j`.
 const PORT_SYM_PREFIX: &str = "__zym_dc_port_";
 
-/// Deprecated name for the unified [`SimdMode`] backend selection.
-#[deprecated(note = "use SimdMode")]
-pub type DcSimdMode = SimdMode;
-
 /// Cached `ZYM_DC_SIMD` override (read once per process).
 fn dc_env_mode() -> SimdMode {
     static ENV: std::sync::OnceLock<SimdMode> = std::sync::OnceLock::new();
-    *ENV.get_or_init(|| SimdMode::from_env("ZYM_DC_SIMD", None))
+    *ENV.get_or_init(|| SimdMode::from_env("ZYM_DC_SIMD"))
 }
 
 /// Applies the `ZYM_DC_SIMD` override to an automatic request.
@@ -349,7 +345,7 @@ impl NonlinearNetlist {
 
     fn f64_expr(&self, value: f64) -> Result<ExprId, CircuitError> {
         if !value.is_finite() {
-            return Err(CircuitError::BadValue);
+            return Err(CircuitError::NonRationalValue);
         }
         if let Some((num, den)) = crate::netlist::rationalize_f64(value) {
             let approx = num as f64 / den as f64;
@@ -1053,7 +1049,7 @@ impl NonlinearDcPlan {
         let program = if outputs.is_empty() {
             FlatProgram::default()
         } else {
-            let compiler = zym_jit::Compiler::new(zym_jit::CompileOptions::default());
+            let compiler = zym_jit::Compiler::new(zym_jit::CompileConfig::default());
             let program = compiler
                 .compile_multi(arena, &outputs, &input_symbols, &[])
                 .map_err(CircuitError::Jit)?;
@@ -1160,7 +1156,7 @@ impl NonlinearDcPlan {
                     if v.is_finite() {
                         Ok(AcBaseValue::Static(v))
                     } else {
-                        Err(CircuitError::BadValue)
+                        Err(CircuitError::NonRationalValue)
                     }
                 }
                 ElemValue::Rational(n, d) => Ok(AcBaseValue::Static(n as f64 / d as f64)),
@@ -1176,7 +1172,7 @@ impl NonlinearDcPlan {
                     if value.is_finite() {
                         Ok(AcBaseValue::Static(value))
                     } else {
-                        Err(CircuitError::BadValue)
+                        Err(CircuitError::NonRationalValue)
                     }
                 }
             })
@@ -2032,26 +2028,6 @@ impl NonlinearDcPlan {
         Ok(fallback_cases)
     }
 
-    /// Deprecated name for [`NonlinearDcPlan::solve_batch_into_with_status`].
-    #[allow(clippy::too_many_arguments)]
-    #[deprecated(note = "use solve_batch_into_with_status")]
-    pub fn solve_batch_into_status(
-        &self,
-        corners: &[f64],
-        n_cases: usize,
-        initial: Option<&[f64]>,
-        out: &mut [f64],
-        iterations: &mut [usize],
-        residuals: &mut [f64],
-        converged: &mut [bool],
-        config: &DcSolveConfig,
-        mode: SimdMode,
-    ) -> Result<usize, CircuitError> {
-        self.solve_batch_into_with_status(
-            corners, n_cases, initial, out, iterations, residuals, converged, config, mode,
-        )
-    }
-
     /// Allocating batch solve.
     pub fn solve_batch(
         &self,
@@ -2287,7 +2263,7 @@ impl NonlinearDcPlan {
     /// [`SparseAcPlan`] across any number of PVT corners (0 re-ordering).
     pub fn compile_ac_template(
         &self,
-        options: AcPlanOptions,
+        options: AcPlanConfig,
     ) -> Result<NonlinearAcTemplate, CircuitError> {
         let mut ac_net = self.net.clone();
         let mut deriv_elems = Vec::with_capacity(self.ac_deriv_outs.len());
@@ -2317,7 +2293,7 @@ impl NonlinearDcPlan {
         &self,
         dc_solution: &[f64],
         params: &[f64],
-        options: AcPlanOptions,
+        options: AcPlanConfig,
     ) -> Result<SparseAcPlan, CircuitError> {
         let mut outs = vec![0.0f64; self.n_outs];
         self.eval_outputs_into(dc_solution, params, 1, SimdMode::Auto, &mut outs)?;
@@ -2353,17 +2329,6 @@ impl NonlinearDcPlan {
         SparseAcPlan::compile(&ac_net, options).map_err(CircuitError::from)
     }
 
-    /// Deprecated name for [`NonlinearDcPlan::linearize_ac_plan`].
-    #[deprecated(note = "use linearize_ac_plan")]
-    pub fn linearize_to_ac(
-        &self,
-        dc_solution: &[f64],
-        params: &[f64],
-        options: AcPlanOptions,
-    ) -> Result<SparseAcPlan, CircuitError> {
-        self.linearize_ac_plan(dc_solution, params, options)
-    }
-
     /// End-to-end PVT pipeline: batch nonlinear DC solve, one exact
     /// linearization per corner into a shared [`SparseAcPlan`], then one
     /// lockstep AC corner sweep.
@@ -2373,7 +2338,7 @@ impl NonlinearDcPlan {
         corners: &[f64],
         n_corners: usize,
         omegas: &[f64],
-        options: AcPlanOptions,
+        options: AcPlanConfig,
         config: &DcSolveConfig,
         mode: SimdMode,
     ) -> Result<DcAcCornersResult, CircuitError> {
@@ -2618,7 +2583,7 @@ pub(crate) fn compile_linear_stamps(
                 if v.is_finite() {
                     Ok(LinValue::Static(v))
                 } else {
-                    Err(CircuitError::BadValue)
+                    Err(CircuitError::NonRationalValue)
                 }
             }
             ElemValue::Rational(n, d) => Ok(LinValue::Static(n as f64 / d as f64)),
@@ -2637,7 +2602,7 @@ pub(crate) fn compile_linear_stamps(
                 if v.is_finite() {
                     Ok(LinValue::Static(v))
                 } else {
-                    Err(CircuitError::BadValue)
+                    Err(CircuitError::NonRationalValue)
                 }
             }
         }
@@ -2648,7 +2613,7 @@ pub(crate) fn compile_linear_stamps(
                 if v.is_finite() {
                     Ok(RhsValue::Static(v))
                 } else {
-                    Err(CircuitError::BadValue)
+                    Err(CircuitError::NonRationalValue)
                 }
             }
             ElemValue::Rational(n, d) => Ok(RhsValue::Static(n as f64 / d as f64)),
@@ -2664,7 +2629,7 @@ pub(crate) fn compile_linear_stamps(
                 if v.is_finite() {
                     Ok(RhsValue::Static(v))
                 } else {
-                    Err(CircuitError::BadValue)
+                    Err(CircuitError::NonRationalValue)
                 }
             }
         }
@@ -2680,7 +2645,7 @@ pub(crate) fn compile_linear_stamps(
                 let g = match lin_value(netlist, value)? {
                     LinValue::Static(r) => {
                         if r == 0.0 {
-                            return Err(CircuitError::BadValue);
+                            return Err(CircuitError::NonRationalValue);
                         }
                         LinValue::Static(1.0 / r)
                     }

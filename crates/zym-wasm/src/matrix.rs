@@ -481,19 +481,13 @@ impl ZymIntMatrix {
         out
     }
 
-    /// Element at `(row, col)` as a decimal string (canonical `camelCase`).
+    /// Element at `(row, col)` as a decimal string.
     #[wasm_bindgen(js_name = getText)]
-    pub fn get_text_camel(&self, row: usize, col: usize) -> Result<String> {
+    pub fn get_text(&self, row: usize, col: usize) -> Result<String> {
         if row >= self.m.rows || col >= self.m.cols {
             return Err(invalid("matrix index out of range"));
         }
         Ok(self.m.get(row, col).to_string())
-    }
-
-    /// Legacy `snake_case` export for [`Self::get_text_camel`].
-    #[doc(hidden)]
-    pub fn get_text(&self, row: usize, col: usize) -> Result<String> {
-        self.get_text_camel(row, col)
     }
 
     /// Element at `(row, col)` as a `BigInt`.
@@ -540,16 +534,10 @@ impl ZymIntMatrix {
     }
 
     /// Determinant as a decimal string, or `None` for non-square matrices
-    /// (canonical `camelCase`).
+    ///.
     #[wasm_bindgen(js_name = detText)]
-    pub fn det_text_camel(&self) -> Option<String> {
-        self.m.det().map(|d| d.to_string())
-    }
-
-    /// Legacy `snake_case` export for [`Self::det_text_camel`].
-    #[doc(hidden)]
     pub fn det_text(&self) -> Option<String> {
-        self.det_text_camel()
+        self.m.det().map(|d| d.to_string())
     }
 
     /// Determinant, or `null` for non-square matrices.
@@ -560,23 +548,16 @@ impl ZymIntMatrix {
         }
     }
 
-    /// Hermite normal form plus the unimodular transform (canonical
-    /// `camelCase`).
+    /// Hermite normal form plus the unimodular transform.
     #[wasm_bindgen(js_name = hnfParts)]
-    pub fn hnf_parts_camel(&self) -> Vec<ZymIntMatrix> {
+    pub fn hnf_parts(&self) -> Vec<ZymIntMatrix> {
         let (h, u) = zym_linalg::hnf(&self.m);
         vec![Self::from_matrix(h), Self::from_matrix(u)]
     }
 
-    /// Legacy `snake_case` export for [`Self::hnf_parts_camel`].
-    #[doc(hidden)]
-    pub fn hnf_parts(&self) -> Vec<ZymIntMatrix> {
-        self.hnf_parts_camel()
-    }
-
-    /// Smith normal form plus the transforms (canonical `camelCase`).
+    /// Smith normal form plus the transforms.
     #[wasm_bindgen(js_name = snfParts)]
-    pub fn snf_parts_camel(&self) -> Vec<ZymIntMatrix> {
+    pub fn snf_parts(&self) -> Vec<ZymIntMatrix> {
         let (s, u, v) = zym_linalg::snf(&self.m);
         vec![
             Self::from_matrix(s),
@@ -585,15 +566,9 @@ impl ZymIntMatrix {
         ]
     }
 
-    /// Legacy `snake_case` export for [`Self::snf_parts_camel`].
-    #[doc(hidden)]
-    pub fn snf_parts(&self) -> Vec<ZymIntMatrix> {
-        self.snf_parts_camel()
-    }
-
-    /// LLL reduction (`delta = 3/4`) of the row basis (canonical `camelCase`).
+    /// LLL reduction (`delta = 3/4`) of the row basis.
     #[wasm_bindgen(js_name = lllParts)]
-    pub fn lll_parts_camel(&self) -> Result<Vec<ZymIntMatrix>> {
+    pub fn lll_parts(&self) -> Result<Vec<ZymIntMatrix>> {
         let res = zym_linalg::lll(&self.m).map_err(from_int_forms)?;
         Ok(vec![
             Self::from_matrix(res.basis),
@@ -601,24 +576,18 @@ impl ZymIntMatrix {
         ])
     }
 
-    /// Legacy `snake_case` export for [`Self::lll_parts_camel`].
-    #[doc(hidden)]
-    pub fn lll_parts(&self) -> Result<Vec<ZymIntMatrix>> {
-        self.lll_parts_camel()
-    }
-
     /// Hermite normal form plus the unimodular transform: `[h, u]`.
     pub fn hnf(&self) -> js_sys::Array {
-        Self::form_array(self.hnf_parts_camel())
+        Self::form_array(self.hnf_parts())
     }
 
     /// Smith normal form plus the transforms: `[s, u, v]` with `s = u * a * v`.
     pub fn snf(&self) -> js_sys::Array {
-        Self::form_array(self.snf_parts_camel())
+        Self::form_array(self.snf_parts())
     }
 
     /// LLL reduction (`delta = 3/4`) of the row basis: `[basis, transform]`.
     pub fn lll(&self) -> Result<js_sys::Array> {
-        Ok(Self::form_array(self.lll_parts_camel()?))
+        Ok(Self::form_array(self.lll_parts()?))
     }
 }

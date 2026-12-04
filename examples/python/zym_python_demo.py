@@ -182,7 +182,7 @@ print("eval_complex_soa_into agrees with the AoS path bit for bit")
 section("6. Pinned parameter sweeps (SweepSession)")
 
 out2 = np.zeros((3, n), dtype=np.complex128)
-with prog.bind_complex([w], out2) as sess:
+with prog.create_complex_session([w], out2) as sess:
     for r1_try in (100.0, 1e3, 1e4):
         sess.run_params([r1_try, r2, c, g])
     assert sess.closed is False
@@ -272,7 +272,7 @@ def best(fn, iters=5):
 
 
 t_fresh = best(lambda: prog.eval_complex_into([w], out, params=values))
-with prog.bind_complex([w], out) as sess:
+with prog.create_complex_session([w], out) as sess:
     t_pinned = best(lambda: sess.run_params(values))
 
 

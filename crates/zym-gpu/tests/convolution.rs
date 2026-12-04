@@ -1,7 +1,7 @@
 //! Single-encoder GPU convolution versus the CPU cyclic-convolution reference.
 
 use zym_gpu::{
-    batch_convolution, batch_convolution_cpu, batch_convolution_gpu, transpose_16x16, GpuContext,
+    convolution_batch, convolution_batch_cpu, convolution_batch_gpu, transpose_16x16, GpuContext,
 };
 use zym_poly::fft::primes::NttPrime30;
 
@@ -36,11 +36,11 @@ fn single_encoder_convolution_matches_cpu() {
         let b: Vec<u32> = (0..m * n)
             .map(|_| rng.below(prime.p as u64) as u32)
             .collect();
-        let expected = batch_convolution_cpu(prime, m, n, &a, &b);
+        let expected = convolution_batch_cpu(prime, m, n, &a, &b);
         let got = if ctx.is_gpu() {
-            batch_convolution_gpu(&ctx, prime, m, n, &a, &b).unwrap()
+            convolution_batch_gpu(&ctx, prime, m, n, &a, &b).unwrap()
         } else {
-            batch_convolution(&ctx, prime, m, n, &a, &b).unwrap()
+            convolution_batch(&ctx, prime, m, n, &a, &b).unwrap()
         };
         assert_eq!(got, expected, "convolution m={m} n={n}");
     }
@@ -57,8 +57,8 @@ fn convolution_facade_cpu_fallback_is_exact() {
     a[3] = 7;
     b[0] = 11;
     b[1] = 13;
-    let expected = batch_convolution_cpu(prime, 1, n, &a, &b);
-    let got = batch_convolution(&ctx, prime, 1, n, &a, &b).unwrap();
+    let expected = convolution_batch_cpu(prime, 1, n, &a, &b);
+    let got = convolution_batch(&ctx, prime, 1, n, &a, &b).unwrap();
     assert_eq!(got, expected);
     assert_eq!(got[0], 55);
     assert_eq!(got[1], 65);

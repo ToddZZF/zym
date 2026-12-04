@@ -38,8 +38,11 @@ const LABEL = process.env.ZYM_LABEL ?? "baseline";
 const BENCH = process.env.ZYM_BENCH !== "0";
 
 const require = createRequire(import.meta.url);
+const zymProbe = require(resolve(PKG, "zym_wasm.js"));
+// The Gröbner and calculus exports exist only in the `full` bundle.
+const hasAdvanced = typeof zymProbe.groebner === "function";
 // The wasm-bindgen `nodejs` target emits CommonJS.
-const zym = require(resolve(PKG, "zym_wasm.js"));
+const zym = zymProbe;
 
 let checks = 0;
 let failures = 0;
@@ -216,11 +219,16 @@ check(parse("sqrt(x^2)").refine().toString().length > 0, "refine");
 check(parse("x^2 + y").simplify().toString() === "x^2 + y", "simplify");
 check(parse("x*1 + 0").simplifyFast().toString() === "x", "simplifyFast");
 
-check(parse("sin(x)").series(x, 0, 5).toString() === "x + O(x^5) - x^3/6", "series");
-check(parse("sin(x)/x").limit(x, 0).toString() === "1", "limit");
-check(parse("x^2").integrate(x).toString() === "x^3/3", "integrate");
-check(parse("x^2").integrate(x, 0, 1).toString() === "1/3", "definite integrate");
-check(parse("k").summation(zym.symbols("k")[0], 1, 10).toString() === "55", "summation");
+if (hasAdvanced) {
+  check(parse("sin(x)").series(x, 0, 5).toString() === "x + O(x^5) - x^3/6", "series");
+  check(parse("sin(x)/x").limit(x, 0).toString() === "1", "limit");
+  check(parse("x^2").integrate(x).toString() === "x^3/3", "integrate");
+  check(parse("x^2").integrate(x, 0, 1).toString() === "1/3", "definite integrate");
+  check(parse("k").summation(zym.symbols("k")[0], 1, 10).toString() === "55", "summation");
+} else {
+  check(typeof parse("x").series === "undefined", "series absent in circuit-lite");
+  check(typeof parse("x").integrate === "undefined", "integrate absent in circuit-lite");
+}
 const roots = parse("x^2 - 1").solve(x).map(String).sort();
 check(JSON.stringify(roots) === JSON.stringify(["-1", "1"]), "solve");
 
@@ -242,20 +250,25 @@ check(H.expandParallel(true).toString().includes("gm"), "expandParallel");
 }
 
 // Gröbner basis and polynomial system solving.
-const gb = zym.groebner(
-  [x.mul(x).add(y.mul(y)).sub(zym.parse("1")), x.sub(y)],
-  [x, y],
-  "lex"
-);
-check(gb.length > 0, "groebner() returns a basis");
-check(gb.every((e) => e instanceof zym.ZymExpr), "basis entries are ZymExpr");
-const sols = zym.solveSystem([x.mul(x).sub(zym.parse("1"))], [x]);
-check(sols.length === 2, `solveSystem() returns two roots (${sols.length})`);
-check(sols.every((sol) => Array.isArray(sol) && sol.length === 1), "each solution is a 1-vector");
-const rootNames = sols.map((sol) => sol[0].toString()).sort();
-check(JSON.stringify(rootNames) === JSON.stringify(["-1", "1"]), `solveSystem roots (${rootNames})`);
-const gbp = zym.groebner([x.mul(x).sub(x)], [x], "grevlex", 65521);
-check(gbp.length > 0, "groebner(modP)");
+if (hasAdvanced) {
+  const gb = zym.groebner(
+    [x.mul(x).add(y.mul(y)).sub(zym.parse("1")), x.sub(y)],
+    [x, y],
+    "lex"
+  );
+  check(gb.length > 0, "groebner() returns a basis");
+  check(gb.every((e) => e instanceof zym.ZymExpr), "basis entries are ZymExpr");
+  const sols = zym.solveSystem([x.mul(x).sub(zym.parse("1"))], [x]);
+  check(sols.length === 2, `solveSystem() returns two roots (${sols.length})`);
+  check(sols.every((sol) => Array.isArray(sol) && sol.length === 1), "each solution is a 1-vector");
+  const rootNames = sols.map((sol) => sol[0].toString()).sort();
+  check(JSON.stringify(rootNames) === JSON.stringify(["-1", "1"]), `solveSystem roots (${rootNames})`);
+  const gbp = zym.groebner([x.mul(x).sub(x)], [x], "grevlex", 65521);
+  check(gbp.length > 0, "groebner(modP)");
+} else {
+  check(zym.groebner === undefined, "groebner absent in circuit-lite");
+  check(zym.solveSystem === undefined, "solveSystem absent in circuit-lite");
+}
 
 // Matrices.
 const one = ctx.integer(1);
@@ -311,7 +324,7 @@ check(prog.numVars === 1, "numVars");
 check(prog.numParams === 4, "numParams");
 check(prog.hasParams === true, "hasParams");
 check(prog.numInstructions > 0, "numInstructions");
-check(prog.toString().startsWith("<ZymProgram"), "program toString");
+check(prog.toString().startsWith("<ZymCompiledProgram"), "program toString");
 
 const R1V = 1e3;
 const R2V = 1e3;
@@ -559,8 +572,10 @@ check(!noParamDesc.shader.includes("@binding(3)"), "param-free shader omits bind
 {
   const byName = zym.compile([H], ["s"], ["R_1", "R_2", "C", "gm"]);
   check(byName.numParams === 4 && byName.numVars === 1, "compile() accepts symbol names");
-  const gbNamed = zym.groebner([x.mul(x).sub(one)], ["x"]);
-  check(gbNamed.length > 0, "groebner() accepts symbol names");
+  if (hasAdvanced) {
+    const gbNamed = zym.groebner([x.mul(x).sub(one)], ["x"]);
+    check(gbNamed.length > 0, "groebner() accepts symbol names");
+  }
 }
 
 // The browser helper module is importable and exposes its API without WebGPU.
@@ -589,7 +604,7 @@ section("zero-leak audit");
   const [lx, ly, lz] = lctx.symbols("x y z");
   const round = () => {
     const e = lctx.parse("x^2 + y*z");
-    const f = e.simplify().foldParallel().integrate(lx).toLatex();
+    const f = (hasAdvanced ? e.simplify().integrate(lx) : e.simplify().diff(lx)).toLatex();
     return f.length;
   };
   round(); // warm-up interns the shared rational constants

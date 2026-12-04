@@ -69,7 +69,7 @@ export class BodeGpu {
 
   /**
    * @param {object} options
-   * @param {object} options.prog             Compiled `ZymProgram`.
+   * @param {object} options.prog             Compiled `ZymCompiledProgram`.
    * @param {number} options.nPts             Number of points in the sweep.
    * @param {Array<Float32Array|Float64Array|number[]>} [options.inputs]
    *        One plane per variable (`numVars` planes of `nPts` values).
@@ -87,7 +87,7 @@ export class BodeGpu {
     workgroupSize,
   } = {}) {
     if (!prog || typeof prog.wgslDescriptor !== "function") {
-      throw new TypeError("BodeGpu.create needs a ZymProgram");
+      throw new TypeError("BodeGpu.create needs a ZymCompiledProgram");
     }
     if (!Number.isInteger(nPts) || nPts <= 0) {
       throw new RangeError("nPts must be a positive integer");

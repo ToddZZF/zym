@@ -14,8 +14,7 @@ pub use etree::{
     compile_sparse_lu, compile_with_ordering, SparseElimOp, SparseLuPlan, SparseSolveMod,
     SparseSolveScratch,
 };
-#[allow(deprecated)]
-pub use mna_simd::{mod_mna_simd_mode, mod_mna_width, set_mod_mna_simd_mode, ModMnaSimdMode};
+pub use mna_simd::{mod_mna_simd_mode, mod_mna_width, set_mod_mna_simd_mode};
 pub use mna_solver::{
     solve_transfer_function, solve_transfer_function_with_report, solve_with_plan,
     solve_with_plan_cached, FourierPlan, MnaError, MnaPlan, MnaReport, MnaSystem, TransferFunction,

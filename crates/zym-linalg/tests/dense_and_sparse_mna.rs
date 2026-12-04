@@ -1,4 +1,4 @@
-//! Phase 3 dense exact algebra and sparse circuit MNA acceptance tests.
+//! dense exact algebra and sparse circuit MNA acceptance tests.
 
 use zym_core::{Arena, BigArena, Coeff8};
 use zym_linalg::{

@@ -1,4 +1,4 @@
-//! Phase 6C.1 acceptance tests: fused multi-output lowering (shared CSE +
+//! Acceptance tests: fused multi-output lowering (shared CSE +
 //! pinned output slots), per-sweep scalar `params` without recompilation,
 //! zero-allocation real / complex-SoA / AoS-`complex128` batch kernels, L1 tile
 //! and spin-pool chunk boundaries, and `naga`-validated multi-output WGSL.
@@ -262,7 +262,7 @@ fn multi_output_matches_independent_single_output_evals() {
         arena.intern_sym(B, rlc.l),
         arena.intern_sym(B, rlc.c),
     ];
-    let opts = CompileOptions::default();
+    let opts = CompileConfig::default();
     let ref_progs = [
         compile(&arena, &ref_inputs, &[rlc.h], opts).unwrap(),
         compile(&arena, &ref_inputs, &[rlc.dh_r1], opts).unwrap(),
@@ -320,7 +320,7 @@ fn params_sweep_reuses_one_program() {
         arena.intern_sym(B, rlc.l),
         arena.intern_sym(B, rlc.c),
     ];
-    let opts = CompileOptions::default();
+    let opts = CompileConfig::default();
     let ref_progs = [
         compile(&arena, &ref_inputs, &[rlc.h], opts).unwrap(),
         compile(&arena, &ref_inputs, &[rlc.dh_r1], opts).unwrap(),
@@ -609,7 +609,7 @@ fn aos_complex_matches_soa_bit_for_bit() {
             &arena,
             &ref_inputs,
             &[rlc.h, rlc.dh_r1, rlc.dh_c],
-            CompileOptions::default(),
+            CompileConfig::default(),
         )
         .unwrap();
         let r1_col = vec![params[0]; n];
@@ -917,7 +917,7 @@ fn legacy_compile_is_unchanged() {
         &arena,
         &[powi(&arena, x, 2), mul(&arena, &[int(&arena, 3), x])],
     );
-    let legacy = compile(&arena, &[x], &[expr], CompileOptions::default()).unwrap();
+    let legacy = compile(&arena, &[x], &[expr], CompileConfig::default()).unwrap();
     let split = compile_multi(&arena, &[expr], &[arena.symbol("x")], &[]).unwrap();
     assert_eq!(legacy.instrs, split.instrs);
     assert_eq!(legacy.n_inputs, split.n_inputs);

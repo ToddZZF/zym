@@ -409,7 +409,7 @@ impl Coeff8 {
                     let den = d1 * d2;
                     Self::from_rat_i128(num, den, big).expect("denominators are non-zero")
                 } else {
-                    Self::demote(big_binop(self, rhs, big, |a, b| a.add_ref(b)), big)
+                    Self::demote(big_binop(self, rhs, big, |a, b| a.add_borrowed(b)), big)
                 }
             }
         }
@@ -427,7 +427,7 @@ impl Coeff8 {
                     let den = d1 * d2;
                     Self::from_rat_i128(num, den, big).expect("denominators are non-zero")
                 } else {
-                    Self::demote(big_binop(self, rhs, big, |a, b| a.sub_ref(b)), big)
+                    Self::demote(big_binop(self, rhs, big, |a, b| a.sub_borrowed(b)), big)
                 }
             }
         }
@@ -442,7 +442,7 @@ impl Coeff8 {
                     let (n2, d2) = rhs.rational_parts();
                     Self::from_rat_i128(n1 * n2, d1 * d2, big).expect("denominators are non-zero")
                 } else {
-                    Self::demote(big_binop(self, rhs, big, |a, b| a.mul_ref(b)), big)
+                    Self::demote(big_binop(self, rhs, big, |a, b| a.mul_borrowed(b)), big)
                 }
             }
         }
@@ -484,7 +484,7 @@ impl Coeff8 {
                 None
             };
         }
-        let q = big_binop(self, rhs, big, |a, b| a.div_exact_ref(b))?;
+        let q = big_binop(self, rhs, big, |a, b| a.div_exact_borrowed(b))?;
         Some(Self::demote(q, big))
     }
 

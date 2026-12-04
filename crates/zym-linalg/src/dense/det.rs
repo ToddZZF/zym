@@ -255,7 +255,7 @@ fn det_bareiss_coeff8(a: &DenseMatrix, big: &BigArena) -> Coeff8 {
 /// The resident-LU shader encodes one dispatch per pivot-row update, i.e.
 /// `O(n^2)` dispatches per prime. Below this threshold the per-dispatch and
 /// staging overhead dominates, so the CPU (or CPU-emulated) batched LU wins;
-/// the benchmark suite (`p2_gpu_ntt_radix`, `p3_modular_gcd_linalg`) fixes the
+/// the benchmark suite (`gpu_ntt_radix`, `modular_gcd_linalg`) fixes the
 /// crossover empirically.
 #[cfg(not(target_arch = "wasm32"))]
 pub const GPU_LU_MIN_DIM: usize = 1024;
@@ -282,7 +282,7 @@ fn lu_context(n: usize) -> &'static zym_gpu::GpuContext {
 /// The general 30-bit Montgomery kernel runs *every* odd prime (including the
 /// dynamically generated CRT primes) through the blocked AVX2 elimination, so
 /// the crossover is measured directly against [`det_modular_59`] /
-/// `det_modular_59_divisor` at each size (see `benches/p3_modular_gcd_linalg`
+/// `det_modular_59_divisor` at each size (see `benches/modular_gcd_linalg`
 /// and `docs/compare/benchmark-2026-11-20-r6.md`).
 pub const SIMD_LU_MIN_DIM: usize = 24;
 
@@ -717,7 +717,7 @@ pub fn det_modular_30(a: &DenseMatrix, big: &BigArena) -> Coeff8 {
     #[cfg(not(target_arch = "wasm32"))]
     let dets: Vec<u32> = if n >= GPU_LU_MIN_DIM {
         let ctx = lu_context(n);
-        match zym_gpu::mat_mod::batched_lu(ctx, &batch, &flat, n) {
+        match zym_gpu::mat_mod::lu_batch(ctx, &batch, &flat, n) {
             Ok(lu) => lu.determinants,
             Err(_) => {
                 // A singular prime aborts the batch: evaluate each prime alone.

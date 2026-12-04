@@ -2,7 +2,7 @@
 //! Fu trigonometric simplification, symbolic differentiation, algebra bridges
 //! and solver routing.
 //!
-//! Phase 4.5 adds the SimpliPy-inspired monotonic TRS layer:
+//! The SimpliPy-inspired monotonic TRS layer adds:
 //! [`simplify_fast`] (top-down → bottom-up → retry with an `O(1)` ground
 //! cache), the curated [`rules_table`] and the skeleton-normalization helpers
 //! in [`skeleton`].
@@ -36,14 +36,13 @@ pub use algebra::{
     CANCEL_MAX_OPS, CANCEL_MAX_TERMS, MAX_EXPAND_EXPONENT,
 };
 pub use api::{factor_list, poly_coeffs, roots_with_multiplicity, try_factor_list, xreplace};
-#[allow(deprecated)]
 pub use circuit::{
-    expand_parallel, expand_parallel_cancel, expand_parallel_ref, fold_parallel, fold_parallel_ref,
-    fold_parallel_with_config, parallel_equivalent, symbol_occurrences, ParallelConfig,
+    expand_parallel, expand_parallel_cancel, fold_parallel, fold_parallel_with_config,
+    parallel_equivalent, symbol_occurrences, ParallelConfig,
 };
 pub use complex::{arg_expr, as_real_imag, conjugate_expr, im_expr, re_expr};
 pub use cost::{best_cost, best_measure, CostKey, Measure, MeasureMode};
-pub use diff::{depends_on, diff, diff_in, free_symbols, jacobian, subs};
+pub use diff::{depends_on, diff, diff_in_region, free_symbols, jacobian, subs};
 pub use discr_net::{DiscriminationNet, Head, NodeKinds, RuleGate};
 pub use dm::{decompose as dm_decompose, maximum_matching, DmDecomposition};
 pub use engine::{
@@ -57,7 +56,7 @@ pub use fingerprint::{
     definitely_different, is_definitely_nonzero, probably_equal, probably_zero, sample_points, K,
     REL_TOL,
 };
-pub use refine::{refine, refine_in};
+pub use refine::{refine, refine_in_region};
 pub use rules_table::{
     apply_table_rule, provably_nonneg_expr, provably_unit_expr, validate_all, validate_rule, Guard,
     Pat, RuleViolation, TableRule, MAX_RULE_WILDS, MAX_TABLE_ARITY, RULES,

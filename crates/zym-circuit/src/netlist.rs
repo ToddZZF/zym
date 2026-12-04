@@ -54,7 +54,7 @@ impl ElemValue {
     }
 
     /// The value as `f64` when it is numeric.
-    pub fn as_f64(&self) -> Option<f64> {
+    pub fn to_f64(&self) -> Option<f64> {
         match self {
             Self::Numeric(v) => Some(*v),
             Self::Rational(n, d) => Some(*n as f64 / *d as f64),

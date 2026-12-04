@@ -5,7 +5,8 @@
 use zym_core::{Arena, Coeff8, Nmod};
 use zym_factor::nmod_ops::{lc_in_var, normalize_image};
 use zym_factor::{
-    deflate_mpoly, gcd, gcd_brown, gcd_nmod, gcd_zippel, hlift_quartic2, inflate_mpoly, HliftError,
+    deflate_mpoly, gcd, gcd_brown, gcd_nmod, gcd_zippel, hlift_quartic2, inflate_mpoly,
+    HenselLiftError,
 };
 use zym_poly::ctx::{MPolyCtx, Ordering};
 use zym_poly::mpoly::{MPoly, NmodMPoly};
@@ -163,12 +164,12 @@ fn hensel_rejects_non_monic_and_degree_mismatch() {
     let h = dense(&ctx, &arena, &[(1, 1), (0, 1)]);
     assert_eq!(
         hlift_quartic2(&f, &g, &h, 101, 2, &arena).err(),
-        Some(HliftError::NotMonic)
+        Some(HenselLiftError::NotMonic)
     );
     let f = dense(&ctx, &arena, &[(1, 1), (0, 1)]); // degree 1
     assert_eq!(
         hlift_quartic2(&f, &g, &h, 101, 2, &arena).err(),
-        Some(HliftError::DegreeMismatch)
+        Some(HenselLiftError::DegreeMismatch)
     );
 }
 
@@ -182,14 +183,14 @@ fn hensel_rejects_non_congruent_and_non_coprime() {
     let h = dense(&ctx, &arena, &[(1, 1), (0, 1)]);
     assert_eq!(
         hlift_quartic2(&f, &g, &h, 101, 2, &arena).err(),
-        Some(HliftError::NotCongruent)
+        Some(HenselLiftError::NotCongruent)
     );
     // (x + 1)^2 with the two factors sharing x + 1.
     let f = dense(&ctx, &arena, &[(2, 1), (1, 2), (0, 1)]);
     let same = dense(&ctx, &arena, &[(1, 1), (0, 1)]);
     assert_eq!(
         hlift_quartic2(&f, &same, &same, 101, 2, &arena).err(),
-        Some(HliftError::NotCoprime)
+        Some(HenselLiftError::NotCoprime)
     );
 }
 

@@ -15,7 +15,7 @@
 //! out = np.zeros((3, w.size), dtype=np.complex128)
 //! prog.eval_complex_into([w], out, params=[1e-3, 1e3, 1e-9, 2e-3])
 //!
-//! with prog.bind_complex([w], out) as sess:      # validation happens once
+//! with prog.create_complex_session([w], out) as sess:      # validation happens once
 //!     for r1 in (100.0, 1e3, 1e4):
 //!         sess.run_params([r1, 1e3, 1e-9, 2e-3])
 //! ```
@@ -588,7 +588,7 @@ pub fn py_const_from_id(cid: u16, args: &Bound<'_, PyTuple>) -> PyResult<PyExpr>
     let id = zym_core::ConstId::from_u16(cid).ok_or_else(|| value("invalid constant id"))?;
     Ok(PyExpr::new(
         Arc::clone(&ctx),
-        arena.const_in(RegionKind::Base, id),
+        arena.const_in_region(RegionKind::Base, id),
     ))
 }
 
@@ -608,7 +608,7 @@ fn _zym(m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     m.add_class::<PyExpr>()?;
     m.add_class::<Context>()?;
-    m.add_class::<context::Assuming>()?;
+    m.add_class::<context::AssumptionGuard>()?;
     m.add_class::<compiled::CompiledProgram>()?;
     m.add_class::<compiled::SweepSession>()?;
     m.add_class::<matrix::PyMatrix>()?;
@@ -616,8 +616,8 @@ fn _zym(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<circuit::PyNetlist>()?;
     m.add_class::<circuit::PyAcPlan>()?;
     m.add_class::<circuit::PyNonlinearNetlist>()?;
-    m.add_class::<circuit::PyDcPlan>()?;
-    m.add_class::<circuit::PyTransientPlan>()?;
+    m.add_class::<circuit::PyNonlinearDcPlan>()?;
+    m.add_class::<circuit::PyNonlinearTransientPlan>()?;
 
     m.add_function(wrap_pyfunction!(symbols, m)?)?;
     m.add_function(wrap_pyfunction!(parse, m)?)?;

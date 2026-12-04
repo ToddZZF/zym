@@ -1,4 +1,4 @@
-//! Phase 5A acceptance: `Op::Ext`, constants, exact complex/float leaves,
+//! `Op::Ext`, constants, exact complex/float leaves,
 //! relations, sets and the conservative assumption engine.
 
 use std::mem::size_of;
@@ -38,27 +38,33 @@ fn constants_are_interned_once_with_fixed_ids() {
     let arena = Arena::new(4);
     let b = RegionKind::Base;
     for c in ConstId::ALL {
-        let id = arena.const_in(b, c);
-        assert_eq!(id, arena.const_in(b, c));
+        let id = arena.const_in_region(b, c);
+        assert_eq!(id, arena.const_in_region(b, c));
         let ext = arena.ext_of(id).expect("extension record");
         assert_eq!(ext.kind, ExtKind::Const);
         assert_eq!(ConstId::from_u16(ext.sub), Some(c));
         assert_eq!(arena.const_id(id), Some(c));
     }
-    assert_eq!(arena.pi(), arena.const_in(b, ConstId::Pi));
-    assert_eq!(arena.euler_e(), arena.const_in(b, ConstId::E));
-    assert_eq!(arena.imag_i(), arena.const_in(b, ConstId::I));
-    assert_eq!(arena.infinity(), arena.const_in(b, ConstId::Infinity));
+    assert_eq!(arena.pi(), arena.const_in_region(b, ConstId::Pi));
+    assert_eq!(arena.euler_e(), arena.const_in_region(b, ConstId::E));
+    assert_eq!(arena.imag_i(), arena.const_in_region(b, ConstId::I));
+    assert_eq!(
+        arena.infinity(),
+        arena.const_in_region(b, ConstId::Infinity)
+    );
     assert_eq!(
         arena.neg_infinity(),
-        arena.const_in(b, ConstId::NegInfinity)
+        arena.const_in_region(b, ConstId::NegInfinity)
     );
-    assert_eq!(arena.nan(), arena.const_in(b, ConstId::NaN));
-    assert_eq!(arena.euler_gamma(), arena.const_in(b, ConstId::EulerGamma));
-    assert_eq!(arena.catalan(), arena.const_in(b, ConstId::Catalan));
+    assert_eq!(arena.nan(), arena.const_in_region(b, ConstId::NaN));
+    assert_eq!(
+        arena.euler_gamma(),
+        arena.const_in_region(b, ConstId::EulerGamma)
+    );
+    assert_eq!(arena.catalan(), arena.const_in_region(b, ConstId::Catalan));
     assert_eq!(
         arena.golden_ratio(),
-        arena.const_in(b, ConstId::GoldenRatio)
+        arena.const_in_region(b, ConstId::GoldenRatio)
     );
 }
 
@@ -538,7 +544,7 @@ fn promoted_ext_nodes_stay_structurally_valid() {
                 arena.coeff_of(one).unwrap(),
                 arena.coeff_of(two).unwrap(),
             ),
-            arena.const_in(s, ConstId::Pi),
+            arena.const_in_region(s, ConstId::Pi),
         );
         let base = arena.promote_to_base(rel);
         assert_eq!(arena.op(base), Op::Ext);

@@ -30,13 +30,13 @@ use zym_factor::{
     factor_multivariate_z, factor_squarefree, factor_univariate_nmod, factor_univariate_z, gcd,
     gcd_nmod, Factorization,
 };
-use zym_gpu::{batched_lu_cpu, GpuContext};
+use zym_gpu::{lu_batch_cpu, GpuContext};
 use zym_groebner::{
     groebner_basis_f4_fp, groebner_basis_q, solve_polynomial_system, Field as GField, FpField,
     MonomialOrder, Poly as GPoly, QField, SolveStatus,
 };
 use zym_jit::{
-    compile, compile_mna_transfer, eval_bode_sweep, CompileOptions, CompiledGpuEval,
+    compile, compile_mna_transfer, eval_bode_sweep, CompileConfig, CompiledGpuEval,
     CompiledProgram, Complex64, WgslProfile,
 };
 use zym_linalg::int_forms::{abs_det, hnf, lll, snf, IntMatrix};
@@ -584,7 +584,7 @@ fn terms_count(arena: &Arena, expr: ExprId) -> usize {
 fn expr_fingerprint(arena: &Arena, expr: ExprId, names: &[&str], points: &[&[f64]]) -> String {
     let inputs: Vec<ExprId> = names.iter().map(|n| esym(arena, n)).collect();
     let mut out = [0.0f64; 1];
-    match CompiledProgram::compile(arena, &inputs, &[expr], CompileOptions::default()) {
+    match CompiledProgram::compile(arena, &inputs, &[expr], CompileConfig::default()) {
         Ok(prog) => {
             let mut s = String::new();
             for (i, p) in points.iter().enumerate() {
@@ -610,7 +610,7 @@ fn eval_outputs(
     point: &[f64],
 ) -> Option<Vec<f64>> {
     let inputs: Vec<ExprId> = names.iter().map(|n| esym(arena, n)).collect();
-    let prog = CompiledProgram::compile(arena, &inputs, outputs, CompileOptions::default()).ok()?;
+    let prog = CompiledProgram::compile(arena, &inputs, outputs, CompileConfig::default()).ok()?;
     let mut out = vec![0.0f64; outputs.len()];
     prog.eval_point(point, &mut out).ok()?;
     Some(out)
@@ -1381,7 +1381,7 @@ fn int_of(arena: &Arena, id: ExprId) -> Option<i64> {
 fn fingerprint_g(arena: &Arena, expr: ExprId, names: &[&str], points: &[&[f64]]) -> String {
     let inputs: Vec<ExprId> = names.iter().map(|n| esym(arena, n)).collect();
     let mut out = [0.0f64; 1];
-    match CompiledProgram::compile(arena, &inputs, &[expr], CompileOptions::default()) {
+    match CompiledProgram::compile(arena, &inputs, &[expr], CompileConfig::default()) {
         Ok(prog) => {
             let mut s = String::new();
             for (i, p) in points.iter().enumerate() {
@@ -1406,7 +1406,7 @@ fn fingerprint_g(arena: &Arena, expr: ExprId, names: &[&str], points: &[&[f64]])
 /// part is taken when the imaginary residue is negligible. `RootOf` nodes fall
 /// back to the numeric value of the indexed real root.
 fn root_numeric_value(arena: &Arena, e: ExprId) -> Option<f64> {
-    if let Ok(program) = zym_jit::ir::compile(arena, &[], &[e], CompileOptions::default()) {
+    if let Ok(program) = zym_jit::ir::compile(arena, &[], &[e], CompileConfig::default()) {
         let mut out = [[0.0f64; 2]];
         let mut scratch = vec![[0.0f64; 2]; program.scratch_len()];
         if zym_jit::interp::eval_complex(&program, &[], &mut out, &mut scratch).is_ok() {
@@ -2767,7 +2767,7 @@ fn main() {
                     _ => 1,
                 },
                 || {
-                    batched_lu_cpu(&primes, &mat, n)
+                    lu_batch_cpu(&primes, &mat, n)
                         .expect("det mod p")
                         .determinants[0]
                 },
@@ -3629,7 +3629,7 @@ fn main() {
             "{\"phase\":\"compile\",\"tier\":\"cpu\"}",
             20,
             || {
-                CompiledProgram::compile(&arena, &inputs, &[expr], CompileOptions::default())
+                CompiledProgram::compile(&arena, &inputs, &[expr], CompileConfig::default())
                     .expect("medium expression compiles")
             },
             |prog| {
@@ -3642,7 +3642,7 @@ fn main() {
             },
             "FlatProgram compile (post-order CSE + CPE + slot reuse)",
         );
-        let prog = CompiledProgram::compile(&arena, &inputs, &[expr], CompileOptions::default())
+        let prog = CompiledProgram::compile(&arena, &inputs, &[expr], CompileConfig::default())
             .expect("medium expression compiles");
         for n_pts in [1024usize, 65_536, 1_000_000] {
             let xs: Vec<f64> = (0..n_pts)
@@ -3711,22 +3711,22 @@ fn main() {
     if enabled(&filter, "jit_eval_large_dag") {
         let (inputs, output) = large_dag(&arena);
         for (variant, opts) in [
-            ("default", CompileOptions::default()),
+            ("default", CompileConfig::default()),
             (
                 "nocpe",
-                CompileOptions {
+                CompileConfig {
                     enable_cpe: false,
-                    ..CompileOptions::default()
+                    ..CompileConfig::default()
                 },
             ),
             (
                 "noreuse",
-                CompileOptions {
+                CompileConfig {
                     enable_slot_reuse: false,
-                    ..CompileOptions::default()
+                    ..CompileConfig::default()
                 },
             ),
-            ("scalar", CompileOptions::scalar_only()),
+            ("scalar", CompileConfig::scalar_only()),
         ] {
             report(
                 "jit_eval_large_dag",
@@ -3745,7 +3745,7 @@ fn main() {
                 "CPE / slot-reuse A/B (instrs + slots)",
             );
         }
-        let prog = CompiledProgram::compile(&arena, &inputs, &[output], CompileOptions::default())
+        let prog = CompiledProgram::compile(&arena, &inputs, &[output], CompileConfig::default())
             .expect("large DAG compiles");
         let n_pts = 65_536usize;
         let mut data: Vec<Vec<f64>> = Vec::with_capacity(inputs.len());
@@ -3824,7 +3824,7 @@ fn main() {
             &format!("{{\"phase\":\"compile\",\"nodes\":{n}}}"),
             10,
             || {
-                compile_mna_transfer(tf, &arena, CompileOptions::default())
+                compile_mna_transfer(tf, &arena, CompileConfig::default())
                     .expect("transfer compiles")
             },
             |c| {
@@ -3839,7 +3839,7 @@ fn main() {
             "Horner compile of N(s)/D(s)",
         );
         let compiled =
-            compile_mna_transfer(tf, &arena, CompileOptions::default()).expect("transfer compiles");
+            compile_mna_transfer(tf, &arena, CompileConfig::default()).expect("transfer compiles");
         let freqs: Vec<f64> = (0..N_FREQ)
             .map(|i| 10f64.powf(-2.0 + 7.0 * (i as f64) / (N_FREQ as f64 - 1.0)))
             .collect();
@@ -4862,7 +4862,7 @@ fn main() {
     if enabled(&filter, "calc_limit") {
         let xs = arena.symbol("x");
         let x = arena.intern_sym(RegionKind::Base, xs);
-        let oo = arena.const_in(RegionKind::Base, zym_core::ConstId::Infinity);
+        let oo = arena.const_in_region(RegionKind::Base, zym_core::ConstId::Infinity);
         let cases: [(&str, ExprId, ExprId, Direction); 5] = [
             (
                 "sin_over_x",
@@ -4990,7 +4990,7 @@ fn main() {
             eint(&arena, 1),
             eadd(&arena, &[epowi(&arena, x, 2), eint(&arena, 1)]),
         );
-        let oo = arena.const_in(RegionKind::Base, zym_core::ConstId::Infinity);
+        let oo = arena.const_in_region(RegionKind::Base, zym_core::ConstId::Infinity);
         report(
             "calc_integrate",
             "{\"variant\":\"def_improper_atan\"}",

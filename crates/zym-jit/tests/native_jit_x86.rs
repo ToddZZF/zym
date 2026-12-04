@@ -1,4 +1,4 @@
-//! Phase 7B native x86-64 micro-JIT differential tests.
+//! Native x86-64 micro-JIT differential tests.
 //!
 //! Every test compares the emitted code (AVX2 and, when available, AVX-512)
 //! against the scalar interpreter on the same `FlatProgram`. Coverage:

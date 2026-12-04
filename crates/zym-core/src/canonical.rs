@@ -434,7 +434,7 @@ impl Arena {
         if !negative {
             return Some(self.intern_int(kind, coeff));
         }
-        let i = self.const_in(kind, ConstId::I);
+        let i = self.const_in_region(kind, ConstId::I);
         if sn == 1 && sd == 1 {
             return Some(i);
         }
@@ -1170,16 +1170,16 @@ impl Arena {
                 // `zoo + zoo`, `zoo + oo` and `oo - oo` are all undefined.
                 if has_nan || (pos_inf && neg_inf) || (zoos > 0 && (pos_inf || neg_inf || zoos > 1))
                 {
-                    return self.const_in(kind, ConstId::NaN);
+                    return self.const_in_region(kind, ConstId::NaN);
                 }
                 if zoos == 1 {
-                    return self.const_in(kind, ConstId::Zoo);
+                    return self.const_in_region(kind, ConstId::Zoo);
                 }
                 if pos_inf {
-                    return self.const_in(kind, ConstId::Infinity);
+                    return self.const_in_region(kind, ConstId::Infinity);
                 }
                 if neg_inf {
-                    return self.const_in(kind, ConstId::NegInfinity);
+                    return self.const_in_region(kind, ConstId::NegInfinity);
                 }
             }
             with_keys(|keys| {
@@ -1309,7 +1309,7 @@ impl Arena {
                         continue;
                     }
                     match self.const_id(id) {
-                        Some(ConstId::NaN) => return self.const_in(kind, ConstId::NaN),
+                        Some(ConstId::NaN) => return self.const_in_region(kind, ConstId::NaN),
                         Some(ConstId::Zoo) => has_zoo = true,
                         Some(ConstId::Infinity) => {
                             inf_sign = Some(inf_sign.unwrap_or(1));
@@ -1323,7 +1323,7 @@ impl Arena {
             }
             let zero_is_nan = |arena: &Arena| -> ExprId {
                 if inf_sign.is_some() || has_zoo {
-                    arena.const_in(kind, ConstId::NaN)
+                    arena.const_in_region(kind, ConstId::NaN)
                 } else {
                     ExprId::ZERO
                 }
@@ -1349,7 +1349,7 @@ impl Arena {
             }
             if has_zoo && !extra_nonconst {
                 // `zoo * finite_nonzero`, `zoo * oo`, `zoo * zoo` are all zoo.
-                return self.const_in(kind, ConstId::Zoo);
+                return self.const_in_region(kind, ConstId::Zoo);
             }
             if let Some(sign) = inf_sign {
                 if !extra_nonconst {
@@ -1358,7 +1358,7 @@ impl Arena {
                     } else {
                         sign
                     };
-                    return self.const_in(
+                    return self.const_in_region(
                         kind,
                         if sign > 0 {
                             ConstId::Infinity
@@ -1375,7 +1375,7 @@ impl Arena {
             // produce different canonical forms and break round-tripping.
             let folded_infinity: Option<ExprId> = if extra_nonconst {
                 if has_zoo {
-                    Some(self.const_in(kind, ConstId::Zoo))
+                    Some(self.const_in_region(kind, ConstId::Zoo))
                 } else {
                     inf_sign.map(|sign| {
                         let sign = if self.coeff_is_negative(kind, coeff) {
@@ -1383,7 +1383,7 @@ impl Arena {
                         } else {
                             sign
                         };
-                        self.const_in(
+                        self.const_in_region(
                             kind,
                             if sign > 0 {
                                 ConstId::Infinity
@@ -1595,10 +1595,10 @@ impl Arena {
                     flat.push(id);
                 }
                 if has_nan {
-                    return self.const_in(kind, ConstId::NaN);
+                    return self.const_in_region(kind, ConstId::NaN);
                 }
                 if flat.is_empty() {
-                    return self.const_in(kind, ConstId::Infinity);
+                    return self.const_in_region(kind, ConstId::Infinity);
                 }
                 if has_zero {
                     return ExprId::ZERO;
@@ -1782,7 +1782,7 @@ impl Arena {
             if self.coeff_is_one(kind, bc) {
                 return match self.const_id(exp) {
                     Some(ConstId::NaN | ConstId::Infinity | ConstId::NegInfinity) => {
-                        self.const_in(kind, ConstId::NaN)
+                        self.const_in_region(kind, ConstId::NaN)
                     }
                     _ => ExprId::ONE,
                 };
@@ -1863,9 +1863,9 @@ impl Arena {
                     if self.coeff_is_positive(kind, ec) {
                         if let Some(k) = self.coeff_to_i64(kind, ec) {
                             return if k.rem_euclid(2) == 0 {
-                                self.const_in(kind, ConstId::Infinity)
+                                self.const_in_region(kind, ConstId::Infinity)
                             } else {
-                                self.const_in(kind, ConstId::NegInfinity)
+                                self.const_in_region(kind, ConstId::NegInfinity)
                             };
                         }
                         break;
@@ -1896,7 +1896,7 @@ impl Arena {
                     // canonical `NaN` keeps `is_canonical`, `to_infix` and
                     // `parse` consistent instead of emitting an unparseable
                     // non-canonical `Pow(0, -k)`.
-                    return self.const_in(kind, ConstId::NaN);
+                    return self.const_in_region(kind, ConstId::NaN);
                 }
                 break;
             }
@@ -2008,13 +2008,13 @@ impl Arena {
                 // without pretending infinities are invertible terms.
                 match self.const_id(x) {
                     Some(ConstId::Infinity) => {
-                        return self.const_in(kind, ConstId::NegInfinity);
+                        return self.const_in_region(kind, ConstId::NegInfinity);
                     }
                     Some(ConstId::NegInfinity) => {
-                        return self.const_in(kind, ConstId::Infinity);
+                        return self.const_in_region(kind, ConstId::Infinity);
                     }
-                    Some(ConstId::NaN) => return self.const_in(kind, ConstId::NaN),
-                    Some(ConstId::Zoo) => return self.const_in(kind, ConstId::Zoo),
+                    Some(ConstId::NaN) => return self.const_in_region(kind, ConstId::NaN),
+                    Some(ConstId::Zoo) => return self.const_in_region(kind, ConstId::Zoo),
                     _ => {}
                 }
                 let minus_one = self.intern_expr_int(kind, -1);
@@ -2059,7 +2059,7 @@ impl Arena {
     // ------------------------------------------------------------------
 
     /// Mathematical constant leaf in `region`.
-    pub fn const_in(&self, region: RegionKind, id: ConstId) -> ExprId {
+    pub fn const_in_region(&self, region: RegionKind, id: ConstId) -> ExprId {
         if matches!(
             id,
             ConstId::Infinity | ConstId::NegInfinity | ConstId::NaN | ConstId::Zoo
@@ -2077,57 +2077,57 @@ impl Arena {
     }
 
     pub fn pi(&self) -> ExprId {
-        self.const_in(RegionKind::Base, ConstId::Pi)
+        self.const_in_region(RegionKind::Base, ConstId::Pi)
     }
 
     pub fn euler_e(&self) -> ExprId {
-        self.const_in(RegionKind::Base, ConstId::E)
+        self.const_in_region(RegionKind::Base, ConstId::E)
     }
 
     pub fn imag_i(&self) -> ExprId {
-        self.const_in(RegionKind::Base, ConstId::I)
+        self.const_in_region(RegionKind::Base, ConstId::I)
     }
 
     pub fn infinity(&self) -> ExprId {
-        self.const_in(RegionKind::Base, ConstId::Infinity)
+        self.const_in_region(RegionKind::Base, ConstId::Infinity)
     }
 
     pub fn neg_infinity(&self) -> ExprId {
-        self.const_in(RegionKind::Base, ConstId::NegInfinity)
+        self.const_in_region(RegionKind::Base, ConstId::NegInfinity)
     }
 
     pub fn nan(&self) -> ExprId {
-        self.const_in(RegionKind::Base, ConstId::NaN)
+        self.const_in_region(RegionKind::Base, ConstId::NaN)
     }
 
     pub fn euler_gamma(&self) -> ExprId {
-        self.const_in(RegionKind::Base, ConstId::EulerGamma)
+        self.const_in_region(RegionKind::Base, ConstId::EulerGamma)
     }
 
     pub fn catalan(&self) -> ExprId {
-        self.const_in(RegionKind::Base, ConstId::Catalan)
+        self.const_in_region(RegionKind::Base, ConstId::Catalan)
     }
 
     pub fn golden_ratio(&self) -> ExprId {
-        self.const_in(RegionKind::Base, ConstId::GoldenRatio)
+        self.const_in_region(RegionKind::Base, ConstId::GoldenRatio)
     }
 
     /// `zoo`: complex infinity (`1/0` in the projective sense).
     pub fn zoo(&self) -> ExprId {
-        self.const_in(RegionKind::Base, ConstId::Zoo)
+        self.const_in_region(RegionKind::Base, ConstId::Zoo)
     }
 
     /// Canonical `f64` leaf. `-0.0` normalizes to `0.0`, every NaN payload to
     /// `ConstId::NaN`, and infinities to the corresponding constant.
     pub fn float(&self, kind: RegionKind, val: f64) -> ExprId {
         if val.is_nan() {
-            return self.const_in(kind, ConstId::NaN);
+            return self.const_in_region(kind, ConstId::NaN);
         }
         if val == f64::INFINITY {
-            return self.const_in(kind, ConstId::Infinity);
+            return self.const_in_region(kind, ConstId::Infinity);
         }
         if val == f64::NEG_INFINITY {
-            return self.const_in(kind, ConstId::NegInfinity);
+            return self.const_in_region(kind, ConstId::NegInfinity);
         }
         let val = if val == 0.0 { 0.0 } else { val };
         let bits = val.to_bits();
@@ -2164,7 +2164,7 @@ impl Arena {
 
     /// Builds the canonical `re + im*I` form from already-interned parts.
     pub fn complex_from_parts(&self, kind: RegionKind, re: ExprId, im: ExprId) -> ExprId {
-        let i = self.const_in(kind, ConstId::I);
+        let i = self.const_in_region(kind, ConstId::I);
         let im_i = self.mul(kind, &[im, i]);
         self.add(kind, &[re, im_i])
     }
@@ -2305,7 +2305,7 @@ impl Arena {
         sorted.zym_unstable_by(|&a, &b| self.cmp_canonical(a, b));
         sorted.dedup_by(|a, b| self.cmp_canonical(*a, *b) == std::cmp::Ordering::Equal);
         match sorted.len() {
-            0 => self.empty_set_in(kind),
+            0 => self.empty_set_in_region(kind),
             1 => sorted[0],
             _ => self.set_node(kind, SetOp::FiniteSet, 0, &sorted),
         }
@@ -2313,21 +2313,21 @@ impl Arena {
 
     /// The empty set in the base region.
     pub fn empty_set(&self) -> ExprId {
-        self.empty_set_in(RegionKind::Base)
+        self.empty_set_in_region(RegionKind::Base)
     }
 
     /// The empty set in an explicit region.
-    pub fn empty_set_in(&self, kind: RegionKind) -> ExprId {
+    pub fn empty_set_in_region(&self, kind: RegionKind) -> ExprId {
         self.set_node(kind, SetOp::Empty, 0, &[])
     }
 
     /// The universal set in the base region.
     pub fn universal_set(&self) -> ExprId {
-        self.universal_set_in(RegionKind::Base)
+        self.universal_set_in_region(RegionKind::Base)
     }
 
     /// The universal set in an explicit region.
-    pub fn universal_set_in(&self, kind: RegionKind) -> ExprId {
+    pub fn universal_set_in_region(&self, kind: RegionKind) -> ExprId {
         self.set_node(kind, SetOp::Universal, 0, &[])
     }
 
@@ -2357,7 +2357,7 @@ impl Arena {
     pub fn set_union(&self, kind: RegionKind, sets: &[ExprId]) -> ExprId {
         let flat = self.flatten_set_op(SetOp::Union, sets);
         match flat.len() {
-            0 => self.empty_set_in(kind),
+            0 => self.empty_set_in_region(kind),
             1 => flat[0],
             _ => self.set_node(kind, SetOp::Union, 0, &flat),
         }
@@ -2368,7 +2368,7 @@ impl Arena {
     pub fn set_intersection(&self, kind: RegionKind, sets: &[ExprId]) -> ExprId {
         let flat = self.flatten_set_op(SetOp::Intersection, sets);
         if flat.is_empty() {
-            return self.universal_set_in(kind);
+            return self.universal_set_in_region(kind);
         }
         if flat.len() == 1 {
             return flat[0];
@@ -2451,7 +2451,7 @@ mod fast_path_tests {
     fn exact_construction_folds_values() {
         let (arena, _, _) = setup();
         let b = RegionKind::Base;
-        let i = arena.const_in(b, ConstId::I);
+        let i = arena.const_in_region(b, ConstId::I);
 
         // Exact small integer/rational powers.
         assert_eq!(

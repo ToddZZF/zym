@@ -1,4 +1,4 @@
-//! Phase 6A.2: overflow-safe `Hypot2` / `LogSumExp2` lowering and evaluation.
+//! overflow-safe `Hypot2` / `LogSumExp2` lowering and evaluation.
 
 use zym_core::coeff::fp30::PRIME_469762049;
 use zym_core::{Arena, ExprId, FunKind, RegionKind};
@@ -39,7 +39,7 @@ fn half(arena: &Arena) -> ExprId {
 }
 
 fn compile(arena: &Arena, inputs: &[ExprId], out: ExprId) -> FlatProgram {
-    Compiler::new(CompileOptions::default())
+    Compiler::new(CompileConfig::default())
         .compile(arena, inputs, &[out])
         .expect("compile")
 }
@@ -253,7 +253,7 @@ fn fp30_rejects_stable_opcodes() {
             &[fun(&arena, FunKind::Exp, x), fun(&arena, FunKind::Exp, y)],
         ),
     );
-    let opts = CompileOptions::default().with_fp30(PRIME_469762049);
+    let opts = CompileConfig::default().with_fp30(PRIME_469762049);
     for expr in [hypot, lse] {
         let err = Compiler::new(opts)
             .compile(&arena, &[x, y], &[expr])
@@ -796,18 +796,18 @@ fn skeleton_constant_swap_never_creates_hypot2() {
     // Same shape, different patchable coefficient.
     let e4 = build(4);
     let e9 = build(9);
-    let fresh9 = CompiledProgram::compile(&arena, &[x, y], &[e9], CompileOptions::default())
+    let fresh9 = CompiledProgram::compile(&arena, &[x, y], &[e9], CompileConfig::default())
         .expect("fresh compile");
     let eneg = build(-4);
-    let fresh_neg = CompiledProgram::compile(&arena, &[x, y], &[eneg], CompileOptions::default())
+    let fresh_neg = CompiledProgram::compile(&arena, &[x, y], &[eneg], CompileConfig::default())
         .expect("fresh negative compile");
 
     let mut cache = SkeletonCache::new();
     let cached4 = cache
-        .compile(&arena, &[x, y], &[e4], CompileOptions::default())
+        .compile(&arena, &[x, y], &[e4], CompileConfig::default())
         .expect("cached first");
     let cached9 = cache
-        .compile(&arena, &[x, y], &[e9], CompileOptions::default())
+        .compile(&arena, &[x, y], &[e9], CompileConfig::default())
         .expect("cached second");
     assert_eq!(
         cache.cache_hits(),
@@ -829,7 +829,7 @@ fn skeleton_constant_swap_never_creates_hypot2() {
 
     // A patched negative coefficient must stay on the generic `Sqrt` path.
     let cached_neg = cache
-        .compile(&arena, &[x, y], &[eneg], CompileOptions::default())
+        .compile(&arena, &[x, y], &[eneg], CompileConfig::default())
         .expect("cached negative");
     assert_eq!(count(cached_neg.program(), Opcode::Hypot2), 0);
     let mut n = [0.0f64];
@@ -862,10 +862,10 @@ fn skeleton_hypot2_shape_is_reused() {
     let e2 = build(u, v);
     let mut cache = SkeletonCache::new();
     let c1 = cache
-        .compile(&arena, &[x, y], &[e1], CompileOptions::default())
+        .compile(&arena, &[x, y], &[e1], CompileConfig::default())
         .expect("compile 1");
     let c2 = cache
-        .compile(&arena, &[u, v], &[e2], CompileOptions::default())
+        .compile(&arena, &[u, v], &[e2], CompileConfig::default())
         .expect("compile 2");
     assert_eq!(
         cache.cache_hits(),

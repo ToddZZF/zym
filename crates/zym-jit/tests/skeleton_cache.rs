@@ -1,7 +1,7 @@
-//! Phase 4.5: skeleton-cache reuse tests.
+//! skeleton-cache reuse tests.
 
 use zym_core::{Arena, ExprId, FunKind, RegionKind, SymbolId};
-use zym_jit::{CompileOptions, CompiledProgram, JitError, SkeletonCache, WgslProfile};
+use zym_jit::{CompileConfig, CompiledProgram, JitError, SkeletonCache, WgslProfile};
 
 fn sym(arena: &Arena, name: &str) -> ExprId {
     let s: SymbolId = arena.symbol(name);
@@ -55,18 +55,18 @@ fn isomorphic_expressions_hit_and_evaluate_identically() {
     let mut cache = SkeletonCache::new();
 
     let cached1 = cache
-        .compile(&arena, &in1, &out1, CompileOptions::default())
+        .compile(&arena, &in1, &out1, CompileConfig::default())
         .expect("first compile");
     assert_eq!(cache.cache_misses(), 1);
     assert_eq!(cache.cache_hits(), 0);
 
     let cached2 = cache
-        .compile(&arena, &in2, &out2, CompileOptions::default())
+        .compile(&arena, &in2, &out2, CompileConfig::default())
         .expect("cached compile");
     assert_eq!(cache.cache_hits(), 1, "second expression must hit");
     assert_eq!(cache.cache_misses(), 1);
 
-    let fresh2 = CompiledProgram::compile(&arena, &in2, &out2, CompileOptions::default())
+    let fresh2 = CompiledProgram::compile(&arena, &in2, &out2, CompileConfig::default())
         .expect("fresh compile");
 
     assert_eq!(
@@ -101,10 +101,10 @@ fn shape_sensitive_exponents_miss() {
     );
     let mut cache = SkeletonCache::new();
     cache
-        .compile(&arena, &[x], &[e1], CompileOptions::default())
+        .compile(&arena, &[x], &[e1], CompileConfig::default())
         .unwrap();
     cache
-        .compile(&arena, &[y], &[e2], CompileOptions::default())
+        .compile(&arena, &[y], &[e2], CompileConfig::default())
         .unwrap();
     assert_eq!(cache.cache_misses(), 2);
     assert_eq!(cache.cache_hits(), 0);
@@ -120,7 +120,7 @@ fn constant_folded_subtrees_fall_back() {
     let expr = arena.add(RegionKind::Base, &[fun(&arena, FunKind::Sin, two), x]);
     let mut cache = SkeletonCache::new();
     let out = cache
-        .compile(&arena, &[x], &[expr], CompileOptions::default())
+        .compile(&arena, &[x], &[expr], CompileConfig::default())
         .expect("fallback compile");
     assert_eq!(cache.fallbacks(), 1);
     assert_eq!(cache.cache_hits(), 0);
@@ -146,10 +146,10 @@ fn negative_coefficient_is_shape_sensitive() {
     );
     let mut cache = SkeletonCache::new();
     let a = cache
-        .compile(&arena, &[x], &[neg_sin], CompileOptions::default())
+        .compile(&arena, &[x], &[neg_sin], CompileConfig::default())
         .unwrap();
     let b = cache
-        .compile(&arena, &[y], &[neg_sin_y], CompileOptions::default())
+        .compile(&arena, &[y], &[neg_sin_y], CompileConfig::default())
         .unwrap();
     // Both have the same shape (`-1 * sin(u)`), so this is a hit.
     assert_eq!(cache.cache_hits(), 1);
@@ -163,10 +163,10 @@ fn cached_simd_batch_and_complex_match_fresh() {
     let (in2, out2) = build(&arena, 5, 7, "a", "b");
     let mut cache = SkeletonCache::new();
     let cached = cache
-        .compile(&arena, &in2, &out2, CompileOptions::default())
+        .compile(&arena, &in2, &out2, CompileConfig::default())
         .expect("first");
     let reused = cache
-        .compile(&arena, &in2, &out2, CompileOptions::default())
+        .compile(&arena, &in2, &out2, CompileConfig::default())
         .expect("cached");
     assert_eq!(cache.cache_hits(), 1);
 
@@ -235,10 +235,10 @@ fn gpu_pipeline_cache_reuses_pipeline_for_isomorphic_skeletons() {
     let (in2, out2) = build(&arena, 9, 11, "a", "b");
     let mut cache = SkeletonCache::new();
     let a = cache
-        .compile(&arena, &in1, &out1, CompileOptions::default())
+        .compile(&arena, &in1, &out1, CompileConfig::default())
         .unwrap();
     let b = cache
-        .compile(&arena, &in2, &out2, CompileOptions::default())
+        .compile(&arena, &in2, &out2, CompileConfig::default())
         .unwrap();
 
     // CPU backend: shader/pipeline metadata is built and the reuse path is
@@ -283,7 +283,7 @@ fn custom_functions_fall_back_without_corrupting_arity() {
     for (expr, arity) in [(zero_arg, 0), (one_arg, 1), (two_arg, 2)] {
         let mut cache = SkeletonCache::new();
         let err = cache
-            .compile(&arena, &[x, y], &[expr], CompileOptions::default())
+            .compile(&arena, &[x, y], &[expr], CompileConfig::default())
             .expect_err("custom function lowering must be rejected");
         assert!(matches!(err, JitError::UnsupportedCustomFunction));
         assert_eq!(cache.fallbacks(), 1);
@@ -355,9 +355,9 @@ fn cache_hit_patches_constants_in_placeholder_order() {
     for (c, d) in [(2, 3), (5, 7)] {
         let (ins, outs) = build_same_symbols(&arena, c, d);
         let cached = cache
-            .compile(&arena, &ins, &outs, CompileOptions::default())
+            .compile(&arena, &ins, &outs, CompileConfig::default())
             .expect("cached compile");
-        let fresh = CompiledProgram::compile(&arena, &ins, &outs, CompileOptions::default())
+        let fresh = CompiledProgram::compile(&arena, &ins, &outs, CompileConfig::default())
             .expect("fresh compile");
         assert_same_program(&cached, &fresh);
         for point in points {
@@ -392,9 +392,9 @@ fn cache_hit_patches_three_constants_across_order_changes() {
     for (a, b, c) in variants {
         let (ins, outs) = build_three(&arena, a, b, c);
         let cached = cache
-            .compile(&arena, &ins, &outs, CompileOptions::default())
+            .compile(&arena, &ins, &outs, CompileConfig::default())
             .expect("cached compile");
-        let fresh = CompiledProgram::compile(&arena, &ins, &outs, CompileOptions::default())
+        let fresh = CompiledProgram::compile(&arena, &ins, &outs, CompileConfig::default())
             .expect("fresh compile");
         assert_same_program(&cached, &fresh);
         for point in [[0.3, 0.1, 0.7], [-1.25, 2.0, 0.05]] {
@@ -428,7 +428,7 @@ fn extension_nodes_are_reinterned_with_their_record() {
 
     let mut cache = SkeletonCache::new();
     let err = cache
-        .compile(&arena, &[x], &[rel], CompileOptions::default())
+        .compile(&arena, &[x], &[rel], CompileConfig::default())
         .expect_err("relations are not evaluable");
     assert!(
         matches!(err, JitError::UnsupportedOp { .. }),

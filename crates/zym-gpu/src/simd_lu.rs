@@ -10,7 +10,7 @@
 //! same blocked AVX2 kernel.
 //!
 //! The scalar `u128 % p` kernel remains available for small matrices (see
-//! [`crate::mat_mod::batched_lu_cpu`]); this module is benchmarked against it
+//! [`crate::mat_mod::lu_batch_cpu`]); this module is benchmarked against it
 //! in `tests/mod_kernel_bench.rs`.
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -418,18 +418,18 @@ fn matrix_cells(n: usize) -> usize {
 }
 
 /// SIMD batched modular LU (same contract as
-/// [`crate::mat_mod::batched_lu_cpu`]) for the fixed NTT prime table.
-pub fn batched_lu_cpu_simd(
+/// [`crate::mat_mod::lu_batch_cpu`]) for the fixed NTT prime table.
+pub fn lu_batch_cpu_simd(
     primes: &[zym_poly::fft::primes::NttPrime30],
     matrix: &[u32],
     n: usize,
 ) -> Result<LuResult, GpuError> {
     let ps: Vec<u32> = primes.iter().map(|p| p.p).collect();
-    batched_lu_cpu_simd_general(&ps, matrix, n)
+    lu_batch_cpu_simd_general(&ps, matrix, n)
 }
 
 /// SIMD batched modular LU over arbitrary odd 30-bit primes.
-pub fn batched_lu_cpu_simd_general(
+pub fn lu_batch_cpu_simd_general(
     primes: &[u32],
     matrix: &[u32],
     n: usize,
@@ -848,8 +848,8 @@ mod tests {
 
     #[test]
     fn simd_lu_matches_nmod_and_scalar() {
-        use super::batched_lu_cpu_simd;
-        use crate::mat_mod::batched_lu_cpu;
+        use super::lu_batch_cpu_simd;
+        use crate::mat_mod::lu_batch_cpu;
 
         /// Independent determinant reference: plain u128 `%` elimination with
         /// partial pivoting. Deliberately shares no code with either kernel.
@@ -895,8 +895,8 @@ mod tests {
                     matrix[pi * n * n + d * n + d] = p.p - 1;
                 }
             }
-            let a = batched_lu_cpu(&primes, &matrix, n).unwrap();
-            let b = batched_lu_cpu_simd(&primes, &matrix, n).unwrap();
+            let a = lu_batch_cpu(&primes, &matrix, n).unwrap();
+            let b = lu_batch_cpu_simd(&primes, &matrix, n).unwrap();
             assert_eq!(a.determinants, b.determinants, "n={n} determinants");
             assert_eq!(a.reduced, b.reduced, "n={n} reduced matrix");
             assert_eq!(a.pivots, b.pivots, "n={n} pivots");

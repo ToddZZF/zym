@@ -31,7 +31,7 @@ pub enum LinalgError {
 
 /// Generic solution with its non-degeneracy conditions.
 #[derive(Clone, Debug)]
-pub struct GuardedSolveResult {
+pub struct GuardedSolution {
     /// Generic solution vector `x_i`, valid whenever every expression in
     /// `non_degeneracy` is nonzero.
     pub solution: Vec<ExprId>,
@@ -40,9 +40,6 @@ pub struct GuardedSolveResult {
     /// `solution` to be valid.
     pub non_degeneracy: Vec<ExprId>,
 }
-
-/// Alias matching the `zym::GuardedSolution` facade name.
-pub type GuardedSolution = GuardedSolveResult;
 
 /// Classification of one branch of a singular system.
 #[derive(Clone, Debug)]
@@ -1590,10 +1587,10 @@ impl SymMatrix {
         &self,
         arena: &Arena,
         rhs: &[ExprId],
-    ) -> Result<Option<GuardedSolveResult>, LinalgError> {
+    ) -> Result<Option<GuardedSolution>, LinalgError> {
         Ok(self
             .guarded_internal(arena, rhs)?
-            .map(|(solution, guards)| GuardedSolveResult {
+            .map(|(solution, guards)| GuardedSolution {
                 solution,
                 non_degeneracy: guards.into_iter().map(|(id, _)| id).collect(),
             }))

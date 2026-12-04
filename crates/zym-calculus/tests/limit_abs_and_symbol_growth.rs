@@ -1,4 +1,4 @@
-//! P0-13 regression: directional `abs` limits and bounded internal symbols.
+//! Regression: directional `abs` limits and bounded internal symbols.
 //!
 //! `limit(abs(x)/x, x, 0)` used to recurse through L'Hôpital/series until the
 //! process-wide (never reclaimed) symbol table hit its 1,048,576-entry cap.

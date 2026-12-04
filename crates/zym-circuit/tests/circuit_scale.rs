@@ -1,6 +1,6 @@
 //! 1,000+-element compiled AC scale test and corner-plan reuse.
 
-use zym_circuit::{AcPlanOptions, Netlist, SparseAcPlan, GND};
+use zym_circuit::{AcPlanConfig, Netlist, SparseAcPlan, GND};
 use zym_jit::interp::Complex64;
 
 fn cadd(a: Complex64, b: Complex64) -> Complex64 {
@@ -56,7 +56,7 @@ fn thousand_element_plan_and_sweep() {
     let (net, out) = big_rc_ladder();
     assert!(net.elements().len() >= 1000);
     assert!(net.unknowns() >= 500);
-    let options = AcPlanOptions::new(zym_circuit::NodeId(out as u32), GND);
+    let options = AcPlanConfig::new(zym_circuit::NodeId(out as u32), GND);
     let start = std::time::Instant::now();
     let plan = SparseAcPlan::compile(&net, options).expect("plan");
     let compile = start.elapsed();
@@ -97,7 +97,7 @@ fn thousand_element_plan_and_sweep() {
 fn corner_sweep_reuses_plan_and_matches_fresh_plan() {
     let (net, out) = big_rc_ladder();
     let out = zym_circuit::NodeId(out as u32);
-    let plan = SparseAcPlan::compile(&net, AcPlanOptions::new(out, GND)).expect("plan");
+    let plan = SparseAcPlan::compile(&net, AcPlanConfig::new(out, GND)).expect("plan");
     let plan_ptr = plan.sparse_plan() as *const _;
 
     let n_values = plan.value_count();
@@ -105,7 +105,7 @@ fn corner_sweep_reuses_plan_and_matches_fresh_plan() {
     let nominal: Vec<f64> = net
         .elements()
         .iter()
-        .map(|e| e.value().as_f64().unwrap_or(0.0))
+        .map(|e| e.value().to_f64().unwrap_or(0.0))
         .collect();
     let perturbed: Vec<f64> = nominal.iter().map(|v| v * 1.01).collect();
     let mut corners = Vec::with_capacity(n_values * 2);
@@ -124,7 +124,7 @@ fn corner_sweep_reuses_plan_and_matches_fresh_plan() {
     // Fresh plan with the perturbed values must agree for the second corner.
     let mut perturbed_net = net.clone();
     perturbed_net.apply_values(&perturbed).unwrap();
-    let fresh = SparseAcPlan::compile(&perturbed_net, AcPlanOptions::new(out, GND)).expect("fresh");
+    let fresh = SparseAcPlan::compile(&perturbed_net, AcPlanConfig::new(out, GND)).expect("fresh");
     for (i, &omega) in omegas.iter().enumerate() {
         let a = swept[omegas.len() + i];
         let b = fresh.solve_omega(omega).expect("fresh solve");
@@ -139,12 +139,12 @@ fn corner_sweep_reuses_plan_and_matches_fresh_plan() {
 fn hundred_corner_thousand_frequency_sweep_has_no_nans() {
     let (net, out) = big_rc_ladder();
     let out = zym_circuit::NodeId(out as u32);
-    let plan = SparseAcPlan::compile(&net, AcPlanOptions::new(out, GND)).expect("plan");
+    let plan = SparseAcPlan::compile(&net, AcPlanConfig::new(out, GND)).expect("plan");
     let n_values = plan.value_count();
     let base: Vec<f64> = net
         .elements()
         .iter()
-        .map(|e| e.value().as_f64().unwrap_or(0.0))
+        .map(|e| e.value().to_f64().unwrap_or(0.0))
         .collect();
     let mut corners = Vec::with_capacity(100 * n_values);
     for corner in 0..100usize {

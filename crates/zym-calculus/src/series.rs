@@ -909,7 +909,7 @@ impl<'a> Ctx<'a> {
 
     fn expand(&mut self, expr: ExprId) -> Result<Terms, CalculusError> {
         if self.depth >= MAX_DEPTH {
-            return Err(CalculusError::Depth);
+            return Err(CalculusError::DepthExceeded);
         }
         self.depth += 1;
         let out = self.expand_inner(expr);
@@ -1032,10 +1032,10 @@ impl<'a> Ctx<'a> {
             }
         }
         let Some(max_n) = self.order.to_i64(self.big()) else {
-            return Err(CalculusError::Depth);
+            return Err(CalculusError::DepthExceeded);
         };
         if max_n <= 0 {
-            return Err(CalculusError::Depth);
+            return Err(CalculusError::DepthExceeded);
         }
         let inv = self.pow_series(f, self.e_rat(-1, 1))?;
         let t_series: Terms = vec![(Coeff8::ONE, self.e_one())];
@@ -1110,10 +1110,10 @@ pub fn series_struct(
     let _copy = zym_core::stage::timer("calc_series_copy");
     let local_expr = local
         .copy_expr_from(arena, expr, RegionKind::Base)
-        .ok_or(CalculusError::Copy)?;
+        .ok_or(CalculusError::CopyFailed)?;
     let local_point = local
         .copy_expr_from(arena, point, RegionKind::Base)
-        .ok_or(CalculusError::Copy)?;
+        .ok_or(CalculusError::CopyFailed)?;
     let local_var = local.symbols.intern(arena.symbols.name(var));
     drop(_copy);
     let _local = zym_core::stage::timer("calc_series_local");
@@ -1129,7 +1129,7 @@ pub fn series_struct(
         let c = substitute_log(&local, c, log_sym, local_var, local_point, 1);
         let cexpr = arena
             .copy_expr_from(&local, c, RegionKind::Base)
-            .ok_or(CalculusError::Copy)?;
+            .ok_or(CalculusError::CopyFailed)?;
         let coeff = util::coeff_from_rat(&arena.base_big, n, d)
             .ok_or(CalculusError::Unsupported("exponent"))?;
         out_terms.push((coeff, cexpr));

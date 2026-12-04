@@ -1,4 +1,4 @@
-//! Phase 4A acceptance tests: flat SSA IR, CSE/CPE, slot reuse, SIMD tiers,
+//! flat SSA IR, CSE/CPE, slot reuse, SIMD tiers,
 //! WGSL emission (naga-validated), exact Fp30 evaluation and MNA Bode sweeps.
 
 use std::collections::HashSet;
@@ -200,7 +200,7 @@ fn cse_and_liveness_slot_reuse() {
     let outputs = [o1, o2];
     let inputs = [x];
 
-    let program = compile(&arena, &inputs, &outputs, CompileOptions::default()).unwrap();
+    let program = compile(&arena, &inputs, &outputs, CompileConfig::default()).unwrap();
     let expected = unique_composites(&arena, &outputs, &inputs) + 1; // + LoadInput
     assert_eq!(
         program.instrs.len(),
@@ -265,9 +265,9 @@ fn cpe_reduces_instruction_count() {
         &arena,
         &inputs,
         &o,
-        CompileOptions {
+        CompileConfig {
             enable_cpe: false,
-            ..CompileOptions::default()
+            ..CompileConfig::default()
         },
     )
     .unwrap();
@@ -275,11 +275,11 @@ fn cpe_reduces_instruction_count() {
         &arena,
         &inputs,
         &o,
-        CompileOptions {
+        CompileConfig {
             enable_cpe: true,
             // This tiny fixture is below the automatic CPE size gate.
             cpe_min_ops: 0,
-            ..CompileOptions::default()
+            ..CompileConfig::default()
         },
     )
     .unwrap();
@@ -396,7 +396,7 @@ fn cross_tier_equivalence() {
     let inputs: Vec<ExprId> = (0..4).map(|i| sym(&arena, &format!("x{i}"))).collect();
     let mut rng = Rng::new(0x5eed);
     let expr = random_expr(&arena, &inputs, 5, &mut rng);
-    let program = compile(&arena, &inputs, &[expr], CompileOptions::default()).unwrap();
+    let program = compile(&arena, &inputs, &[expr], CompileConfig::default()).unwrap();
 
     // A transcendental-free twin for the exact Fp30 tier.
     let fp = zym_core::coeff::fp30::PRIME_469762049;
@@ -405,7 +405,7 @@ fn cross_tier_equivalence() {
         &arena,
         &inputs,
         &[mod_expr],
-        CompileOptions::default().with_fp30(fp),
+        CompileConfig::default().with_fp30(fp),
     )
     .unwrap();
     let mut mod_scratch = vec![0u32; mod_program.scratch_len()];
@@ -566,7 +566,7 @@ fn fp30_evaluation_is_bit_exact() {
     let fp = zym_core::coeff::fp30::PRIME_469762049;
     let mut rng = Rng::new(0xf00d);
     let expr = random_modular_expr(&arena, &inputs, 5, &mut rng);
-    let opts = CompileOptions::default().with_fp30(fp);
+    let opts = CompileConfig::default().with_fp30(fp);
     let program = compile(&arena, &inputs, &[expr], opts).unwrap();
     assert!(program.supports_fp30);
     assert_eq!(program.fp30_consts.len(), program.consts.len());
@@ -605,7 +605,7 @@ fn fp30_recip_and_negative_powers() {
         &arena,
         &[x],
         &[expr],
-        CompileOptions::default().with_fp30(fp),
+        CompileConfig::default().with_fp30(fp),
     )
     .unwrap();
     let mut scratch = vec![0u32; program.scratch_len()];
@@ -640,7 +640,7 @@ fn wgsl_profiles_validate_with_naga() {
     let inputs: Vec<ExprId> = (0..3).map(|i| sym(&arena, &format!("w{i}"))).collect();
     let mut rng = Rng::new(0xabcd);
     let expr = random_expr(&arena, &inputs, 4, &mut rng);
-    let program = compile(&arena, &inputs, &[expr], CompileOptions::default()).unwrap();
+    let program = compile(&arena, &inputs, &[expr], CompileConfig::default()).unwrap();
 
     let f32_src = emit_wgsl(&program, WgslProfile::F32).unwrap();
     assert!(f32_src.contains("@workgroup_size(256)"));
@@ -660,7 +660,7 @@ fn wgsl_profiles_validate_with_naga() {
         &arena,
         &inputs,
         &[mod_expr],
-        CompileOptions::default().with_fp30(fp),
+        CompileConfig::default().with_fp30(fp),
     )
     .unwrap();
     let fp_src = emit_wgsl(&mod_program, WgslProfile::Fp30(fp)).unwrap();
@@ -748,7 +748,7 @@ fn mna_rc_ladder_bode_sweep() {
     let arena = Arena::new(64);
     let sys = rc_ladder(10);
     let tf = solve_transfer_function(&sys, 9, &arena).expect("10-stage RC ladder");
-    let compiled = compile_mna_transfer(&tf, &arena, CompileOptions::default()).unwrap();
+    let compiled = compile_mna_transfer(&tf, &arena, CompileConfig::default()).unwrap();
 
     // Horner's scheme: d arithmetic steps per polynomial. A monic leading
     // coefficient folds `1 * s -> s`, so that single step becomes a plain
@@ -823,7 +823,7 @@ fn horner_uses_one_fma_per_degree() {
     }
     den.normalize(&arena);
 
-    let compiled = compile_rational_poly(&num, &den, &arena, CompileOptions::default()).unwrap();
+    let compiled = compile_rational_poly(&num, &den, &arena, CompileConfig::default()).unwrap();
     let fma = compiled
         .program
         .instrs
@@ -858,7 +858,7 @@ fn complex_evaluator_matches_real_for_real_inputs() {
         powi(&arena, fun(&arena, FunKind::Sin, x), 3),
         add(&arena, int(&arena, 2), x),
     );
-    let program = compile(&arena, &[x], &[expr], CompileOptions::default()).unwrap();
+    let program = compile(&arena, &[x], &[expr], CompileConfig::default()).unwrap();
     let mut rs = vec![0.0f64; program.scratch_len()];
     let mut cs = vec![[0.0f64; 2]; program.scratch_len()];
     let mut rout = [0.0f64; 1];
@@ -877,7 +877,7 @@ fn compiled_expr_tier_selection_and_batch() {
     let x = sym(&arena, "x");
     let small = add(&arena, powi(&arena, x, 2), int(&arena, 1));
     let compiled =
-        CompiledProgram::compile(&arena, &[x], &[small], CompileOptions::default()).unwrap();
+        CompiledProgram::compile(&arena, &[x], &[small], CompileConfig::default()).unwrap();
     assert_eq!(compiled.tier_for(1), 0);
     assert_eq!(compiled.tier_for(16), 0);
     assert_eq!(compiled.tier_for(17), 1);
@@ -917,7 +917,7 @@ fn gpu_tier_matches_cpu_when_hardware_is_present() {
     let inputs: Vec<ExprId> = (0..3).map(|i| sym(&arena, &format!("g{i}"))).collect();
     let mut rng = Rng::new(0x7777);
     let expr = random_expr(&arena, &inputs, 4, &mut rng);
-    let program = compile(&arena, &inputs, &[expr], CompileOptions::default()).unwrap();
+    let program = compile(&arena, &inputs, &[expr], CompileConfig::default()).unwrap();
 
     let ctx = GpuContext::new();
     if !ctx.is_hardware() {
@@ -972,7 +972,7 @@ fn gpu_fp30_shader_is_bit_exact_on_hardware() {
         &arena,
         &inputs,
         &[mod_expr, div_expr],
-        CompileOptions::default().with_fp30(fp),
+        CompileConfig::default().with_fp30(fp),
     )
     .unwrap();
 
@@ -1034,7 +1034,7 @@ fn gpu_f64_shader_matches_cpu_when_supported() {
     let inputs: Vec<ExprId> = (0..2).map(|i| sym(&arena, &format!("d{i}"))).collect();
     let mut rng = Rng::new(0x3333);
     let expr = random_expr(&arena, &inputs, 4, &mut rng);
-    let program = compile(&arena, &inputs, &[expr], CompileOptions::default()).unwrap();
+    let program = compile(&arena, &inputs, &[expr], CompileConfig::default()).unwrap();
     // Some drivers (dzn/WSL D3D12) advertise SHADER_F64 but fail to allocate
     // the pipeline. The evaluator must report that as a clean error; the naga
     // test above still covers the shader text.
@@ -1148,7 +1148,7 @@ fn complex_batch_soa_matches_scalar_all_lengths() {
         mul(&arena, x, int(&arena, 7)),
         fun(&arena, FunKind::Cos, y),
     );
-    let program = compile(&arena, &[x, y], &[f, g], CompileOptions::default()).unwrap();
+    let program = compile(&arena, &[x, y], &[f, g], CompileConfig::default()).unwrap();
 
     for &n in &[1usize, 7, 13, 4099] {
         let mut in_re = vec![Vec::with_capacity(n), Vec::with_capacity(n)];
@@ -1192,7 +1192,7 @@ fn complex_batch_soa_validates_shapes() {
         &arena,
         &[x],
         &[add(&arena, x, int(&arena, 1))],
-        CompileOptions::default(),
+        CompileConfig::default(),
     )
     .unwrap();
     let re = [1.0, 2.0, 3.0];
@@ -1256,7 +1256,7 @@ fn bode_sweep_matches_pointwise_scalar() {
         .collect();
     let sweep = eval_bode_sweep(&tf, &arena, &freqs).unwrap();
 
-    let compiled = compile_mna_transfer(&tf, &arena, CompileOptions::default()).unwrap();
+    let compiled = compile_mna_transfer(&tf, &arena, CompileConfig::default()).unwrap();
     let mut scratch = vec![[0.0f64; 2]; compiled.program.scratch_len()];
     let mut out = [[0.0f64; 2]; 2];
     for (i, &f) in freqs.iter().enumerate() {
@@ -1280,7 +1280,7 @@ fn bode_sweep_matches_pointwise_scalar() {
 fn zero_input_constant_program_writes_all_batch_outputs() {
     let arena = Arena::new(8);
     let seven = arena.int(RegionKind::Base, 7);
-    let prog = CompiledProgram::compile(&arena, &[], &[seven], CompileOptions::default())
+    let prog = CompiledProgram::compile(&arena, &[], &[seven], CompileConfig::default())
         .expect("constant-only compile");
 
     // Tier 0 (scalar) for <= 16 points.
@@ -1330,7 +1330,7 @@ fn wgsl_device_mode_uses_constants_buffer_and_validates() {
             arena.float(RegionKind::Base, 3.5),
         ],
     );
-    let program = compile(&arena, &[x], &[expr], CompileOptions::default()).unwrap();
+    let program = compile(&arena, &[x], &[expr], CompileConfig::default()).unwrap();
 
     let plain = emit_wgsl(&program, WgslProfile::F32).unwrap();
     assert!(plain.contains("7.25"), "plain F32 inlines constants");
@@ -1382,7 +1382,7 @@ fn wgsl_fp30_records_zero_divisors_in_status_buffer() {
         &arena,
         &[x],
         &[recip, powi],
-        CompileOptions::default().with_fp30(PRIME_998244353),
+        CompileConfig::default().with_fp30(PRIME_998244353),
     )
     .unwrap();
 
@@ -1484,7 +1484,7 @@ fn gpu_fp30_zero_divisor_matches_cpu_error() {
         &arena,
         &[x],
         &[recip, powi],
-        CompileOptions::default().with_fp30(PRIME_469762049),
+        CompileConfig::default().with_fp30(PRIME_469762049),
     )
     .unwrap();
     let gpu = CompiledGpuEval::new(&ctx, &program, WgslProfile::Fp30(PRIME_469762049)).unwrap();

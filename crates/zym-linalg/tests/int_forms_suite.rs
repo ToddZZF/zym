@@ -97,7 +97,7 @@ fn snf_invariants_and_divisibility_chain() {
 fn dot(a: &[BigVal], b: &[BigVal]) -> BigVal {
     let mut acc = BigVal::zero();
     for (x, y) in a.iter().zip(b.iter()) {
-        acc = acc.add_ref(&x.mul_ref(y));
+        acc = acc.add_borrowed(&x.mul_borrowed(y));
     }
     acc
 }
@@ -119,8 +119,8 @@ fn gram_schmidt(b: &IntMatrix) -> Gs {
         for j in 0..i {
             let m = dot(&star, &bstar[j]).div(&bnorm[j]).expect("independent");
             for k in 0..b.cols {
-                let sub = m.mul_ref(&bstar[j][k]);
-                star[k] = star[k].sub_ref(&sub);
+                let sub = m.mul_borrowed(&bstar[j][k]);
+                star[k] = star[k].sub_borrowed(&sub);
             }
             mu[i][j] = m;
         }
@@ -147,7 +147,9 @@ fn assert_lll_reduced(b: &IntMatrix, delta_num: i64, delta_den: i64) {
         if k > 0 {
             let mu = &gs.mu[k][k - 1];
             let lhs = gs.bnorm[k].clone();
-            let rhs = delta.sub_ref(&mu.mul_ref(mu)).mul_ref(&gs.bnorm[k - 1]);
+            let rhs = delta
+                .sub_borrowed(&mu.mul_borrowed(mu))
+                .mul_borrowed(&gs.bnorm[k - 1]);
             assert!(
                 lhs.cmp_val(&rhs) != std::cmp::Ordering::Less,
                 "Lovasz condition failed at {k}"

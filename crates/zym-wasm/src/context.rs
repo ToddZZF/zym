@@ -386,6 +386,119 @@ impl ZymContext {
         Ok(ZymExpr::new(Arc::clone(&self.state), id))
     }
 
+    /// Batch-compiles expressions sharing `(vars, params)` with one shared
+    /// skeleton cache.
+    ///
+    /// Returns one `ZymCompiledProgram` per input expression, in order.
+    /// Available in the `circuit-lite` bundle: it never touches `zym-groebner`
+    /// or `zym-calculus`.
+    #[wasm_bindgen(js_name = compileBatch)]
+    pub fn compile_batch(
+        &self,
+        exprs: &js_sys::Array,
+        vars: &js_sys::Array,
+        params: &js_sys::Array,
+    ) -> Result<js_sys::Array> {
+        let (expr_ids, var_syms, param_syms) = {
+            let arena = self.state.read()?;
+            let mut expr_ids = Vec::with_capacity(exprs.length() as usize);
+            for item in exprs.iter() {
+                expr_ids.push(crate::expr::coerce(
+                    &arena,
+                    &self.state,
+                    &item,
+                    "compileBatch() expression",
+                )?);
+            }
+            let collect = |items: &js_sys::Array, what: &str| -> Result<Vec<SymbolId>> {
+                let mut out = Vec::with_capacity(items.length() as usize);
+                for item in items.iter() {
+                    let id = crate::expr::coerce(&arena, &self.state, &item, what)?;
+                    out.push(
+                        crate::expr::expr_symbol(&arena, id)
+                            .map_err(|_| invalid(format!("{what} must be symbols")))?,
+                    );
+                }
+                Ok(out)
+            };
+            let var_syms = collect(vars, "compileBatch() vars")?;
+            let param_syms = collect(params, "compileBatch() params")?;
+            (expr_ids, var_syms, param_syms)
+        };
+        let (compiled, _stats) = {
+            let arena = self.state.read()?;
+            zym_circuit::compile_batch(
+                &arena,
+                &expr_ids,
+                &var_syms,
+                &param_syms,
+                zym_jit::CompileConfig::default(),
+            )
+        };
+        let out = js_sys::Array::new();
+        for result in compiled {
+            let program = result.map_err(crate::error::from_jit)?;
+            out.push(&JsValue::from(crate::compiled::ZymCompiledProgram::new(
+                program.program().clone(),
+            )));
+        }
+        Ok(out)
+    }
+
+    /// Solves a parametric (possibly nonlinear) system by triangular
+    /// elimination.
+    ///
+    /// Returns one array of `[variable, value]` expression pairs per branch.
+    /// Available in the `circuit-lite` bundle: it never touches `zym-groebner`
+    /// or `zym-calculus`.
+    #[wasm_bindgen(js_name = solveParametric)]
+    pub fn solve_parametric(&self, eqs: &js_sys::Array, vars: &js_sys::Array) -> Result<JsValue> {
+        let (eq_ids, var_syms, var_exprs) = {
+            let arena = self.state.read()?;
+            let mut eq_ids = Vec::with_capacity(eqs.length() as usize);
+            for item in eqs.iter() {
+                let id =
+                    crate::expr::coerce(&arena, &self.state, &item, "solveParametric() equation")?;
+                eq_ids.push(id);
+            }
+            let mut var_syms = Vec::with_capacity(vars.length() as usize);
+            let mut var_exprs = Vec::with_capacity(vars.length() as usize);
+            for item in vars.iter() {
+                let id =
+                    crate::expr::coerce(&arena, &self.state, &item, "solveParametric() variable")?;
+                var_syms.push(
+                    crate::expr::expr_symbol(&arena, id)
+                        .map_err(|_| invalid("solveParametric() variables must be symbols"))?,
+                );
+                var_exprs.push(ZymExpr::new(Arc::clone(&self.state), id));
+            }
+            (eq_ids, var_syms, var_exprs)
+        };
+        let solutions = {
+            let arena = self.state.read()?;
+            zym_rules::solve_system_parametric(&arena, &eq_ids, &var_syms)
+                .ok_or_else(|| invalid("parametric system is not triangularly solvable"))?
+        };
+        let out = js_sys::Array::new();
+        for solution in solutions {
+            let row = js_sys::Array::new();
+            for (sym, solved) in solution {
+                let var = var_exprs
+                    .iter()
+                    .zip(var_syms.iter())
+                    .find(|(_, s)| **s == sym)
+                    .map(|(e, _)| e.id)
+                    .ok_or_else(|| invalid("solver returned an unknown variable"))?;
+                let pair = js_sys::Array::new();
+                pair.push(&ZymExpr::new(Arc::clone(&self.state), var).into());
+                pair.push(&ZymExpr::new(Arc::clone(&self.state), solved).into());
+                row.push(&pair);
+            }
+            out.push(&row);
+        }
+        Ok(out.into())
+    }
+
     /// DM-decomposed parametric solve with non-degeneracy conditions.
     ///
     /// Returns one `[assignments, nonDegeneracy]` pair per branch, where

@@ -1395,9 +1395,9 @@ fn definite_local(
         PoleVerdict::Inert => return None,
         PoleVerdict::Same(sign) => {
             return Some(if sign > 0 {
-                arena.const_in(k, ConstId::Infinity)
+                arena.const_in_region(k, ConstId::Infinity)
             } else {
-                arena.const_in(k, ConstId::NegInfinity)
+                arena.const_in_region(k, ConstId::NegInfinity)
             })
         }
     }

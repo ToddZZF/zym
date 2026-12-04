@@ -1,4 +1,4 @@
-//! P1-15 regression: the safe public LU entry points must validate their
+//! regression: the safe public LU entry points must validate their
 //! slice length before the AVX2 kernels run.
 //!
 //! Before the contract, `det_mod_prime_simd(192, short_slice, 192)` reached

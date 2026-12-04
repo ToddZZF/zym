@@ -141,7 +141,7 @@ pub(crate) fn build_pow(arena: &Arena, kind: RegionKind, base: ExprId, exp: Expr
     if arena.op(base) == Op::Zero {
         if let Some((n, _)) = rational(arena, exp) {
             if n <= 0 {
-                return arena.const_in(kind, ConstId::NaN);
+                return arena.const_in_region(kind, ConstId::NaN);
             }
         }
     }

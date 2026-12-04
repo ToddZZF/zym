@@ -188,9 +188,9 @@ pub fn asymptotic_dominant(
         gen_weight[i] = weight_map.get(&sym).copied().unwrap_or(0) as i64;
     }
 
-    let pnum = MPoly::from_dag_atoms_in(arena, RegionKind::Base, num, &gens, Ordering::Lex)
+    let pnum = MPoly::from_dag_atoms_in_region(arena, RegionKind::Base, num, &gens, Ordering::Lex)
         .map_err(map_poly_error)?;
-    let pden = MPoly::from_dag_atoms_in(arena, RegionKind::Base, den, &gens, Ordering::Lex)
+    let pden = MPoly::from_dag_atoms_in_region(arena, RegionKind::Base, den, &gens, Ordering::Lex)
         .map_err(map_poly_error)?;
     if pnum.len() > MAX_TERMS || pden.len() > MAX_TERMS {
         return Err(CircuitError::CapacityExceeded);

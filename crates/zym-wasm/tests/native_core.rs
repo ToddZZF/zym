@@ -217,7 +217,7 @@ fn assert_close(got: f64, want: f64, what: &str) {
 }
 
 /// Builds the 3-output Bode programme `[H, dH/dR1, dH/dC]` over `s`.
-fn bode_program() -> (ZymContext, zym_wasm::ZymProgram) {
+fn bode_program() -> (ZymContext, zym_wasm::ZymCompiledProgram) {
     let (ctx, v) = ctx_and_symbols("s R_1 R_2 C gm");
     let (s, r1, r2, cap, gm) = (&v[0], &v[1], &v[2], &v[3], &v[4]);
     let h = ok(ctx.parse(
@@ -245,7 +245,9 @@ fn program_metadata_and_one_shot_evaluation() {
     assert_eq!(prog.num_params(), 4);
     assert!(prog.has_params());
     assert!(prog.num_instructions() > 0);
-    assert!(prog.fmt_to_string().starts_with("<ZymProgram: 3 output(s)"));
+    assert!(prog
+        .fmt_to_string()
+        .starts_with("<ZymCompiledProgram: 3 output(s)"));
 
     let (r1, r2, c, gm) = (1e3, 1e3, 1e-9, 2e-3);
     let params = vec![r1, r2, c, gm];

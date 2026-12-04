@@ -377,7 +377,7 @@ fn mpoly_from_rat_coeffs(arena: &Arena, coeffs: &[Rat]) -> Option<MPoly> {
 
 fn eval_complex_expr(arena: &Arena, e: ExprId) -> Option<[f64; 2]> {
     let program =
-        zym_jit::ir::compile(arena, &[], &[e], zym_jit::ir::CompileOptions::default()).ok()?;
+        zym_jit::ir::compile(arena, &[], &[e], zym_jit::ir::CompileConfig::default()).ok()?;
     let mut out = [[0.0f64, 0.0f64]];
     let mut scratch = vec![[0.0f64, 0.0f64]; program.scratch_len()];
     zym_jit::interp::eval_complex(&program, &[], &mut out, &mut scratch).ok()?;
@@ -470,7 +470,7 @@ fn invert_unary(arena: &Arena, term: ExprId, rhs: ExprId, var: SymbolId) -> Opti
                     // `solve` reports one principal period (SymPy returns
                     // `[0, pi]` for `sin(x)`). `asin(0)` is folded explicitly
                     // so the roots are the symbolic zero and π.
-                    let pi = arena.const_in(base_region(), zym_core::ConstId::Pi);
+                    let pi = arena.const_in_region(base_region(), zym_core::ConstId::Pi);
                     if is_zero_value(arena, rhs) {
                         vec![ExprId::ZERO, pi]
                     } else {
@@ -482,7 +482,7 @@ fn invert_unary(arena: &Arena, term: ExprId, rhs: ExprId, var: SymbolId) -> Opti
                 FunKind::Cos => {
                     // cos g = rhs => g = ±(π/2 - asin(rhs)), one principal
                     // period.
-                    let pi = arena.const_in(base_region(), zym_core::ConstId::Pi);
+                    let pi = arena.const_in_region(base_region(), zym_core::ConstId::Pi);
                     let half_pi = mk_mul(arena, &[arena.rat(base_region(), 1, 2), pi]);
                     let asin = mk_fun(arena, FunKind::Asin, rhs);
                     let a = mk_sub_expr(arena, half_pi, asin);
@@ -1352,9 +1352,7 @@ pub enum ParametricSolveError {
 
 const MAX_DM_VARS: usize = 256;
 const MAX_DM_EQS: usize = 512;
-#[cfg(feature = "coupled")]
 const MAX_BLOCK_DEG: u64 = 32;
-#[cfg(feature = "coupled")]
 const MAX_BLOCK_TERMS: usize = 4096;
 const MAX_PARAM_BRANCHES: usize = 8;
 
@@ -1362,7 +1360,6 @@ fn poly_is_constant(p: &MPoly) -> bool {
     p.len() == 0 || (p.len() == 1 && p.exps_of(0).iter().all(|&e| e == 0))
 }
 
-#[cfg(feature = "coupled")]
 /// Gens are the block unknowns first, then every other symbol occurring in the
 /// equations (parameters and already-free variables).
 fn block_gens(arena: &Arena, exprs: &[ExprId], vars: &[SymbolId]) -> Vec<ExprId> {
@@ -1379,7 +1376,6 @@ fn block_gens(arena: &Arena, exprs: &[ExprId], vars: &[SymbolId]) -> Vec<ExprId>
         .collect()
 }
 
-#[cfg(feature = "coupled")]
 fn count_nodes(arena: &Arena, root: ExprId, cap: usize) -> usize {
     let mut seen: hashbrown::HashSet<ExprId> = hashbrown::HashSet::new();
     let mut stack = vec![root];
@@ -1397,7 +1393,6 @@ fn count_nodes(arena: &Arena, root: ExprId, cap: usize) -> usize {
     count
 }
 
-#[cfg(feature = "coupled")]
 /// Exact multivariate polynomials for a block, with every parameter kept as a
 /// coefficient variable.
 fn block_polys(
@@ -1470,7 +1465,6 @@ fn parametric_leading_guard(arena: &Arena, expr: ExprId, var: SymbolId) -> Optio
     Some(lc.to_dag(arena, base_region(), &gens))
 }
 
-#[cfg(feature = "coupled")]
 /// Whether `expr` contains a `Fun`/`Ext` node (radicals, transcendental
 /// functions). The real-only expander cannot represent those safely.
 fn contains_fun_node(arena: &Arena, root: ExprId) -> bool {
@@ -1488,7 +1482,6 @@ fn contains_fun_node(arena: &Arena, root: ExprId) -> bool {
     false
 }
 
-#[cfg(feature = "coupled")]
 /// Deterministic numerical fallback for residuals the symbolic rewriter cannot
 /// normalise (radical roots). Returns `None` when the sample cannot decide.
 fn numeric_residual_zero(arena: &Arena, expr: ExprId) -> Option<bool> {
@@ -1507,13 +1500,11 @@ fn numeric_residual_zero(arena: &Arena, expr: ExprId) -> Option<bool> {
     Some(v.abs() <= 1e-7)
 }
 
-#[cfg(feature = "coupled")]
 /// Stronger residual check for candidate roots: simplify first, then expand
 /// and cancel. Candidate elimination routinely produces the same polynomial in
 /// a factored and an expanded form, which the plain simplify pass keeps apart.
 /// Radical residuals use a numeric sample: the real-only expander attaches no
 /// meaning to `sqrt(u)`, so a symbolic normal form may not exist.
-#[cfg(feature = "coupled")]
 fn exact_residual_zero(arena: &Arena, expr: ExprId) -> bool {
     if param_is_zero(arena, expr, &[]) {
         return true;
@@ -1649,7 +1640,6 @@ fn depends_on_any_symbol(arena: &Arena, e: ExprId) -> bool {
     !free_symbols(arena, e).is_empty()
 }
 
-#[cfg(feature = "coupled")]
 /// Solves an even (biquadratic) univariate polynomial by substituting
 /// `u = x^2`. This is the common shape produced by symmetric two-variable
 /// eliminations such as the circle/hyperbola system.
@@ -1711,7 +1701,6 @@ fn solve_biquadratic(
     Some((roots, guards))
 }
 
-#[cfg(feature = "coupled")]
 /// Solves two coupled polynomial equations `{f(x,y)=0, g(x,y)=0}` by exact
 /// resultant elimination. Returns `(x, y, guards)` triples.
 fn solve_two_var_block(
@@ -1817,7 +1806,6 @@ fn solve_two_var_block(
     Ok(out)
 }
 
-#[cfg(feature = "coupled")]
 /// Three-variable blocks: sequential resultant elimination down to a 2-variable
 /// system, then back-substitute the eliminated variable.
 fn solve_three_var_block(
@@ -2070,56 +2058,40 @@ fn solve_nonlinear_block(
             Ok(())
         }
         2 => {
-            #[cfg(not(feature = "coupled"))]
-            {
-                let _ = (eqs, block_vars);
-                return Err(ParametricSolveError::Unsupported);
-            }
-            #[cfg(feature = "coupled")]
-            {
-                let solutions =
-                    solve_two_var_block(arena, eqs[0], eqs[1], block_vars[0], block_vars[1])?;
-                for (x, y, mut block_guards) in solutions {
-                    let mut next_assignment = assignment.clone();
-                    next_assignment.push((block_vars[0], x));
-                    next_assignment.push((block_vars[1], y));
-                    let mut next_guards = guards.clone();
-                    for g in block_guards.drain(..) {
-                        push_guard(&mut next_guards, g);
-                    }
-                    out.push((next_assignment, next_guards));
-                    if out.len() > MAX_PARAM_BRANCHES {
-                        return Err(ParametricSolveError::CapacityExceeded);
-                    }
+            let solutions =
+                solve_two_var_block(arena, eqs[0], eqs[1], block_vars[0], block_vars[1])?;
+            for (x, y, mut block_guards) in solutions {
+                let mut next_assignment = assignment.clone();
+                next_assignment.push((block_vars[0], x));
+                next_assignment.push((block_vars[1], y));
+                let mut next_guards = guards.clone();
+                for g in block_guards.drain(..) {
+                    push_guard(&mut next_guards, g);
                 }
-                Ok(())
+                out.push((next_assignment, next_guards));
+                if out.len() > MAX_PARAM_BRANCHES {
+                    return Err(ParametricSolveError::CapacityExceeded);
+                }
             }
+            Ok(())
         }
         3 => {
-            #[cfg(not(feature = "coupled"))]
-            {
-                let _ = (eqs, block_vars);
-                return Err(ParametricSolveError::Unsupported);
-            }
-            #[cfg(feature = "coupled")]
-            {
-                let solutions = solve_three_var_block(arena, eqs, block_vars)?;
-                for (values, mut block_guards) in solutions {
-                    let mut next_assignment = assignment.clone();
-                    for (i, &v) in block_vars.iter().enumerate() {
-                        next_assignment.push((v, values[i]));
-                    }
-                    let mut next_guards = guards.clone();
-                    for g in block_guards.drain(..) {
-                        push_guard(&mut next_guards, g);
-                    }
-                    out.push((next_assignment, next_guards));
-                    if out.len() > MAX_PARAM_BRANCHES {
-                        return Err(ParametricSolveError::CapacityExceeded);
-                    }
+            let solutions = solve_three_var_block(arena, eqs, block_vars)?;
+            for (values, mut block_guards) in solutions {
+                let mut next_assignment = assignment.clone();
+                for (i, &v) in block_vars.iter().enumerate() {
+                    next_assignment.push((v, values[i]));
                 }
-                Ok(())
+                let mut next_guards = guards.clone();
+                for g in block_guards.drain(..) {
+                    push_guard(&mut next_guards, g);
+                }
+                out.push((next_assignment, next_guards));
+                if out.len() > MAX_PARAM_BRANCHES {
+                    return Err(ParametricSolveError::CapacityExceeded);
+                }
             }
+            Ok(())
         }
         _ => Err(ParametricSolveError::CapacityExceeded),
     }

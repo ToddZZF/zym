@@ -401,23 +401,23 @@ fn bigval_borrow_ops_match_owned_paths() {
     let ia = a.to_bigval(&big);
     let ib = Coeff8::from_small_int(1_000_003).unwrap().to_bigval(&big);
 
-    let sum_ref = ia.add_ref(&ib);
+    let sum_ref = ia.add_borrowed(&ib);
     assert_eq!(sum_ref, ia.add(&ib));
-    let diff_ref = ia.sub_ref(&ib);
+    let diff_ref = ia.sub_borrowed(&ib);
     assert_eq!(diff_ref, ia.sub(&ib));
-    let prod_ref = ia.mul_ref(&ib);
+    let prod_ref = ia.mul_borrowed(&ib);
     assert_eq!(prod_ref, ia.mul(&ib));
 
     // (a*b)/b must be exact and equal to a.
-    let q = prod_ref.div_exact_ref(&ib).expect("exact division");
+    let q = prod_ref.div_exact_borrowed(&ib).expect("exact division");
     assert_eq!(q, ia);
 
     // Non-integral quotients are rejected, and integer division avoids the
     // rational GCD path.
-    assert!(ia.div_exact_ref(&ib).is_none());
+    assert!(ia.div_exact_borrowed(&ib).is_none());
     let one = BigVal::one();
     let two = BigVal::from_i64(2);
-    assert_eq!(one.mul_ref(&two), two);
+    assert_eq!(one.mul_borrowed(&two), two);
 }
 
 #[test]

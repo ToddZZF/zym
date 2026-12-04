@@ -1,4 +1,4 @@
-//! [`ZymProgram`] and [`ZymSweepSession`]: zero-copy numerical evaluation.
+//! [`ZymCompiledProgram`] and [`ZymSweepSession`]: zero-copy numerical evaluation.
 //!
 //! `compile()` lowers every output in one pass (shared CSE) into an immutable
 //! [`FlatProgram`] that keeps no `Arena` reference. Evaluation then happens in
@@ -315,11 +315,11 @@ fn workgroup_size_of(shader: &str) -> u32 {
 /// Immutable after compilation: one instance can back any number of sweep
 /// sessions with different parameter vectors.
 #[wasm_bindgen]
-pub struct ZymProgram {
+pub struct ZymCompiledProgram {
     program: Arc<FlatProgram>,
 }
 
-impl ZymProgram {
+impl ZymCompiledProgram {
     pub(crate) fn new(program: FlatProgram) -> Self {
         Self {
             program: Arc::new(program),
@@ -372,7 +372,7 @@ impl ZymProgram {
 }
 
 #[wasm_bindgen]
-impl ZymProgram {
+impl ZymCompiledProgram {
     /// Number of fused outputs (`K`).
     #[wasm_bindgen(getter, js_name = numOutputs)]
     pub fn num_outputs(&self) -> usize {
@@ -457,7 +457,7 @@ impl ZymProgram {
     #[wasm_bindgen(js_name = toString)]
     pub fn fmt_to_string(&self) -> String {
         format!(
-            "<ZymProgram: {} output(s), {} var(s), {} param(s), {} instruction(s)>",
+            "<ZymCompiledProgram: {} output(s), {} var(s), {} param(s), {} instruction(s)>",
             self.program.n_outputs(),
             self.program.n_vars(),
             self.program.n_params(),
@@ -590,7 +590,7 @@ impl ZymProgram {
     }
 }
 
-impl ZymProgram {
+impl ZymCompiledProgram {
     /// Shared body of `evalReal` (also used by native tests).
     #[doc(hidden)]
     pub fn eval_real(
@@ -735,7 +735,7 @@ impl ZymProgram {
     }
 }
 
-/// A pinned [`ZymProgram`] + linear-memory layout for repeated parameter
+/// A pinned [`ZymCompiledProgram`] + linear-memory layout for repeated parameter
 /// sweeps (the 60-120 FPS hot path).
 #[wasm_bindgen]
 pub struct ZymSweepSession {

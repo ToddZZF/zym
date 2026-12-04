@@ -906,10 +906,9 @@ fn one_prime_trace(zgens: &[ZPoly], ctx: MonoCtx, m: Mod) -> Option<FastSet<Trac
     engine.run()
 }
 
-/// Reads the canonical `ZYM_QFAST_TRACE` switch, falling back to the legacy
-/// `ZYM_QFAST_TRACER` name.
+/// Reads the `ZYM_QFAST_TRACE` switch.
 fn qfast_switch() -> Option<std::ffi::OsString> {
-    std::env::var_os("ZYM_QFAST_TRACE").or_else(|| std::env::var_os("ZYM_QFAST_TRACER"))
+    std::env::var_os("ZYM_QFAST_TRACE")
 }
 
 /// Whether the traced pruning is enabled (`ZYM_QFAST_TRACE=1`); the traced

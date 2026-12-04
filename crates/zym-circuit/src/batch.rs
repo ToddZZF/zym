@@ -7,11 +7,11 @@
 use std::sync::Mutex;
 
 use zym_core::{Arena, ExprId, RegionKind, SymbolId};
-use zym_jit::{CompileOptions, CompiledProgram, FlatProgram, JitError, SkeletonCache};
+use zym_jit::{CompileConfig, CompiledProgram, FlatProgram, JitError, SkeletonCache};
 
 use crate::netlist::{Netlist, NodeId};
 use crate::semi_symbolic::{solve_semi_symbolic, SemiSymbolicTransfer};
-use crate::symbolic::{solve_symbolic, SymbolicSolveOptions};
+use crate::symbolic::{solve_symbolic, SymbolicSolveConfig};
 use crate::CircuitError;
 
 /// Cache accounting for one [`compile_batch`] call.
@@ -42,7 +42,7 @@ pub fn solve_mna_batch(
     arena: &Arena,
     netlists: &[Netlist],
     freq: SymbolId,
-    opts: SymbolicSolveOptions,
+    opts: SymbolicSolveConfig,
 ) -> Vec<Result<Vec<ExprId>, CircuitError>> {
     zym_core::map(netlists.len(), |i| {
         solve_symbolic(arena, &netlists[i], freq, opts)
@@ -71,7 +71,7 @@ pub fn compile_batch(
     exprs: &[ExprId],
     vars: &[SymbolId],
     params: &[SymbolId],
-    opts: CompileOptions,
+    opts: CompileConfig,
 ) -> (Vec<Result<CompiledProgram, JitError>>, BatchCompileStats) {
     let var_exprs: Vec<ExprId> = vars
         .iter()
@@ -111,7 +111,7 @@ pub fn compile_batch_parallel(
     exprs: &[ExprId],
     vars: &[SymbolId],
     params: &[SymbolId],
-    opts: CompileOptions,
+    opts: CompileConfig,
 ) -> (Vec<Result<CompiledProgram, JitError>>, BatchCompileStats) {
     let var_exprs: Vec<ExprId> = vars
         .iter()

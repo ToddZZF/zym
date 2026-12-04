@@ -69,14 +69,14 @@ fn expr_rational(arena: &Arena, id: ExprId) -> Option<BigVal> {
             Op::Add => {
                 let mut acc = BigVal::zero();
                 for &c in arena.children_of(cur) {
-                    acc = acc.add_ref(memo.get(&c)?);
+                    acc = acc.add_borrowed(memo.get(&c)?);
                 }
                 acc
             }
             Op::Mul => {
                 let mut acc = BigVal::one();
                 for &c in arena.children_of(cur) {
-                    acc = acc.mul_ref(memo.get(&c)?);
+                    acc = acc.mul_borrowed(memo.get(&c)?);
                 }
                 acc
             }
@@ -96,7 +96,7 @@ fn expr_rational(arena: &Arena, id: ExprId) -> Option<BigVal> {
                 }
                 let mut acc = BigVal::one();
                 for _ in 0..e.unsigned_abs() {
-                    acc = acc.mul_ref(base);
+                    acc = acc.mul_borrowed(base);
                 }
                 if e < 0 {
                     acc = BigVal::one().div(&acc)?;
@@ -466,7 +466,7 @@ pub fn univariate_coeffs(p: &Poly<QField>, var: usize) -> Option<Vec<BigVal>> {
         if out.len() <= e {
             out.resize(e + 1, BigVal::zero());
         }
-        out[e] = out[e].add_ref(&t.coeff);
+        out[e] = out[e].add_borrowed(&t.coeff);
     }
     while out.last().map(|v| v.is_zero()).unwrap_or(false) {
         out.pop();
