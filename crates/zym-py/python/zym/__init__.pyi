@@ -726,7 +726,50 @@ class NonlinearNetlist:
     def add_nonlinear_current(
         self, out_p: int, out_n: int, ctrl_ports: Any, expr: Expr
     ) -> int: ...
+    def add_vsrc_waveform(self, p: int, n: int, waveform: Any) -> int: ...
+    def add_isrc_waveform(self, p: int, n: int, waveform: Any) -> int: ...
+    def add_vsrc_pulse(
+        self,
+        p: int,
+        n: int,
+        v1: float,
+        v2: float,
+        delay: float = ...,
+        rise: float = ...,
+        fall: float = ...,
+        width: float = ...,
+        period: float = ...,
+    ) -> int: ...
+    def add_vsrc_sine(
+        self,
+        p: int,
+        n: int,
+        offset: float,
+        amp: float,
+        freq: float,
+        delay: float = ...,
+        damping: float = ...,
+        phase: float = ...,
+    ) -> int: ...
     def compile_dc_plan(self) -> DcPlan: ...
+    def compile_transient_plan(
+        self,
+        method: str = ...,
+        ic: str = ...,
+        ic_values: Any = ...,
+        max_newton_iters: int = ...,
+        abs_tol_v: float = ...,
+        rel_tol_v: float = ...,
+        abs_tol_i: float = ...,
+        max_step_v: float = ...,
+        gmin: float = ...,
+        lte_rel_tol: float = ...,
+        lte_abs_tol: float = ...,
+        h_init: float = ...,
+        h_min: float = ...,
+        h_max: float = ...,
+        max_steps: int = ...,
+    ) -> TransientPlan: ...
 
 
 class DcPlan:
@@ -772,3 +815,62 @@ class DcPlan:
         excitation: Optional[int] = ...,
         gmin: float = ...,
     ) -> SparseAcPlan: ...
+
+
+class TransientPlan:
+    """Compiled nonlinear transient (BDF-1 / Trapezoidal / BDF-2) plan."""
+
+    @property
+    def unknowns(self) -> int: ...
+    @property
+    def slots(self) -> int: ...
+    @property
+    def fill(self) -> int: ...
+    @property
+    def num_params(self) -> int: ...
+    @property
+    def param_names(self) -> list[str]: ...
+    @property
+    def num_capacitors(self) -> int: ...
+    @property
+    def num_inductors(self) -> int: ...
+    @property
+    def num_waveforms(self) -> int: ...
+    def solve_fixed_step_into(
+        self,
+        corners: Any,
+        t_stop: float,
+        n_steps: int,
+        probe_nodes: Any,
+        out: Any,
+        n_corners: Optional[int] = ...,
+        scales: Any = ...,
+        mode: str = ...,
+    ) -> dict: ...
+    def solve_fixed_step(
+        self,
+        corners: Any,
+        t_stop: float,
+        n_steps: int,
+        probe_nodes: Any,
+        n_corners: Optional[int] = ...,
+        scales: Any = ...,
+        mode: str = ...,
+    ) -> dict: ...
+    def solve_adaptive(
+        self,
+        params: Any,
+        t_stop: float,
+        probe_nodes: Any,
+        scale: Optional[tuple[float, float, float]] = ...,
+    ) -> dict: ...
+    def solve_adaptive_corners_into(
+        self,
+        corners: Any,
+        out_times: Any,
+        probe_nodes: Any,
+        out: Any,
+        n_corners: Optional[int] = ...,
+        scales: Any = ...,
+        mode: str = ...,
+    ) -> dict: ...

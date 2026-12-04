@@ -617,6 +617,7 @@ fn _zym(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<circuit::PyAcPlan>()?;
     m.add_class::<circuit::PyNonlinearNetlist>()?;
     m.add_class::<circuit::PyDcPlan>()?;
+    m.add_class::<circuit::PyTransientPlan>()?;
 
     m.add_function(wrap_pyfunction!(symbols, m)?)?;
     m.add_function(wrap_pyfunction!(parse, m)?)?;

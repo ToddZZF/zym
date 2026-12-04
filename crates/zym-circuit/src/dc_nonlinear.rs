@@ -31,6 +31,7 @@ use zym_linalg::{compile_with_ordering, markowitz_order, SparseLuPlan};
 use crate::ac_plan::{AcPlanOptions, SparseAcPlan};
 use crate::dc_simd::{self, CurrentStamp, JacStamp, RealKernel, RealSched};
 use crate::netlist::{ElemValue, Element, Netlist, NodeId, GND};
+use crate::transient::Waveform;
 use crate::CircuitError;
 
 /// Name prefix of the interned symbol for node voltage `V(node)`.
@@ -73,7 +74,7 @@ impl DcSimdMode {
         self.resolve().map(RealKernel::width).unwrap_or(1)
     }
 
-    fn resolve(self) -> Option<RealKernel> {
+    pub(crate) fn resolve(self) -> Option<RealKernel> {
         // `ZYM_DC_SIMD` overrides the automatic choice (never an explicit
         // caller mode). The parse is cached so the hot path pays one atomic.
         let requested = if self == DcSimdMode::Auto {
@@ -97,7 +98,7 @@ impl DcSimdMode {
         }
     }
 
-    fn kernel(self) -> RealKernel {
+    pub(crate) fn kernel(self) -> RealKernel {
         self.resolve().unwrap_or(RealKernel::Scalar)
     }
 }
@@ -195,6 +196,7 @@ pub struct NonlinearNetlist {
     params: Vec<SymbolId>,
     param_index: HashMap<u32, usize>,
     param_names: Vec<String>,
+    waveforms: Vec<(usize, Waveform)>,
 }
 
 impl Default for NonlinearNetlist {
@@ -212,6 +214,7 @@ impl NonlinearNetlist {
             params: Vec::new(),
             param_index: HashMap::new(),
             param_names: Vec::new(),
+            waveforms: Vec::new(),
         }
     }
 
@@ -245,6 +248,30 @@ impl NonlinearNetlist {
 
     pub fn param_names(&self) -> &[String] {
         &self.param_names
+    }
+
+    /// Symbolic parameter ids in registration order.
+    pub fn param_symbols(&self) -> &[SymbolId] {
+        &self.params
+    }
+
+    /// Index of a registered parameter symbol.
+    pub(crate) fn param_lookup(&self, sym: SymbolId) -> Option<usize> {
+        self.param_index.get(&sym.0).copied()
+    }
+
+    /// Time-varying independent sources, as `(element index, waveform)`.
+    pub fn waveforms(&self) -> &[(usize, Waveform)] {
+        &self.waveforms
+    }
+
+    pub(crate) fn push_waveform(&mut self, element: usize, waveform: Waveform) {
+        self.waveforms.push((element, waveform));
+    }
+
+    /// Interns and returns the canonical transient time symbol.
+    pub fn time_symbol(&self) -> SymbolId {
+        crate::transient::time_symbol(&self.arena)
     }
 
     /// The symbol a device expression must use for its `j`-th controlling
@@ -346,7 +373,7 @@ impl NonlinearNetlist {
         self.arena.intern_sym(RegionKind::Base, self.port_symbol(j))
     }
 
-    fn node_expr(&self, node: NodeId) -> ExprId {
+    pub(crate) fn node_expr(&self, node: NodeId) -> ExprId {
         if node == GND {
             ExprId::ZERO
         } else {
@@ -361,7 +388,7 @@ impl NonlinearNetlist {
     }
 
     #[inline]
-    fn sub(&self, a: ExprId, b: ExprId) -> ExprId {
+    pub(crate) fn sub(&self, a: ExprId, b: ExprId) -> ExprId {
         self.arena.sub(RegionKind::Base, a, b)
     }
 
@@ -655,31 +682,72 @@ impl NonlinearNetlist {
 // ----------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug)]
-enum LinValue {
+pub(crate) enum LinValue {
     Static(f64),
     Param { index: u32, inverse: bool },
 }
 
 #[derive(Clone, Copy, Debug)]
-enum RhsValue {
+pub(crate) enum RhsValue {
     Static(f64),
     Param(u32),
 }
 
-#[derive(Clone, Copy, Debug)]
-struct LinearStamp {
-    row: u32,
-    col: u32,
-    slot: u32,
-    value: LinValue,
-    sign: f64,
+/// Which per-corner numeric scale applies to a static linear stamp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScaleKind {
+    None,
+    /// A resistor conductance `1/R`; scaled by `1/scale_r`.
+    Resistor,
 }
 
 #[derive(Clone, Copy, Debug)]
-struct RhsStamp {
-    row: u32,
-    value: RhsValue,
-    sign: f64,
+pub(crate) struct LinearStamp {
+    pub row: u32,
+    pub col: u32,
+    pub slot: u32,
+    pub value: LinValue,
+    pub sign: f64,
+    pub scale: ScaleKind,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RhsStamp {
+    pub row: u32,
+    pub value: RhsValue,
+    pub sign: f64,
+}
+
+/// One capacitor collected during transient compilation.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CapacitorStamp {
+    /// `(row, col, sign)` matrix entries of the `alpha_0 C` conductance stamp.
+    pub terms: [(u32, u32, f64); 4],
+    pub n_terms: u8,
+    /// `(row, sign)` history-current injections into the RHS.
+    pub history: [(u32, f64); 2],
+    pub n_history: u8,
+    pub value: LinValue,
+    /// MNA unknowns of the two terminals (for `v_prev = V_p - V_n`).
+    pub p_unk: Option<u32>,
+    pub n_unk: Option<u32>,
+}
+
+/// One inductor collected during transient compilation.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct InductorStamp {
+    pub value: LinValue,
+    /// Branch-equation diagonal row receiving `-alpha_0 L`.
+    pub diag_row: u32,
+    /// Branch-equation row receiving the history voltage.
+    pub history_row: u32,
+}
+
+/// Reactive elements collected while a transient plan's pattern is built.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ReactiveStamps {
+    pub caps: Vec<CapacitorStamp>,
+    pub inductors: Vec<InductorStamp>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -845,7 +913,14 @@ impl NonlinearDcPlan {
                     pattern[row].insert(col);
                 }
             };
-            compile_linear_dc(netlist, &mut linear, &mut rhs_stamps, &mut add_pattern)?;
+            compile_linear_stamps(
+                netlist,
+                &mut linear,
+                &mut rhs_stamps,
+                None,
+                &[],
+                &mut add_pattern,
+            )?;
         }
 
         // ------------------------------------------------------------------
@@ -2417,15 +2492,24 @@ pub struct DcAcCornersResult {
 // Linear DC stamping
 // ----------------------------------------------------------------------
 
-fn compile_linear_dc(
+/// Compiles every static linear MNA stamp and the static RHS sources.
+///
+/// `reactive` (used by the transient compiler) additionally collects the
+/// capacitor / inductor companion-model hooks and the inductor branch
+/// diagonal pattern entry. `skip_rhs[i]` suppresses the static source
+/// contribution of element `i`: transient waveform sources are evaluated at
+/// runtime instead, and their base value must not be added twice.
+pub(crate) fn compile_linear_stamps(
     netlist: &NonlinearNetlist,
     linear: &mut Vec<LinearStamp>,
     rhs: &mut Vec<RhsStamp>,
+    mut reactive: Option<&mut ReactiveStamps>,
+    skip_rhs: &[bool],
     add_pattern: &mut impl FnMut(usize, usize),
 ) -> Result<(), CircuitError> {
     let net = &netlist.net;
     let n = net.unknowns();
-    let mut push = |row: usize, col: usize, value: LinValue, sign: f64| {
+    let mut push = |row: usize, col: usize, value: LinValue, sign: f64, scale: ScaleKind| {
         if row < n && col < n {
             add_pattern(row, col);
             linear.push(LinearStamp {
@@ -2434,23 +2518,25 @@ fn compile_linear_dc(
                 slot: 0,
                 value,
                 sign,
+                scale,
             });
         }
     };
     let node = |id: NodeId| net.node_unknown(id);
-    let pair = |push: &mut dyn FnMut(usize, usize, LinValue, f64),
+    let pair = |push: &mut dyn FnMut(usize, usize, LinValue, f64, ScaleKind),
                 p: NodeId,
                 q: NodeId,
-                value: LinValue| {
+                value: LinValue,
+                scale: ScaleKind| {
         if let Some(i) = node(p) {
-            push(i, i, value, 1.0);
+            push(i, i, value, 1.0, scale);
         }
         if let Some(j) = node(q) {
-            push(j, j, value, 1.0);
+            push(j, j, value, 1.0, scale);
         }
         if let (Some(i), Some(j)) = (node(p), node(q)) {
-            push(i, j, value, -1.0);
-            push(j, i, value, -1.0);
+            push(i, j, value, -1.0, scale);
+            push(j, i, value, -1.0, scale);
         }
     };
     fn lin_value(netlist: &NonlinearNetlist, value: ElemValue) -> Result<LinValue, CircuitError> {
@@ -2510,8 +2596,11 @@ fn compile_linear_dc(
             }
         }
     }
+    let skip = |index: usize| skip_rhs.get(index).copied().unwrap_or(false);
+    // Pattern entries that do not carry a static stamp (reactive diagonals).
+    let mut extra_pattern: Vec<(usize, usize)> = Vec::new();
 
-    for element in net.elements() {
+    for (index, element) in net.elements().iter().enumerate() {
         let value = element.value();
         match element {
             Element::Resistor { p, n: q, .. } => {
@@ -2527,24 +2616,78 @@ fn compile_linear_dc(
                         inverse: true,
                     },
                 };
-                pair(&mut push, *p, *q, g);
+                pair(&mut push, *p, *q, g, ScaleKind::Resistor);
             }
             Element::Conductance { p, n: q, .. } => {
-                pair(&mut push, *p, *q, lin_value(netlist, value)?);
+                pair(
+                    &mut push,
+                    *p,
+                    *q,
+                    lin_value(netlist, value)?,
+                    ScaleKind::None,
+                );
             }
-            Element::Capacitor { .. } => {}
+            Element::Capacitor { p, n: q, .. } => {
+                if let Some(react) = reactive.as_deref_mut() {
+                    let (op, on) = (node(*p), node(*q));
+                    let mut terms = [(0u32, 0u32, 0.0f64); 4];
+                    let mut n_terms = 0u8;
+                    let mut history = [(0u32, 0.0f64); 2];
+                    let mut n_history = 0u8;
+                    // The closure only records; `add_pattern` is applied after
+                    // the element loop to avoid a second mutable borrow.
+                    let mut add_term = |row: usize, col: usize, sign: f64| {
+                        extra_pattern.push((row, col));
+                        terms[n_terms as usize] = (row as u32, col as u32, sign);
+                        n_terms += 1;
+                    };
+                    if let Some(i) = op {
+                        add_term(i, i, 1.0);
+                        history[n_history as usize] = (i as u32, -1.0);
+                        n_history += 1;
+                    }
+                    if let Some(j) = on {
+                        add_term(j, j, 1.0);
+                        history[n_history as usize] = (j as u32, 1.0);
+                        n_history += 1;
+                    }
+                    if let (Some(i), Some(j)) = (op, on) {
+                        add_term(i, j, -1.0);
+                        add_term(j, i, -1.0);
+                    }
+                    if n_terms > 0 {
+                        react.caps.push(CapacitorStamp {
+                            terms,
+                            n_terms,
+                            history,
+                            n_history,
+                            value: lin_value(netlist, value)?,
+                            p_unk: op.map(|i| i as u32),
+                            n_unk: on.map(|j| j as u32),
+                        });
+                    }
+                }
+            }
             Element::Inductor {
                 p, n: q, branch, ..
             } => {
                 let b = net.branch_unknown(*branch);
                 let one = LinValue::Static(1.0);
                 if let Some(i) = node(*p) {
-                    push(b, i, one, 1.0);
-                    push(i, b, one, 1.0);
+                    push(b, i, one, 1.0, ScaleKind::None);
+                    push(i, b, one, 1.0, ScaleKind::None);
                 }
                 if let Some(j) = node(*q) {
-                    push(b, j, one, -1.0);
-                    push(j, b, one, -1.0);
+                    push(b, j, one, -1.0, ScaleKind::None);
+                    push(j, b, one, -1.0, ScaleKind::None);
+                }
+                if let Some(react) = reactive.as_deref_mut() {
+                    extra_pattern.push((b, b));
+                    react.inductors.push(InductorStamp {
+                        value: lin_value(netlist, value)?,
+                        diag_row: b as u32,
+                        history_row: b as u32,
+                    });
                 }
             }
             Element::Vccs {
@@ -2557,16 +2700,16 @@ fn compile_linear_dc(
                 let v = lin_value(netlist, value)?;
                 let (op, on, cp, cn) = (node(*out_p), node(*out_n), node(*ctrl_p), node(*ctrl_n));
                 if let (Some(r), Some(c)) = (op, cp) {
-                    push(r, c, v, 1.0);
+                    push(r, c, v, 1.0, ScaleKind::None);
                 }
                 if let (Some(r), Some(c)) = (op, cn) {
-                    push(r, c, v, -1.0);
+                    push(r, c, v, -1.0, ScaleKind::None);
                 }
                 if let (Some(r), Some(c)) = (on, cp) {
-                    push(r, c, v, -1.0);
+                    push(r, c, v, -1.0, ScaleKind::None);
                 }
                 if let (Some(r), Some(c)) = (on, cn) {
-                    push(r, c, v, 1.0);
+                    push(r, c, v, 1.0, ScaleKind::None);
                 }
             }
             Element::Vcvs {
@@ -2581,18 +2724,18 @@ fn compile_linear_dc(
                 let b = net.branch_unknown(*branch);
                 let one = LinValue::Static(1.0);
                 if let Some(i) = node(*out_p) {
-                    push(b, i, one, 1.0);
-                    push(i, b, one, 1.0);
+                    push(b, i, one, 1.0, ScaleKind::None);
+                    push(i, b, one, 1.0, ScaleKind::None);
                 }
                 if let Some(i) = node(*out_n) {
-                    push(b, i, one, -1.0);
-                    push(i, b, one, -1.0);
+                    push(b, i, one, -1.0, ScaleKind::None);
+                    push(i, b, one, -1.0, ScaleKind::None);
                 }
                 if let Some(i) = node(*ctrl_p) {
-                    push(b, i, v, -1.0);
+                    push(b, i, v, -1.0, ScaleKind::None);
                 }
                 if let Some(i) = node(*ctrl_n) {
-                    push(b, i, v, 1.0);
+                    push(b, i, v, 1.0, ScaleKind::None);
                 }
             }
             Element::Cccs {
@@ -2604,10 +2747,10 @@ fn compile_linear_dc(
                 let v = lin_value(netlist, value)?;
                 let col = net.branch_unknown(*sense);
                 if let Some(i) = node(*out_p) {
-                    push(i, col, v, 1.0);
+                    push(i, col, v, 1.0, ScaleKind::None);
                 }
                 if let Some(i) = node(*out_n) {
-                    push(i, col, v, -1.0);
+                    push(i, col, v, -1.0, ScaleKind::None);
                 }
             }
             Element::Ccvs {
@@ -2622,14 +2765,14 @@ fn compile_linear_dc(
                 let col = net.branch_unknown(*sense);
                 let one = LinValue::Static(1.0);
                 if let Some(i) = node(*out_p) {
-                    push(b, i, one, 1.0);
-                    push(i, b, one, 1.0);
+                    push(b, i, one, 1.0, ScaleKind::None);
+                    push(i, b, one, 1.0, ScaleKind::None);
                 }
                 if let Some(i) = node(*out_n) {
-                    push(b, i, one, -1.0);
-                    push(i, b, one, -1.0);
+                    push(b, i, one, -1.0, ScaleKind::None);
+                    push(i, b, one, -1.0, ScaleKind::None);
                 }
-                push(b, col, v, -1.0);
+                push(b, col, v, -1.0, ScaleKind::None);
             }
             Element::IdealOpAmp {
                 in_p,
@@ -2640,13 +2783,13 @@ fn compile_linear_dc(
                 let b = net.branch_unknown(*branch);
                 let one = LinValue::Static(1.0);
                 if let Some(i) = node(*in_p) {
-                    push(b, i, one, 1.0);
+                    push(b, i, one, 1.0, ScaleKind::None);
                 }
                 if let Some(i) = node(*in_n) {
-                    push(b, i, one, -1.0);
+                    push(b, i, one, -1.0, ScaleKind::None);
                 }
                 if let Some(i) = node(*out) {
-                    push(i, b, one, 1.0);
+                    push(i, b, one, 1.0, ScaleKind::None);
                 }
             }
             Element::Vsrc {
@@ -2655,20 +2798,25 @@ fn compile_linear_dc(
                 let b = net.branch_unknown(*branch);
                 let one = LinValue::Static(1.0);
                 if let Some(i) = node(*p) {
-                    push(b, i, one, 1.0);
-                    push(i, b, one, 1.0);
+                    push(b, i, one, 1.0, ScaleKind::None);
+                    push(i, b, one, 1.0, ScaleKind::None);
                 }
                 if let Some(i) = node(*q) {
-                    push(b, i, one, -1.0);
-                    push(i, b, one, -1.0);
+                    push(b, i, one, -1.0, ScaleKind::None);
+                    push(i, b, one, -1.0, ScaleKind::None);
                 }
-                rhs.push(RhsStamp {
-                    row: b as u32,
-                    value: rhs_value(netlist, value)?,
-                    sign: 1.0,
-                });
+                if !skip(index) {
+                    rhs.push(RhsStamp {
+                        row: b as u32,
+                        value: rhs_value(netlist, value)?,
+                        sign: 1.0,
+                    });
+                }
             }
             Element::Isrc { p, n: q, .. } => {
+                if skip(index) {
+                    continue;
+                }
                 let v = rhs_value(netlist, value)?;
                 if let Some(i) = node(*p) {
                     rhs.push(RhsStamp {
@@ -2686,6 +2834,9 @@ fn compile_linear_dc(
                 }
             }
         }
+    }
+    for &(row, col) in &extra_pattern {
+        add_pattern(row, col);
     }
     Ok(())
 }

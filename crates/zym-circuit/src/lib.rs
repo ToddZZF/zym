@@ -12,6 +12,10 @@
 //!   reuse for 1,000+ devices.
 //! * [`batch`] — parallel batch solving/compilation and multi-corner ×
 //!   multi-frequency parameter grids.
+//! * [`dc_nonlinear`] — compiled lockstep nonlinear DC / PVT Newton and
+//!   DC → AC linearization.
+//! * [`transient`] — compiled lockstep nonlinear transient simulation
+//!   (BDF-1 / Trapezoidal / variable-step BDF-2) with adaptive LTE.
 //! * [`sag`] — error-bounded simplification after generation with Phase 7B
 //!   Micro-JIT certification.
 //! * [`asymptotic`] — exact weighted dominant-order truncation.
@@ -31,6 +35,7 @@ pub mod sag;
 pub mod semi_symbolic;
 pub mod stamp;
 pub mod symbolic;
+pub mod transient;
 
 use zym_linalg::LinalgError;
 
@@ -133,4 +138,8 @@ pub use symbolic::{
     compile_transfer_with_sensitivities, solve_symbolic, solve_symbolic_branched,
     solve_symbolic_guarded, transfer_function, transfer_function_with_source, CompiledSensitivity,
     GuardedTransfer, SymbolicSolveOptions,
+};
+pub use transient::{
+    AdaptiveBatchResult, AdaptiveTransientResult, CornerScale, InitialCondition,
+    NonlinearTransientPlan, TransientBatchResult, TransientConfig, TransientMethod, Waveform,
 };

@@ -1141,6 +1141,142 @@ impl PyNonlinearNetlist {
         let plan = NonlinearDcPlan::compile(&self.net).map_err(map_error)?;
         Ok(PyDcPlan { plan })
     }
+    /// Adds an independent voltage source driven by a waveform dict (or a
+    /// `zym.Expr` of the time symbol).
+    fn add_vsrc_waveform(
+        &mut self,
+        p: u32,
+        n: u32,
+        waveform: &Bound<'_, PyAny>,
+    ) -> PyResult<usize> {
+        let waveform = self.waveform(waveform)?;
+        Ok(self.net.add_vsrc_waveform(NodeId(p), NodeId(n), waveform))
+    }
+
+    /// Adds an independent current source driven by a waveform dict.
+    fn add_isrc_waveform(
+        &mut self,
+        p: u32,
+        n: u32,
+        waveform: &Bound<'_, PyAny>,
+    ) -> PyResult<usize> {
+        let waveform = self.waveform(waveform)?;
+        Ok(self.net.add_isrc_waveform(NodeId(p), NodeId(n), waveform))
+    }
+
+    /// SPICE `PULSE` voltage source.
+    #[pyo3(signature = (p, n, v1, v2, delay=0.0, rise=0.0, fall=0.0, width=f64::INFINITY, period=0.0))]
+    fn add_vsrc_pulse(
+        &mut self,
+        p: u32,
+        n: u32,
+        v1: f64,
+        v2: f64,
+        delay: f64,
+        rise: f64,
+        fall: f64,
+        width: f64,
+        period: f64,
+    ) -> usize {
+        self.net.add_vsrc_pulse(
+            NodeId(p),
+            NodeId(n),
+            v1,
+            v2,
+            delay,
+            rise,
+            fall,
+            width,
+            period,
+        )
+    }
+
+    /// SPICE `SIN` voltage source.
+    #[pyo3(signature = (p, n, offset, amp, freq, delay=0.0, damping=0.0, phase=0.0))]
+    fn add_vsrc_sine(
+        &mut self,
+        p: u32,
+        n: u32,
+        offset: f64,
+        amp: f64,
+        freq: f64,
+        delay: f64,
+        damping: f64,
+        phase: f64,
+    ) -> usize {
+        self.net.add_vsrc_sine(
+            NodeId(p),
+            NodeId(n),
+            offset,
+            amp,
+            freq,
+            delay,
+            damping,
+            phase,
+        )
+    }
+
+    /// Compiles the merged transient topology, fused symbolic Jacobian and
+    /// waveform programme once.
+    #[pyo3(signature = (
+        method="bdf2",
+        ic="dc",
+        ic_values=None,
+        max_newton_iters=30usize,
+        abs_tol_v=1e-8,
+        rel_tol_v=1e-5,
+        abs_tol_i=1e-10,
+        max_step_v=2.0,
+        gmin=1e-12,
+        lte_rel_tol=1e-3,
+        lte_abs_tol=1e-6,
+        h_init=0.0,
+        h_min=1e-15,
+        h_max=0.0,
+        max_steps=100_000usize,
+    ))]
+    fn compile_transient_plan(
+        &self,
+        method: &str,
+        ic: &str,
+        ic_values: Option<&Bound<'_, PyAny>>,
+        max_newton_iters: usize,
+        abs_tol_v: f64,
+        rel_tol_v: f64,
+        abs_tol_i: f64,
+        max_step_v: f64,
+        gmin: f64,
+        lte_rel_tol: f64,
+        lte_abs_tol: f64,
+        h_init: f64,
+        h_min: f64,
+        h_max: f64,
+        max_steps: usize,
+    ) -> PyResult<PyTransientPlan> {
+        let values = match ic_values {
+            Some(obj) => Some(read_f64s(obj)?),
+            None => None,
+        };
+        let config = zym_circuit::TransientConfig {
+            method: transient_method(method)?,
+            ic: initial_condition(ic, values)?,
+            max_newton_iters,
+            abs_tol_v,
+            rel_tol_v,
+            abs_tol_i,
+            max_step_v,
+            gmin,
+            lte_rel_tol,
+            lte_abs_tol,
+            h_init,
+            h_min,
+            h_max,
+            max_steps,
+        };
+        let plan =
+            zym_circuit::NonlinearTransientPlan::compile(&self.net, config).map_err(map_error)?;
+        Ok(PyTransientPlan { plan })
+    }
 }
 
 /// A compiled nonlinear DC / PVT plan.
@@ -1301,5 +1437,376 @@ impl PyDcPlan {
             .detach(|| self.plan.linearize_to_ac(&dc, &params, options))
             .map_err(map_error)?;
         Ok(PyAcPlan { plan })
+    }
+}
+
+// ----------------------------------------------------------------------
+// Batch C6: compiled nonlinear transient simulation
+// ----------------------------------------------------------------------
+
+fn transient_stats(
+    py: Python<'_>,
+    result: &zym_circuit::TransientBatchResult,
+) -> PyResult<Py<PyAny>> {
+    let d = PyDict::new(py);
+    d.set_item("corners", result.corners)?;
+    d.set_item("steps", result.steps)?;
+    d.set_item("blocks", result.blocks)?;
+    d.set_item("converged", result.converged)?;
+    d.set_item("failed", result.failed)?;
+    d.set_item("fallback_steps", result.fallback_steps)?;
+    d.set_item("nan_count", result.nan_count)?;
+    d.set_item("total_newton_iters", result.total_newton_iters)?;
+    d.set_item("avg_newton_iters", result.avg_newton_iters)?;
+    d.set_item("max_residual", result.max_residual)?;
+    Ok(d.into_any().unbind())
+}
+
+fn transient_method(name: &str) -> PyResult<zym_circuit::TransientMethod> {
+    match name {
+        "be" | "bdf1" | "euler" | "backward-euler" => {
+            Ok(zym_circuit::TransientMethod::BackwardEuler)
+        }
+        "trap" | "trapezoidal" | "tr" => Ok(zym_circuit::TransientMethod::Trapezoidal),
+        "bdf2" | "gear2" => Ok(zym_circuit::TransientMethod::Bdf2),
+        other => Err(value(format!(
+            "transient method must be 'be', 'trap' or 'bdf2', got {other}"
+        ))),
+    }
+}
+
+fn initial_condition(
+    name: &str,
+    values: Option<Vec<f64>>,
+) -> PyResult<zym_circuit::InitialCondition> {
+    match name {
+        "zero" => Ok(zym_circuit::InitialCondition::Zero),
+        "dc" | "dcop" | "op" => Ok(zym_circuit::InitialCondition::DcOp),
+        "explicit" => Ok(zym_circuit::InitialCondition::Explicit(
+            values.ok_or_else(|| value("explicit initial condition needs ic_values"))?,
+        )),
+        other => Err(value(format!(
+            "initial condition must be 'zero', 'dc' or 'explicit', got {other}"
+        ))),
+    }
+}
+
+fn corner_scales(
+    obj: Option<&Bound<'_, PyAny>>,
+    n_corners: usize,
+) -> PyResult<Option<Vec<zym_circuit::CornerScale>>> {
+    let Some(obj) = obj else {
+        return Ok(None);
+    };
+    let flat = read_f64s(obj)?;
+    if flat.len() == 3 {
+        return Ok(Some(vec![
+            zym_circuit::CornerScale::new(
+                flat[0], flat[1], flat[2]
+            );
+            n_corners
+        ]));
+    }
+    if flat.len() != 3 * n_corners {
+        return Err(value(format!(
+            "corner scales need 3 or {} values, got {}",
+            3 * n_corners,
+            flat.len()
+        )));
+    }
+    Ok(Some(
+        flat.chunks_exact(3)
+            .map(|c| zym_circuit::CornerScale::new(c[0], c[1], c[2]))
+            .collect(),
+    ))
+}
+
+fn infer_corners(corners: &[f64], n_params: usize, n_corners: Option<usize>) -> PyResult<usize> {
+    let n = match n_corners {
+        Some(n) => n,
+        None if n_params == 0 => 1,
+        None => corners.len() / n_params,
+    };
+    if n_params > 0 && corners.len() < n * n_params {
+        return Err(value(format!(
+            "expected {} corner parameter values, got {}",
+            n * n_params,
+            corners.len()
+        )));
+    }
+    Ok(n)
+}
+
+impl PyNonlinearNetlist {
+    fn waveform(&self, obj: &Bound<'_, PyAny>) -> PyResult<zym_circuit::Waveform> {
+        if obj.extract::<PyRef<'_, PyExpr>>().is_ok() {
+            let id = self.expr(obj)?;
+            return Ok(zym_circuit::Waveform::Expr {
+                expr: id,
+                time_sym: self.net.time_symbol(),
+            });
+        }
+        let dict = obj
+            .cast::<PyDict>()
+            .map_err(|_| type_err("waveform must be a dict or a zym.Expr"))?;
+        let kind: String = match dict.get_item("type")? {
+            Some(value) => value.extract()?,
+            None => "dc".to_string(),
+        };
+        let number = |key: &str, default: f64| -> PyResult<f64> {
+            match dict.get_item(key)? {
+                Some(value) => value.extract::<f64>(),
+                None => Ok(default),
+            }
+        };
+        match kind.as_str() {
+            "dc" => Ok(zym_circuit::Waveform::Dc(number("value", 0.0)?)),
+            "pulse" => Ok(zym_circuit::Waveform::Pulse {
+                v1: number("v1", 0.0)?,
+                v2: number("v2", 1.0)?,
+                t_delay: number("delay", 0.0)?,
+                t_rise: number("rise", 0.0)?,
+                t_fall: number("fall", 0.0)?,
+                t_width: number("width", f64::INFINITY)?,
+                period: number("period", 0.0)?,
+            }),
+            "sine" | "sin" => Ok(zym_circuit::Waveform::Sine {
+                v_offset: number("offset", 0.0)?,
+                v_amp: number("amp", 1.0)?,
+                freq_hz: number("freq", 1.0)?,
+                t_delay: number("delay", 0.0)?,
+                damping: number("damping", 0.0)?,
+                phase_deg: number("phase", 0.0)?,
+            }),
+            "pwl" => {
+                let points = dict
+                    .get_item("points")?
+                    .ok_or_else(|| value("pwl waveform needs a 'points' list"))?;
+                let mut out = Vec::new();
+                for item in points.try_iter()? {
+                    let item = item?;
+                    let pair: (f64, f64) = item.extract()?;
+                    out.push(pair);
+                }
+                out.sort_by(|a: &(f64, f64), b| {
+                    a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                Ok(zym_circuit::Waveform::Pwl(out))
+            }
+            "expr" => {
+                let expr = dict
+                    .get_item("expr")?
+                    .ok_or_else(|| value("expr waveform needs an 'expr' entry"))?;
+                let id = self.expr(&expr)?;
+                Ok(zym_circuit::Waveform::Expr {
+                    expr: id,
+                    time_sym: self.net.time_symbol(),
+                })
+            }
+            other => Err(value(format!(
+                "waveform type must be 'dc', 'pulse', 'sine', 'pwl' or 'expr', got {other}"
+            ))),
+        }
+    }
+}
+
+/// A compiled nonlinear transient plan.
+#[pyclass(name = "TransientPlan", module = "zym")]
+pub struct PyTransientPlan {
+    plan: zym_circuit::NonlinearTransientPlan,
+}
+
+#[pymethods]
+impl PyTransientPlan {
+    #[getter]
+    fn unknowns(&self) -> usize {
+        self.plan.unknowns()
+    }
+
+    #[getter]
+    fn slots(&self) -> usize {
+        self.plan.slots()
+    }
+
+    #[getter]
+    fn fill(&self) -> usize {
+        self.plan.fill()
+    }
+
+    #[getter]
+    fn num_params(&self) -> usize {
+        self.plan.param_count()
+    }
+
+    #[getter]
+    fn param_names(&self) -> Vec<String> {
+        self.plan.param_names().to_vec()
+    }
+
+    #[getter]
+    fn num_capacitors(&self) -> usize {
+        self.plan.capacitor_count()
+    }
+
+    #[getter]
+    fn num_inductors(&self) -> usize {
+        self.plan.inductor_count()
+    }
+
+    #[getter]
+    fn num_waveforms(&self) -> usize {
+        self.plan.waveform_count()
+    }
+
+    /// Zero-copy fixed-step batch solve.
+    ///
+    /// `out` is `n_corners * n_probes * (n_steps + 1)` row-major: corner, then
+    /// probe, then time. Returns a statistics dict.
+    #[pyo3(signature = (corners, t_stop, n_steps, probe_nodes, out, n_corners=None, scales=None, mode="auto"))]
+    fn solve_fixed_step_into(
+        &self,
+        py: Python<'_>,
+        corners: &Bound<'_, PyAny>,
+        t_stop: f64,
+        n_steps: usize,
+        probe_nodes: Vec<usize>,
+        out: &Bound<'_, PyAny>,
+        n_corners: Option<usize>,
+        scales: Option<&Bound<'_, PyAny>>,
+        mode: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let corners = read_f64s(corners)?;
+        let n_corners = infer_corners(&corners, self.plan.param_count(), n_corners)?;
+        let scales = corner_scales(scales, n_corners)?;
+        let mode = dc_mode(mode)?;
+        let values = output_f64_mut_slice(out, n_corners * probe_nodes.len() * (n_steps + 1))?;
+        let result = py
+            .detach(|| {
+                self.plan.solve_fixed_step_into(
+                    &corners,
+                    n_corners,
+                    scales.as_deref(),
+                    t_stop,
+                    n_steps,
+                    &probe_nodes,
+                    values,
+                    mode,
+                )
+            })
+            .map_err(map_error)?;
+        transient_stats(py, &result)
+    }
+
+    /// Allocating fixed-step batch solve returning `{values, ...stats}`.
+    #[pyo3(signature = (corners, t_stop, n_steps, probe_nodes, n_corners=None, scales=None, mode="auto"))]
+    fn solve_fixed_step(
+        &self,
+        py: Python<'_>,
+        corners: &Bound<'_, PyAny>,
+        t_stop: f64,
+        n_steps: usize,
+        probe_nodes: Vec<usize>,
+        n_corners: Option<usize>,
+        scales: Option<&Bound<'_, PyAny>>,
+        mode: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let corners = read_f64s(corners)?;
+        let n_corners = infer_corners(&corners, self.plan.param_count(), n_corners)?;
+        let scales = corner_scales(scales, n_corners)?;
+        let mode = dc_mode(mode)?;
+        let (values, result) = py
+            .detach(|| {
+                self.plan.solve_fixed_step(
+                    &corners,
+                    n_corners,
+                    scales.as_deref(),
+                    t_stop,
+                    n_steps,
+                    &probe_nodes,
+                    mode,
+                )
+            })
+            .map_err(map_error)?;
+        let stats = transient_stats(py, &result)?;
+        let dict = stats.bind(py).cast::<PyDict>()?;
+        dict.set_item("values", f64_array(py, &values)?)?;
+        Ok(dict.clone().into_any().unbind())
+    }
+
+    /// Variable-step adaptive LTE integration of one corner.
+    #[pyo3(signature = (params, t_stop, probe_nodes, scale=None))]
+    fn solve_adaptive(
+        &self,
+        py: Python<'_>,
+        params: &Bound<'_, PyAny>,
+        t_stop: f64,
+        probe_nodes: Vec<usize>,
+        scale: Option<(f64, f64, f64)>,
+    ) -> PyResult<Py<PyAny>> {
+        let params = read_f64s(params)?;
+        let scale = scale
+            .map(|(r, c, l)| zym_circuit::CornerScale::new(r, c, l))
+            .unwrap_or_default();
+        let result = py
+            .detach(|| {
+                self.plan
+                    .solve_adaptive_scaled(&params, scale, t_stop, &probe_nodes)
+            })
+            .map_err(map_error)?;
+        let d = PyDict::new(py);
+        d.set_item("times", f64_array(py, &result.times)?)?;
+        let probes = PyList::empty(py);
+        for values in &result.probes {
+            probes.append(f64_array(py, values)?)?;
+        }
+        d.set_item("probes", probes)?;
+        d.set_item("accepted_steps", result.accepted_steps)?;
+        d.set_item("rejected_steps", result.rejected_steps)?;
+        d.set_item("total_newton_iters", result.total_newton_iters)?;
+        Ok(d.into_any().unbind())
+    }
+
+    /// Runs the adaptive integrator for every corner and interpolates each
+    /// trajectory onto `out_times`.
+    #[pyo3(signature = (corners, out_times, probe_nodes, out, n_corners=None, scales=None, mode="auto"))]
+    fn solve_adaptive_corners_into(
+        &self,
+        py: Python<'_>,
+        corners: &Bound<'_, PyAny>,
+        out_times: &Bound<'_, PyAny>,
+        probe_nodes: Vec<usize>,
+        out: &Bound<'_, PyAny>,
+        n_corners: Option<usize>,
+        scales: Option<&Bound<'_, PyAny>>,
+        mode: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let corners = read_f64s(corners)?;
+        let out_times = read_f64s(out_times)?;
+        let n_corners = infer_corners(&corners, self.plan.param_count(), n_corners)?;
+        let scales = corner_scales(scales, n_corners)?;
+        let mode = dc_mode(mode)?;
+        let values = output_f64_mut_slice(out, n_corners * probe_nodes.len() * out_times.len())?;
+        let result = py
+            .detach(|| {
+                self.plan.solve_adaptive_corners_into(
+                    &corners,
+                    n_corners,
+                    scales.as_deref(),
+                    &out_times,
+                    &probe_nodes,
+                    values,
+                    mode,
+                )
+            })
+            .map_err(map_error)?;
+        let d = PyDict::new(py);
+        d.set_item("corners", result.corners)?;
+        d.set_item("out_times", result.out_times)?;
+        d.set_item("accepted_steps", result.accepted_steps)?;
+        d.set_item("rejected_steps", result.rejected_steps)?;
+        d.set_item("total_newton_iters", result.total_newton_iters)?;
+        d.set_item("min_steps", result.min_steps)?;
+        d.set_item("max_steps", result.max_steps)?;
+        Ok(d.into_any().unbind())
     }
 }

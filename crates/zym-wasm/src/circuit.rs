@@ -1013,3 +1013,234 @@ impl ZymDcPlan {
         Ok(ZymAcPlan { plan })
     }
 }
+
+// ----------------------------------------------------------------------
+// Batch C6: compiled nonlinear transient simulation
+// ----------------------------------------------------------------------
+
+fn transient_method(name: &str) -> Result<zym_circuit::TransientMethod> {
+    match name {
+        "be" | "bdf1" | "euler" => Ok(zym_circuit::TransientMethod::BackwardEuler),
+        "trap" | "tr" | "trapezoidal" => Ok(zym_circuit::TransientMethod::Trapezoidal),
+        "bdf2" | "gear2" => Ok(zym_circuit::TransientMethod::Bdf2),
+        other => Err(invalid(format!(
+            "transient method must be 'be', 'trap' or 'bdf2', got {other}"
+        ))),
+    }
+}
+
+#[wasm_bindgen]
+impl ZymNonlinearNetlist {
+    /// SPICE `PULSE` voltage source.
+    #[wasm_bindgen(js_name = addVsrcPulse)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_vsrc_pulse(
+        &mut self,
+        p: u32,
+        n: u32,
+        v1: f64,
+        v2: f64,
+        delay: f64,
+        rise: f64,
+        fall: f64,
+        width: f64,
+        period: f64,
+    ) -> usize {
+        self.net.add_vsrc_pulse(
+            NodeId(p),
+            NodeId(n),
+            v1,
+            v2,
+            delay,
+            rise,
+            fall,
+            width,
+            period,
+        )
+    }
+
+    /// SPICE `SIN` voltage source.
+    #[wasm_bindgen(js_name = addVsrcSine)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_vsrc_sine(
+        &mut self,
+        p: u32,
+        n: u32,
+        offset: f64,
+        amp: f64,
+        freq: f64,
+        delay: f64,
+        damping: f64,
+        phase: f64,
+    ) -> usize {
+        self.net.add_vsrc_sine(
+            NodeId(p),
+            NodeId(n),
+            offset,
+            amp,
+            freq,
+            delay,
+            damping,
+            phase,
+        )
+    }
+
+    /// Compiles the merged transient topology, fused Jacobian and waveform
+    /// programme once. `ic` is `"zero"`, `"dc"` or `"explicit"`.
+    #[wasm_bindgen(js_name = compileTransientPlan)]
+    pub fn compile_transient_plan(
+        &self,
+        method: &str,
+        ic: &str,
+        ic_values: Option<js_sys::Float64Array>,
+    ) -> Result<ZymTransientPlan> {
+        let initial = match ic {
+            "zero" => zym_circuit::InitialCondition::Zero,
+            "dc" | "dcop" | "op" => zym_circuit::InitialCondition::DcOp,
+            "explicit" => zym_circuit::InitialCondition::Explicit(
+                ic_values
+                    .ok_or_else(|| invalid("explicit initial condition needs ic_values"))?
+                    .to_vec(),
+            ),
+            other => {
+                return Err(invalid(format!(
+                    "initial condition must be 'zero', 'dc' or 'explicit', got {other}"
+                )))
+            }
+        };
+        let config = zym_circuit::TransientConfig {
+            method: transient_method(method)?,
+            ic: initial,
+            ..Default::default()
+        };
+        let plan = zym_circuit::NonlinearTransientPlan::compile(&self.net, config)
+            .map_err(|e| invalid(e.to_string()))?;
+        Ok(ZymTransientPlan { plan })
+    }
+}
+
+/// A compiled nonlinear transient plan.
+#[wasm_bindgen]
+pub struct ZymTransientPlan {
+    plan: zym_circuit::NonlinearTransientPlan,
+}
+
+#[wasm_bindgen]
+impl ZymTransientPlan {
+    #[wasm_bindgen(getter)]
+    pub fn unknowns(&self) -> usize {
+        self.plan.unknowns()
+    }
+
+    #[wasm_bindgen(getter, js_name = numParams)]
+    pub fn num_params(&self) -> usize {
+        self.plan.param_count()
+    }
+
+    #[wasm_bindgen(js_name = paramNames)]
+    pub fn param_names(&self) -> js_sys::Array {
+        let out = js_sys::Array::new();
+        for name in self.plan.param_names() {
+            out.push(&JsValue::from_str(name));
+        }
+        out
+    }
+
+    #[wasm_bindgen(getter, js_name = numCapacitors)]
+    pub fn num_capacitors(&self) -> usize {
+        self.plan.capacitor_count()
+    }
+
+    #[wasm_bindgen(getter, js_name = numInductors)]
+    pub fn num_inductors(&self) -> usize {
+        self.plan.inductor_count()
+    }
+
+    #[wasm_bindgen(getter, js_name = numWaveforms)]
+    pub fn num_waveforms(&self) -> usize {
+        self.plan.waveform_count()
+    }
+
+    /// Zero-copy-in/out fixed-step batch solve. `out` is
+    /// `nCorners * probes * (nSteps + 1)`. Returns
+    /// `[converged, failed, fallbackSteps, nanCount, avgIters, maxResidual]`.
+    #[wasm_bindgen(js_name = solveFixedStep)]
+    pub fn solve_fixed_step(
+        &self,
+        corners: &js_sys::Float64Array,
+        t_stop: f64,
+        n_steps: usize,
+        probe_nodes: &js_sys::Uint32Array,
+        out: &js_sys::Float64Array,
+        mode: &str,
+    ) -> Result<js_sys::Array> {
+        let corners = corners.to_vec();
+        let probes: Vec<usize> = probe_nodes
+            .to_vec()
+            .into_iter()
+            .map(|p| p as usize)
+            .collect();
+        let n_params = self.plan.param_count();
+        let n_corners = if n_params == 0 {
+            1
+        } else {
+            corners.len() / n_params
+        };
+        let mode = dc_mode(mode)?;
+        let mut values = out.to_vec();
+        let stats = self
+            .plan
+            .solve_fixed_step_into(
+                &corners,
+                n_corners,
+                None,
+                t_stop,
+                n_steps,
+                &probes,
+                &mut values,
+                mode,
+            )
+            .map_err(|e| invalid(e.to_string()))?;
+        out.copy_from(&values);
+        let result = js_sys::Array::new();
+        result.push(&JsValue::from_f64(stats.converged as f64));
+        result.push(&JsValue::from_f64(stats.failed as f64));
+        result.push(&JsValue::from_f64(stats.fallback_steps as f64));
+        result.push(&JsValue::from_f64(stats.nan_count as f64));
+        result.push(&JsValue::from_f64(stats.avg_newton_iters));
+        result.push(&JsValue::from_f64(stats.max_residual));
+        Ok(result)
+    }
+
+    /// Adaptive LTE integration. Returns
+    /// `[times, [probe0, probe1, ...], acceptedSteps, rejectedSteps, iters]`.
+    #[wasm_bindgen(js_name = solveAdaptive)]
+    pub fn solve_adaptive(
+        &self,
+        params: &js_sys::Float64Array,
+        t_stop: f64,
+        probe_nodes: &js_sys::Uint32Array,
+    ) -> Result<js_sys::Array> {
+        let params = params.to_vec();
+        let probes: Vec<usize> = probe_nodes
+            .to_vec()
+            .into_iter()
+            .map(|p| p as usize)
+            .collect();
+        let result = self
+            .plan
+            .solve_adaptive(&params, t_stop, &probes)
+            .map_err(|e| invalid(e.to_string()))?;
+        let probes_out = js_sys::Array::new();
+        for values in &result.probes {
+            probes_out.push(&f64_array(values));
+        }
+        let out = js_sys::Array::new();
+        out.push(&f64_array(&result.times));
+        out.push(&probes_out);
+        out.push(&JsValue::from_f64(result.accepted_steps as f64));
+        out.push(&JsValue::from_f64(result.rejected_steps as f64));
+        out.push(&JsValue::from_f64(result.total_newton_iters as f64));
+        Ok(out)
+    }
+}

@@ -183,6 +183,11 @@ path = "benches/c5_nonlinear_dc.rs"
 harness = false
 
 [[bench]]
+name = "c6_nonlinear_transient"
+path = "benches/c6_nonlinear_transient.rs"
+harness = false
+
+[[bench]]
 name = "c3_sag_asymptotic"
 path = "benches/c3_sag_asymptotic.rs"
 harness = false

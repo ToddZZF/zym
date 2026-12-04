@@ -102,6 +102,11 @@ pub use zym_circuit::{
     AcPlanOptions, AcSensitivitySweep, AcSimdMode, AcSweepError, ElemDerivStamp, Netlist, NodeId,
     SparseAcPlan, GND,
 };
+/// Compiled lockstep nonlinear transient simulation.
+pub use zym_circuit::{
+    AdaptiveBatchResult, AdaptiveTransientResult, CornerScale, InitialCondition,
+    NonlinearTransientPlan, TransientBatchResult, TransientConfig, TransientMethod, Waveform,
+};
 /// Compiled nonlinear DC / PVT Newton engine and DC -> AC linearization.
 pub use zym_circuit::{
     DcAcCornersResult, DcBatchResult, DcSimdMode, DcSolveConfig, NonlinearAcTemplate,
