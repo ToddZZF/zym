@@ -6,7 +6,7 @@
 //! polygamma at integers/halves/quarters/thirds, Dirichlet beta at odd
 //! integers).
 
-use zym_core::{Arena, Coeff8, ConstId, ExprId, ExtKind, ExtNode, RegionKind, SpecialId};
+use zym_core::{Arena, Coeff8, ConstId, ExprId, ExtKind, ExtNode, Op, RegionKind, SpecialId};
 
 use crate::util;
 
@@ -374,6 +374,43 @@ pub(crate) fn reduce(arena: &Arena, expr: ExprId) -> ExprId {
         } else {
             id
         };
+        // Gamma(p) Gamma(1-p) = pi / sin(pi p).
+        if arena.op(node) == Op::Mul {
+            let mut gamma_args: Vec<(usize, (i128, i128))> = Vec::new();
+            for (i, &c) in kids.iter().enumerate() {
+                if let Some(ext) = arena.ext_of(c) {
+                    if ext.kind == ExtKind::Special
+                        && SpecialId::from_u16(ext.sub) == Some(SpecialId::Gamma)
+                    {
+                        let ch = arena.children_of(c);
+                        if ch.len() == 1 {
+                            if let Some(r) = util::rational(arena, ch[0]) {
+                                gamma_args.push((i, r));
+                            }
+                        }
+                    }
+                }
+            }
+            if gamma_args.len() == 2 {
+                let (i0, (p0n, p0d)) = gamma_args[0];
+                let (i1, (p1n, p1d)) = gamma_args[1];
+                if p0n * p1d + p1n * p0d == p0d * p1d && p0n > 0 && p0n < p0d {
+                    let p = rat(arena, p0n, p0d);
+                    let ppi = mul(arena, &[pi(arena), p]);
+                    let s = arena.fun(k(), zym_core::FunKind::Sin, &[ppi]);
+                    let reflection = div(arena, pi(arena), s);
+                    let mut rest: Vec<ExprId> = Vec::new();
+                    for (i, &c) in kids.iter().enumerate() {
+                        if i != i0 && i != i1 {
+                            rest.push(c);
+                        }
+                    }
+                    rest.push(reflection);
+                    memo.insert(id, arena.mul(k(), &rest));
+                    continue;
+                }
+            }
+        }
         let out = if let Some(ext) = arena.ext_of(node) {
             if ext.kind == ExtKind::Special {
                 match SpecialId::from_u16(ext.sub) {
@@ -486,6 +523,15 @@ mod tests {
             "beta(5)",
             value(&arena, beta(&arena, 5).unwrap()),
             5.0 * std::f64::consts::PI.powi(5) / 1536.0,
+        );
+        // Gamma reflection: Gamma(1/3) Gamma(2/3) = pi/sin(pi/3) = 2 pi/sqrt(3).
+        let g13 = gamma_node(&arena, rat(&arena, 1, 3));
+        let g23 = gamma_node(&arena, rat(&arena, 2, 3));
+        let reflected = reduce(&arena, mul(&arena, &[g13, g23]));
+        close(
+            "gamma reflection",
+            value(&arena, reflected),
+            2.0 * std::f64::consts::PI / 3f64.sqrt(),
         );
         // Sanity: the reducer leaves odd zeta canonical but evaluates it.
         let z3 = reduce(&arena, zeta(&arena, 3));

@@ -937,6 +937,11 @@ impl<'a, 'c, 's> Parser<'a, 'c, 's> {
             let name = self.apply_subscript(word)?;
             return Ok(build::sym_expr(self.arena, &name));
         }
+        // `G` is Catalan's constant in the standard LaTeX notation; a
+        // subscripted `G_1` remains a symbol.
+        if word == "G" {
+            return Ok(build::const_expr(self.arena, ConstId::Catalan));
+        }
         // Bare Big-O notation: `O(expr)` is the order term, exactly like
         // `\mathcal{O}(expr)`. A subscripted `O_1` stays a symbol (handled
         // above), and a lone `O` stays a symbol too.
@@ -1158,6 +1163,14 @@ impl<'a, 'c, 's> Parser<'a, 'c, 's> {
     // ------------------------------------------------------------------
 
     fn parse_command(&mut self, name: &str, depth: usize) -> Result<ExprId, ParseError> {
+        if name == "gamma" || name == "eulergamma" || name == "EulerGamma" {
+            self.advance();
+            return Ok(build::const_expr(self.arena, ConstId::EulerGamma));
+        }
+        if name == "catalan" || name == "Catalan" {
+            self.advance();
+            return Ok(build::const_expr(self.arena, ConstId::Catalan));
+        }
         if is_greek(name) || name == "pi" || name == "infty" {
             return self.parse_greek_command(name);
         }

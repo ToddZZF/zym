@@ -164,8 +164,12 @@ enum Domain {
     Line,
 }
 
-/// Double-exponential quadrature; 12+ digits for the smooth/log classes.
 fn tanh_sinh(fx: &Fx, expr: ExprId, lo: f64, hi: f64, domain: Domain) -> f64 {
+    tanh_sinh_h(fx, expr, lo, hi, domain, 0.05, 4.2)
+}
+
+/// Double-exponential quadrature; 12+ digits for the smooth/log classes.
+fn tanh_sinh_h(fx: &Fx, expr: ExprId, lo: f64, hi: f64, domain: Domain, h: f64, tmax: f64) -> f64 {
     let program = zym_jit::ir::compile(
         &fx.arena,
         &[fx.xe],
@@ -188,8 +192,6 @@ fn tanh_sinh(fx: &Fx, expr: ExprId, lo: f64, hi: f64, domain: Domain) -> f64 {
             None
         }
     };
-    let h = 0.05f64;
-    let tmax = 4.2f64;
     let pi = std::f64::consts::PI;
     let mut sum = 0.0;
     let mut t = -tmax;
@@ -249,21 +251,6 @@ fn check(
     );
 }
 
-/// Symbolic closed form vs the exact analytic value. Used for oscillatory
-/// Fourier/sinc cases where a plain double-exponential rule aliases the phase.
-fn check_exact(fx: &Fx, name: &str, integrand: ExprId, lo: ExprId, hi: ExprId, expected: f64) {
-    let got = definite_integrate(&fx.arena, integrand, fx.x, lo, hi);
-    assert!(
-        fx.arena.ext_of(got).map(|e| e.kind) != Some(ExtKind::Integral),
-        "{name}: returned the inert Integral node"
-    );
-    let sym = eval_constant(fx, got);
-    assert!(
-        (sym - expected).abs() <= 1e-10 * expected.abs().max(1.0),
-        "{name}: symbolic {sym} vs expected {expected}"
-    );
-}
-
 #[test]
 fn i2_user_targets() {
     let fx = Fx::new();
@@ -297,6 +284,18 @@ fn i2_user_targets() {
         0.0,
         1.0,
         1.202056903159594,
+    );
+    // Conservative linearity: a convergent sum may be split termwise.
+    check(
+        &fx,
+        "linear split x + x^2",
+        fx.add(&[x, fx.pow(x, fx.int(2))]),
+        zero,
+        one,
+        Domain::Finite,
+        0.0,
+        1.0,
+        5.0 / 6.0,
     );
     let _ = pi;
 }
@@ -424,6 +423,17 @@ fn i2_beta_gamma() {
         0.0,
         std::f64::consts::FRAC_PI_2,
         0.5 * std::f64::consts::PI * (2f64.ln().powi(2) + pi2 / 12.0),
+    );
+    check(
+        &fx,
+        "Type-I beta x^2(1-x)",
+        fx.mul(&[fx.pow(x, fx.int(2)), fx.sub(&[one, x])]),
+        zero,
+        one,
+        Domain::Finite,
+        0.0,
+        1.0,
+        1.0 / 12.0,
     );
     check(
         &fx,
@@ -667,6 +677,159 @@ fn i2_series_euler() {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Cx {
+    re: f64,
+    im: f64,
+}
+
+impl Cx {
+    fn add(self, o: Cx) -> Cx {
+        Cx {
+            re: self.re + o.re,
+            im: self.im + o.im,
+        }
+    }
+    fn mul(self, o: Cx) -> Cx {
+        Cx {
+            re: self.re * o.re - self.im * o.im,
+            im: self.re * o.im + self.im * o.re,
+        }
+    }
+}
+
+/// Cosine/sine tail `int_L^oo g(x) cos/sin(w x) dx` by repeated integration
+/// by parts at the finite endpoint (the amplitude series is asymptotic and
+/// accurate to f64 noise once `w L` is moderately large).
+fn fourier_tail(fx: &Fx, g: ExprId, omega: f64, l: f64, cosine: bool) -> f64 {
+    let mut d = g;
+    let mut sum = Cx { re: 0.0, im: 0.0 };
+    let mut power = Cx {
+        re: 0.0,
+        im: -1.0 / omega,
+    }; // 1/(i w)
+    let inv = power;
+    let mut prev = f64::INFINITY;
+    for n in 0..=80usize {
+        let dn = eval_at(fx, d, l);
+        if !dn.is_finite() {
+            break;
+        }
+        let sign = if n % 2 == 0 { -1.0 } else { 1.0 };
+        let term = Cx {
+            re: sign * dn * power.re,
+            im: sign * dn * power.im,
+        };
+        let mag = term.re.hypot(term.im);
+        sum = sum.add(term);
+        if n > 6 && mag > prev {
+            break;
+        }
+        prev = mag;
+        power = power.mul(inv);
+        if n < 80 {
+            d = zym_rules::diff(&fx.arena, d, fx.x);
+        }
+    }
+    let phase = Cx {
+        re: (omega * l).cos(),
+        im: (omega * l).sin(),
+    };
+    let total = sum.mul(phase);
+    if cosine {
+        total.re
+    } else {
+        total.im
+    }
+}
+
+/// `int_0^oo g(x) cos(w x) dx` (finite double-exponential part + tail).
+fn fourier_quad(fx: &Fx, integrand: ExprId, g: ExprId, omega: f64, cosine: bool) -> f64 {
+    let l = 25.0;
+    let finite = tanh_sinh_h(fx, integrand, 0.0, l, Domain::Finite, 0.006, 4.8);
+    finite + fourier_tail(fx, g, omega, l, cosine)
+}
+
+/// Full-line oscillatory integral from the two half-line finite DE parts and
+/// their asymptotic tails. `neg` is the integrand transformed by `x -> -x`.
+fn full_line_fourier_quad(
+    fx: &Fx,
+    pos: ExprId,
+    neg: ExprId,
+    g_pos: ExprId,
+    g_neg: ExprId,
+    omega: f64,
+    cosine: bool,
+) -> f64 {
+    let l = 25.0;
+    let fp = tanh_sinh_h(fx, pos, 0.0, l, Domain::Finite, 0.006, 4.8);
+    let fn_ = tanh_sinh_h(fx, neg, 0.0, l, Domain::Finite, 0.006, 4.8);
+    let tp = fourier_tail(fx, g_pos, omega, l, cosine);
+    let tn = fourier_tail(fx, g_neg, omega, l, cosine);
+    // sin(-w u) = -sin(w u), while fourier_tail always uses +sin.
+    if cosine {
+        fp + fn_ + tp + tn
+    } else {
+        fp + fn_ + tp - tn
+    }
+}
+
+/// `int_0^oo sin^2(w x)/x^2 dx`.
+fn sinc2_quad(fx: &Fx, integrand: ExprId, omega: f64) -> f64 {
+    let l = 25.0;
+    let finite = tanh_sinh_h(fx, integrand, 0.0, l, Domain::Finite, 0.006, 4.8);
+    let a = 2.0 * omega;
+    let g = fx.div(fx.int(1), fx.pow(fx.xe, fx.int(2)));
+    let cos_tail = fourier_tail(fx, g, a, l, true);
+    finite + 0.5 / l - 0.5 * cos_tail
+}
+
+fn check_osc(fx: &Fx, name: &str, integrand: ExprId, quad: f64, expected: f64) {
+    let got = definite_integrate(&fx.arena, integrand, fx.x, fx.int(0), fx.inf());
+    assert!(
+        fx.arena.ext_of(got).map(|e| e.kind) != Some(ExtKind::Integral),
+        "{name}: inert"
+    );
+    let sym = eval_constant(fx, got);
+    assert!(
+        (sym - expected).abs() <= 1e-10 * expected.abs().max(1.0),
+        "{name}: symbolic {sym} vs expected {expected}"
+    );
+    assert!(
+        (sym - quad).abs() <= 1e-10 * quad.abs().max(1.0),
+        "{name}: symbolic {sym} vs oscillatory quadrature {quad}"
+    );
+}
+
+fn check_full_osc(
+    fx: &Fx,
+    name: &str,
+    pos: ExprId,
+    g_pos: ExprId,
+    omega: f64,
+    cosine: bool,
+    expected: f64,
+) {
+    let neg_x = fx.arena.neg(b(), fx.xe);
+    let neg = zym_rules::subs(&fx.arena, pos, &[(fx.x, neg_x)]);
+    let g_neg = zym_rules::subs(&fx.arena, g_pos, &[(fx.x, neg_x)]);
+    let quad = full_line_fourier_quad(fx, pos, neg, g_pos, g_neg, omega, cosine);
+    let got = definite_integrate(&fx.arena, pos, fx.x, fx.neg_inf(), fx.inf());
+    assert!(
+        fx.arena.ext_of(got).map(|e| e.kind) != Some(ExtKind::Integral),
+        "{name}: inert"
+    );
+    let sym = eval_constant(fx, got);
+    assert!(
+        (sym - expected).abs() <= 1e-10 * expected.abs().max(1.0),
+        "{name}: symbolic {sym} vs expected {expected}"
+    );
+    assert!(
+        (sym - quad).abs() <= 1e-10 * quad.abs().max(1.0),
+        "{name}: symbolic {sym} vs oscillatory quadrature {quad}"
+    );
+}
+
 #[test]
 fn i2_contour_sinc_frullani() {
     let fx = Fx::new();
@@ -674,71 +837,190 @@ fn i2_contour_sinc_frullani() {
     let one = fx.int(1);
     let zero = fx.int(0);
     let inf = fx.inf();
-    let cases: Vec<(&str, ExprId, f64)> = vec![
-        (
-            "cos(2x)/(x^2+9)",
-            fx.div(
-                fx.cos(fx.mul(&[fx.int(2), x])),
-                fx.add(&[fx.pow(x, fx.int(2)), fx.int(9)]),
-            ),
-            std::f64::consts::PI / 6.0 * (-6f64).exp(),
+    let x2 = fx.pow(x, fx.int(2));
+    // Fourier-rational cases: finite DE + exact asymptotic tail.
+    let cos_case = fx.div(fx.cos(fx.mul(&[fx.int(2), x])), fx.add(&[x2, fx.int(9)]));
+    let g = fx.div(one, fx.add(&[x2, fx.int(9)]));
+    let quad = fourier_quad(&fx, cos_case, g, 2.0, true);
+    check_osc(
+        &fx,
+        "cos(2x)/(x^2+9)",
+        cos_case,
+        quad,
+        std::f64::consts::PI / 6.0 * (-6f64).exp(),
+    );
+    let sin_case = fx.div(
+        fx.mul(&[x, fx.sin(fx.mul(&[fx.int(2), x]))]),
+        fx.add(&[x2, fx.int(9)]),
+    );
+    let g = fx.div(x, fx.add(&[x2, fx.int(9)]));
+    let quad = fourier_quad(&fx, sin_case, g, 2.0, false);
+    check_osc(
+        &fx,
+        "x sin(2x)/(x^2+9)",
+        sin_case,
+        quad,
+        std::f64::consts::PI / 2.0 * (-6f64).exp(),
+    );
+    let cos_sq = fx.div(fx.cos(x), fx.pow(fx.add(&[x2, one]), fx.int(2)));
+    let g = fx.div(one, fx.pow(fx.add(&[x2, one]), fx.int(2)));
+    let quad = fourier_quad(&fx, cos_sq, g, 1.0, true);
+    check_osc(
+        &fx,
+        "cos x/(x^2+1)^2",
+        cos_sq,
+        quad,
+        std::f64::consts::PI / (2.0 * std::f64::consts::E),
+    );
+    let sinc = fx.div(fx.sin(fx.mul(&[fx.int(3), x])), x);
+    let g = fx.div(one, x);
+    let quad = fourier_quad(&fx, sinc, g, 3.0, false);
+    check_osc(&fx, "sin(3x)/x", sinc, quad, std::f64::consts::PI / 2.0);
+    let sinc2 = fx.div(
+        fx.pow(fx.sin(fx.mul(&[fx.int(2), x])), fx.int(2)),
+        fx.pow(x, fx.int(2)),
+    );
+    let quad = sinc2_quad(&fx, sinc2, 2.0);
+    check_osc(&fx, "sin^2(2x)/x^2", sinc2, quad, std::f64::consts::PI);
+
+    // Frullani (non-oscillatory after the difference) via tanh-sinh.
+    check(
+        &fx,
+        "(e^{-2x}-e^{-5x})/x",
+        fx.div(
+            fx.add(&[
+                fx.exp(fx.arena.neg(b(), fx.mul(&[fx.int(2), x]))),
+                fx.arena
+                    .neg(b(), fx.exp(fx.arena.neg(b(), fx.mul(&[fx.int(5), x])))),
+            ]),
+            x,
         ),
-        (
-            "x sin(2x)/(x^2+9)",
-            fx.div(
-                fx.mul(&[x, fx.sin(fx.mul(&[fx.int(2), x]))]),
-                fx.add(&[fx.pow(x, fx.int(2)), fx.int(9)]),
-            ),
-            std::f64::consts::PI / 2.0 * (-6f64).exp(),
+        zero,
+        inf,
+        Domain::HalfLine,
+        0.0,
+        f64::INFINITY,
+        (5.0 / 2.0_f64).ln(),
+    );
+    check(
+        &fx,
+        "(atan(3x)-atan x)/x",
+        fx.div(
+            fx.add(&[
+                fx.atan(fx.mul(&[fx.int(3), x])),
+                fx.arena.neg(b(), fx.atan(x)),
+            ]),
+            x,
         ),
-        (
-            "cos x/(x^2+1)^2",
-            fx.div(
-                fx.cos(x),
-                fx.pow(fx.add(&[fx.pow(x, fx.int(2)), one]), fx.int(2)),
-            ),
-            std::f64::consts::PI / (2.0 * std::f64::consts::E),
-        ),
-        (
-            "sin(3x)/x",
-            fx.div(fx.sin(fx.mul(&[fx.int(3), x])), x),
-            std::f64::consts::PI / 2.0,
-        ),
-        (
-            "sin^2(2x)/x^2",
-            fx.div(
-                fx.pow(fx.sin(fx.mul(&[fx.int(2), x])), fx.int(2)),
-                fx.pow(x, fx.int(2)),
-            ),
-            std::f64::consts::PI,
-        ),
-        (
-            "(e^{-2x}-e^{-5x})/x",
-            fx.div(
-                fx.add(&[
-                    fx.exp(fx.arena.neg(b(), fx.mul(&[fx.int(2), x]))),
-                    fx.arena
-                        .neg(b(), fx.exp(fx.arena.neg(b(), fx.mul(&[fx.int(5), x])))),
-                ]),
-                x,
-            ),
-            (5.0f64 / 2.0).ln(),
-        ),
-        (
-            "(atan(3x)-atan x)/x",
-            fx.div(
-                fx.add(&[
-                    fx.atan(fx.mul(&[fx.int(3), x])),
-                    fx.arena.neg(b(), fx.atan(x)),
-                ]),
-                x,
-            ),
-            std::f64::consts::PI / 2.0 * 3f64.ln(),
-        ),
-    ];
-    for (name, f, want) in cases {
-        check_exact(&fx, name, f, zero, inf, want);
-    }
+        zero,
+        inf,
+        Domain::HalfLine,
+        0.0,
+        f64::INFINITY,
+        std::f64::consts::PI / 2.0 * 3f64.ln(),
+    );
+}
+
+#[test]
+fn i2_contour_general_residue() {
+    let fx = Fx::new();
+    let x = fx.xe;
+    let one = fx.int(1);
+    let two = fx.int(2);
+    let x2 = fx.pow(x, fx.int(2));
+
+    // Shifted non-even real quadratic, full line.
+    let den = fx.add(&[x2, fx.mul(&[two, x]), fx.int(5)]);
+    let f = fx.div(fx.cos(fx.mul(&[two, x])), den);
+    let g = fx.div(one, den);
+    check_full_osc(
+        &fx,
+        "cos(2x)/(x^2+2x+5) full line",
+        f,
+        g,
+        2.0,
+        true,
+        std::f64::consts::FRAC_PI_2 * (-4f64).exp() * 2f64.cos(),
+    );
+    let f = fx.div(fx.mul(&[x, fx.sin(fx.mul(&[two, x]))]), den);
+    let g = fx.div(x, den);
+    check_full_osc(
+        &fx,
+        "x sin(2x)/(x^2+2x+5) full line",
+        f,
+        g,
+        2.0,
+        false,
+        std::f64::consts::PI * (-4f64).exp() * (2f64.cos() + 0.5 * 2f64.sin()),
+    );
+    let den2 = fx.pow(den, fx.int(2));
+    let f = fx.div(fx.cos(fx.mul(&[two, x])), den2);
+    let g = fx.div(one, den2);
+    check_full_osc(
+        &fx,
+        "cos(2x)/(x^2+2x+5)^2 full line",
+        f,
+        g,
+        2.0,
+        true,
+        5.0 * std::f64::consts::PI / 16.0 * (-4f64).exp() * 2f64.cos(),
+    );
+
+    // Product of two distinct quadratics.
+    let den = fx.mul(&[fx.add(&[x2, one]), fx.add(&[x2, fx.int(4)])]);
+    let f = fx.div(fx.cos(fx.mul(&[fx.int(3), x])), den);
+    let g = fx.div(one, den);
+    check_full_osc(
+        &fx,
+        "cos(3x)/((x^2+1)(x^2+4)) full line",
+        f,
+        g,
+        3.0,
+        true,
+        std::f64::consts::PI / 3.0 * ((-3f64).exp() - 0.5 * (-6f64).exp()),
+    );
+
+    // Order-3 pole.
+    let den = fx.pow(fx.add(&[x2, one]), fx.int(3));
+    let f = fx.div(fx.cos(fx.mul(&[two, x])), den);
+    let g = fx.div(one, den);
+    check_full_osc(
+        &fx,
+        "cos(2x)/(x^2+1)^3 full line",
+        f,
+        g,
+        2.0,
+        true,
+        13.0 * std::f64::consts::PI / 8.0 * (-2f64).exp(),
+    );
+
+    // Odd numerator times sine: the exponential derivative term contributes.
+    let den = fx.pow(fx.add(&[x2, one]), fx.int(2));
+    let f = fx.div(fx.mul(&[x, fx.sin(fx.mul(&[two, x]))]), den);
+    let g = fx.div(x, den);
+    check_full_osc(
+        &fx,
+        "x sin(2x)/(x^2+1)^2 full line",
+        f,
+        g,
+        2.0,
+        false,
+        std::f64::consts::PI * (-2f64).exp(),
+    );
+
+    // Non-monic quadratic: rational unit and leading coefficient scaling.
+    let den = fx.add(&[fx.mul(&[two, x2]), fx.mul(&[two, x]), fx.int(4)]);
+    let f = fx.div(fx.cos(fx.mul(&[two, x])), den);
+    let g = fx.div(one, den);
+    check_full_osc(
+        &fx,
+        "cos(2x)/(2x^2+2x+4) full line",
+        f,
+        g,
+        2.0,
+        true,
+        std::f64::consts::PI / 7f64.sqrt() * (-7f64.sqrt()).exp() * 1f64.cos(),
+    );
 }
 
 #[test]
@@ -779,6 +1061,7 @@ fn i2_divergence_and_honesty() {
     let one = fx.int(1);
     let zero = fx.int(0);
     let inf = fx.inf();
+    let x2 = fx.pow(x, fx.int(2));
     let cases: Vec<(&str, ExprId, ExprId, ExprId)> = vec![
         ("1/(1-x)", fx.div(one, fx.sub(&[one, x])), zero, one),
         ("1/x", fx.div(one, x), zero, inf),
@@ -802,6 +1085,24 @@ fn i2_divergence_and_honesty() {
             one,
         ),
         ("x^x on [0,1]", fx.pow(x, x), zero, one),
+        (
+            "cos x/(x^2-1) real pole",
+            fx.div(fx.cos(x), fx.sub(&[x2, one])),
+            fx.neg_inf(),
+            inf,
+        ),
+        (
+            "cos x/(x^2+1)^4 order 4",
+            fx.div(fx.cos(x), fx.pow(fx.add(&[x2, one]), fx.int(4))),
+            fx.neg_inf(),
+            inf,
+        ),
+        (
+            "1 + 1/(1-x) divergent sum",
+            fx.add(&[one, fx.div(one, fx.sub(&[one, x]))]),
+            zero,
+            one,
+        ),
     ];
     for (name, f, lo, hi) in cases {
         let got = definite_integrate(&fx.arena, f, fx.x, lo, hi);

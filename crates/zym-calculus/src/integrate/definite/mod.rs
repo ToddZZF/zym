@@ -122,6 +122,28 @@ pub(crate) fn definite_depth(
             })
         }
     }
+    // Split a linear sum only when every summand converges individually; a
+    // divergent child aborts the split and leaves the original (possibly
+    // cancelling) sum to the engines.
+    if arena.op(expr) == Op::Add {
+        let children = arena.children_of(expr);
+        if children.len() > 1 {
+            let mut parts: Vec<ExprId> = Vec::with_capacity(children.len());
+            let mut all_finite = true;
+            for &c in children {
+                match definite_depth(arena, c, var, lo, hi, depth + 1) {
+                    Some(v) if util::infinity_sign(arena, v).is_none() => parts.push(v),
+                    _ => {
+                        all_finite = false;
+                        break;
+                    }
+                }
+            }
+            if all_finite {
+                return Some(arena.add(k, &parts));
+            }
+        }
+    }
     // The specialized engines are deterministic templates and are much
     // cheaper than a failed indefinite integration attempt; run them first so
     // the shared deadline is not consumed by a non-elementary FTC search.

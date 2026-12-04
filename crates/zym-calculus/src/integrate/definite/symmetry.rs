@@ -21,6 +21,9 @@ pub(crate) fn try_symmetry(
     if depth > super::MAX_ENGINE_DEPTH {
         return None;
     }
+    if let Some(v) = doubling(arena, expr, var, lo, hi) {
+        return Some(v);
+    }
     if let Some(v) = parity(arena, expr, var, lo, hi, depth) {
         return Some(v);
     }
@@ -62,6 +65,73 @@ fn negate_var(arena: &Arena, expr: ExprId, var: SymbolId) -> ExprId {
         var,
         arena.neg(RegionKind::Base, var_expr),
     )
+}
+
+/// Self-similar doubling: `int_0^(pi/2) log(c sin x) dx = -pi/2 log 2 +
+/// pi/2 log c`, and the cosine variant.
+fn doubling(arena: &Arena, expr: ExprId, var: SymbolId, lo: ExprId, hi: ExprId) -> Option<ExprId> {
+    let k = RegionKind::Base;
+    if !is_zero_expr(arena, lo) || !super::is_pi_over(arena, hi, 1, 2) {
+        return None;
+    }
+    let mut coeff = (1i128, 1i128);
+    let mut log_arg = None;
+    for f in factors_of(arena, expr) {
+        if arena.fun_kind(f) == Some(FunKind::Log) {
+            if log_arg.is_some() {
+                return None;
+            }
+            let ch = arena.children_of(f);
+            if ch.len() != 1 {
+                return None;
+            }
+            log_arg = Some(ch[0]);
+            continue;
+        }
+        let r = util::rational(arena, f)?;
+        coeff.0 = coeff.0.checked_mul(r.0)?;
+        coeff.1 = coeff.1.checked_mul(r.1)?;
+    }
+    let arg = log_arg?;
+    let (kind, scale) = if let Some(kind) = arena.fun_kind(arg) {
+        let ch = arena.children_of(arg);
+        if ch.len() != 1 || !super::is_sym(arena, ch[0], var) {
+            return None;
+        }
+        (kind, ExprId::ONE)
+    } else {
+        let mut trig = None;
+        let mut scale = ExprId::ONE;
+        for f in factors_of(arena, arg) {
+            if let Some(kind @ (FunKind::Sin | FunKind::Cos)) = arena.fun_kind(f) {
+                let ch = arena.children_of(f);
+                if ch.len() != 1 || !super::is_sym(arena, ch[0], var) {
+                    return None;
+                }
+                trig = Some(kind);
+            } else if util::free_of(arena, f, var) {
+                scale = arena.mul(k, &[scale, f]);
+            } else {
+                return None;
+            }
+        }
+        (trig?, scale)
+    };
+    if !matches!(kind, FunKind::Sin | FunKind::Cos) {
+        return None;
+    }
+    let ln2 = sv::ln2(arena);
+    let pi = sv::pi(arena);
+    let mut value = sv::neg(arena, sv::mul(arena, &[sv::rat(arena, 1, 2), pi, ln2]));
+    if kind == FunKind::Sin && !super::is_one_expr(arena, scale) {
+        let ls = arena.fun(k, FunKind::Log, &[scale]);
+        value = sv::add(
+            arena,
+            &[value, sv::mul(arena, &[sv::rat(arena, 1, 2), pi, ls])],
+        );
+    }
+    let c = sv::rat(arena, coeff.0, coeff.1);
+    Some(sv::mul(arena, &[c, value]))
 }
 
 fn parity(

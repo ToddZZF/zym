@@ -642,6 +642,8 @@ fn write_const(ctx: &Ctx<'_>, id: ConstId, out: &mut String) {
                 out.push_str("\\operatorname{const_i}");
             }
         }
+        ConstId::EulerGamma => out.push_str("\\gamma"),
+        ConstId::Catalan => out.push('G'),
         other => {
             out.push_str("\\operatorname{");
             out.push_str(match other {

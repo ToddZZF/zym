@@ -257,6 +257,94 @@ fn var_term(arena: &Arena, term: ExprId, var: SymbolId) -> Option<(ExprId, i64)>
 // Engine entry
 // ----------------------------------------------------------------------
 
+/// `1 - x^c`, returning `c`.
+fn one_minus_power(arena: &Arena, e: ExprId, var: SymbolId) -> Option<i64> {
+    if arena.op(e) != Op::Add {
+        return None;
+    }
+    let mut c = None;
+    let mut constant = false;
+    for &f in arena.children_of(e) {
+        if super::is_one_expr(arena, f) {
+            constant = true;
+            continue;
+        }
+        let (coeff, power) = var_term(arena, f, var)?;
+        let (n, d) = util::rational(arena, coeff)?;
+        if n == -1 && d == 1 && c.is_none() {
+            c = Some(power);
+        } else {
+            return None;
+        }
+    }
+    if constant {
+        c
+    } else {
+        None
+    }
+}
+
+/// `int_0^1 x^(p-1)(1-x^c)^(q-1)(ln x)^j(ln(1-x^c))^k`.
+fn type1_beta(arena: &Arena, expr: ExprId, var: SymbolId) -> Option<ExprId> {
+    let mut p: Option<i64> = None;
+    let mut q: Option<i64> = None;
+    let mut c: Option<i64> = None;
+    let mut j = 0u32;
+    let mut kk = 0u32;
+    let mut coeff = (1i128, 1i128);
+    for f in factors_of(arena, expr) {
+        if let Some((arg, power)) = log_power(arena, f) {
+            if super::is_sym(arena, arg, var) {
+                j += power as u32;
+                continue;
+            }
+            if one_minus_power(arena, arg, var).is_some() {
+                kk += power as u32;
+                continue;
+            }
+            return None;
+        }
+        let (base, exp) = base_exp(arena, f);
+        if super::is_sym(arena, base, var) {
+            if p.is_some() {
+                return None;
+            }
+            p = Some(util::int_value(arena, exp)? + 1);
+            continue;
+        }
+        if let Some(cv) = one_minus_power(arena, base, var) {
+            if q.is_some() {
+                return None;
+            }
+            c = Some(cv);
+            q = Some(util::int_value(arena, exp)? + 1);
+            continue;
+        }
+        let r = util::rational(arena, f)?;
+        coeff.0 = coeff.0.checked_mul(r.0)?;
+        coeff.1 = coeff.1.checked_mul(r.1)?;
+    }
+    if j > 4 || kk > 4 {
+        return None;
+    }
+    let p = p.unwrap_or(1);
+    let q = q.unwrap_or(1);
+    let c = c.unwrap_or(1);
+    if p <= 0 || q <= 0 || c <= 0 {
+        return None;
+    }
+    if q == 1 && c != 1 && p == 1 {
+        // still fine: 1/(1-x^c)
+    }
+    let alpha = sv::rat(arena, p as i128, c as i128);
+    let beta = sv::rat(arena, q as i128, 1);
+    let deriv = beta_derivative(arena, alpha, beta, j, kk);
+    let scale = sv::rat(arena, coeff.0, coeff.1);
+    // The extra c^j from (ln x)^j and the Jacobian c are both powers of c.
+    let cpow = sv::pow(arena, sv::rat(arena, c as i128, 1), (j + 1) as i64);
+    Some(sv::div(arena, sv::mul(arena, &[scale, deriv]), cpow))
+}
+
 pub(crate) fn try_beta_gamma(
     arena: &Arena,
     expr: ExprId,
@@ -271,6 +359,9 @@ pub(crate) fn try_beta_gamma(
     }
     if super::is_pi_over(arena, hi, 1, 2) {
         return trig_beta(arena, expr, var);
+    }
+    if super::is_one_expr(arena, hi) {
+        return type1_beta(arena, expr, var);
     }
     if is_pos_inf(arena, hi) {
         if let Some(v) = gamma_kernel(arena, expr, var) {

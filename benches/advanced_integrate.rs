@@ -177,6 +177,16 @@ fn main() {
     let pi = arena.pi();
     let half_pi = mul(&arena, &[arena.rat(RegionKind::Base, 1, 2), pi]);
     let inf = arena.const_in_region(RegionKind::Base, ConstId::Infinity);
+    let neg_inf = arena.const_in_region(RegionKind::Base, ConstId::NegInfinity);
+    let shifted_den = add(
+        &arena,
+        &[
+            powi(&arena, xe, 2),
+            mul(&arena, &[int(&arena, 2), xe]),
+            int(&arena, 5),
+        ],
+    );
+    let order3_den = powi(&arena, add(&arena, &[powi(&arena, xe, 2), one_i]), 3);
     let ln = |a: ExprId| fun(&arena, FunKind::Log, a);
     let definite: Vec<(&str, ExprId, ExprId, ExprId, u32)> = vec![
         (
@@ -254,6 +264,20 @@ fn main() {
                 add(&arena, &[powi(&arena, xe, 2), int(&arena, 9)]),
             ),
             zero,
+            inf,
+            100,
+        ),
+        (
+            "definite cos shifted full line",
+            div(&arena, cos(mul(&arena, &[int(&arena, 2), xe])), shifted_den),
+            neg_inf,
+            inf,
+            100,
+        ),
+        (
+            "definite cos order-3 full line",
+            div(&arena, cos(mul(&arena, &[int(&arena, 2), xe])), order3_den),
+            neg_inf,
             inf,
             100,
         ),
