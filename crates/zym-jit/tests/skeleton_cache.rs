@@ -1,7 +1,7 @@
 //! Phase 4.5: skeleton-cache reuse tests.
 
 use zym_core::{Arena, ExprId, FunKind, RegionKind, SymbolId};
-use zym_jit::{CompileOptions, CompiledExpr, JitError, SkeletonCache, WgslProfile};
+use zym_jit::{CompileOptions, CompiledProgram, JitError, SkeletonCache, WgslProfile};
 
 fn sym(arena: &Arena, name: &str) -> ExprId {
     let s: SymbolId = arena.symbol(name);
@@ -29,7 +29,7 @@ fn build(arena: &Arena, c: i64, d: i64, u: &str, v: &str) -> (Vec<ExprId>, Vec<E
     (vec![ue, ve], vec![expr])
 }
 
-fn assert_bit_identical(a: &CompiledExpr, b: &CompiledExpr, inputs: &[&[f64]]) {
+fn assert_bit_identical(a: &CompiledProgram, b: &CompiledProgram, inputs: &[&[f64]]) {
     let n = inputs[0].len();
     let mut oa = vec![0.0f64; 1];
     let mut ob = vec![0.0f64; 1];
@@ -66,7 +66,7 @@ fn isomorphic_expressions_hit_and_evaluate_identically() {
     assert_eq!(cache.cache_hits(), 1, "second expression must hit");
     assert_eq!(cache.cache_misses(), 1);
 
-    let fresh2 = CompiledExpr::compile(&arena, &in2, &out2, CompileOptions::default())
+    let fresh2 = CompiledProgram::compile(&arena, &in2, &out2, CompileOptions::default())
         .expect("fresh compile");
 
     assert_eq!(
@@ -329,7 +329,7 @@ fn build_three(arena: &Arena, a: i64, b: i64, c: i64) -> (Vec<ExprId>, Vec<ExprI
     (vec![x, y, z], vec![expr])
 }
 
-fn assert_same_program(cached: &CompiledExpr, fresh: &CompiledExpr) {
+fn assert_same_program(cached: &CompiledProgram, fresh: &CompiledProgram) {
     assert_eq!(
         cached.program().instrs,
         fresh.program().instrs,
@@ -357,7 +357,7 @@ fn cache_hit_patches_constants_in_placeholder_order() {
         let cached = cache
             .compile(&arena, &ins, &outs, CompileOptions::default())
             .expect("cached compile");
-        let fresh = CompiledExpr::compile(&arena, &ins, &outs, CompileOptions::default())
+        let fresh = CompiledProgram::compile(&arena, &ins, &outs, CompileOptions::default())
             .expect("fresh compile");
         assert_same_program(&cached, &fresh);
         for point in points {
@@ -394,7 +394,7 @@ fn cache_hit_patches_three_constants_across_order_changes() {
         let cached = cache
             .compile(&arena, &ins, &outs, CompileOptions::default())
             .expect("cached compile");
-        let fresh = CompiledExpr::compile(&arena, &ins, &outs, CompileOptions::default())
+        let fresh = CompiledProgram::compile(&arena, &ins, &outs, CompileOptions::default())
             .expect("fresh compile");
         assert_same_program(&cached, &fresh);
         for point in [[0.3, 0.1, 0.7], [-1.25, 2.0, 0.05]] {

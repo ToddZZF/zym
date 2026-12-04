@@ -6,7 +6,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyComplex, PyDict, PyList};
 use zym_circuit::{
-    AcPlanOptions, DcSimdMode, DcSolveConfig, Netlist, NodeId, NonlinearDcPlan, NonlinearNetlist,
+    AcPlanOptions, DcSolveConfig, Netlist, NodeId, NonlinearDcPlan, NonlinearNetlist, SimdMode,
     SparseAcPlan, SymbolicSolveOptions,
 };
 use zym_core::{ExprId, RegionKind, SymbolId};
@@ -559,7 +559,7 @@ impl PyAcPlan {
             None => Vec::new(),
         };
         let sweep = {
-            py.detach(|| self.plan.sweep_with_sensitivities(&omegas, &indices))
+            py.detach(|| self.plan.sweep_sensitivities(&omegas, &indices))
                 .map_err(|e| value(e.to_string()))?
         };
         let values = PyList::empty(py);
@@ -612,7 +612,7 @@ impl PyAcPlan {
         let sens_im = unsafe { std::slice::from_raw_parts_mut(sim.range.start as *mut f64, sim.n) };
         py.detach(|| {
             self.plan
-                .sweep_with_sensitivities_into(&omegas, &indices, out_re, out_im, sens_re, sens_im)
+                .sweep_sensitivities_into(&omegas, &indices, out_re, out_im, sens_re, sens_im)
                 .map_err(|e| value(e.to_string()))
         })
     }
@@ -765,12 +765,12 @@ pub fn asymptotic_dominant(
 // Compiled nonlinear DC / PVT engine
 // ----------------------------------------------------------------------
 
-fn dc_mode(name: &str) -> PyResult<DcSimdMode> {
+fn dc_mode(name: &str) -> PyResult<SimdMode> {
     match name {
-        "auto" => Ok(DcSimdMode::Auto),
-        "off" | "scalar" => Ok(DcSimdMode::Off),
-        "avx2" => Ok(DcSimdMode::Avx2),
-        "avx512" | "avx-512" => Ok(DcSimdMode::Avx512),
+        "auto" => Ok(SimdMode::Auto),
+        "off" | "scalar" => Ok(SimdMode::Off),
+        "avx2" => Ok(SimdMode::Avx2),
+        "avx512" | "avx-512" => Ok(SimdMode::Avx512),
         other => Err(value(format!(
             "dc mode must be 'auto', 'off', 'avx2' or 'avx512', got {other}"
         ))),
@@ -1434,7 +1434,7 @@ impl PyDcPlan {
             gmin,
         };
         let plan = py
-            .detach(|| self.plan.linearize_to_ac(&dc, &params, options))
+            .detach(|| self.plan.linearize_ac_plan(&dc, &params, options))
             .map_err(map_error)?;
         Ok(PyAcPlan { plan })
     }

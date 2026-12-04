@@ -2141,7 +2141,7 @@ impl PyExpr {
 
     /// Folds nested `parallel(a, b || c)` into one native `Parallel` node.
     fn fold_parallel(&self, py: Python<'_>) -> PyResult<PyExpr> {
-        self.rewrite_mut(py, zym_rules::fold_parallel)
+        self.rewrite_mut(py, |arena, id| zym_rules::fold_parallel(arena, id))
     }
 
     /// Expands `Parallel` into the rational `N / D` form.

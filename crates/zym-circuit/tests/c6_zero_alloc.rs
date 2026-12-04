@@ -7,7 +7,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use zym_circuit::{
-    DcSimdMode, InitialCondition, NonlinearNetlist, NonlinearTransientPlan, TransientConfig, GND,
+    InitialCondition, NonlinearNetlist, NonlinearTransientPlan, SimdMode, TransientConfig, GND,
 };
 
 struct CountingAllocator;
@@ -80,10 +80,10 @@ fn transient_hot_loop_allocates_nothing() {
     let n_steps = 60usize;
 
     for &(mode, cases) in &[
-        (DcSimdMode::Off, 1usize),
-        (DcSimdMode::Avx2, 4usize),
-        (DcSimdMode::Avx512, 8usize),
-        (DcSimdMode::Auto, 8usize),
+        (SimdMode::Off, 1usize),
+        (SimdMode::Avx2, 4usize),
+        (SimdMode::Avx512, 8usize),
+        (SimdMode::Auto, 8usize),
     ] {
         if !mode.is_available() {
             continue;

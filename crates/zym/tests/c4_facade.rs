@@ -1,7 +1,7 @@
 //! Batch C4 facade coverage: the compiled AC plan and exact adjoint
 //! sensitivities are reachable directly from the `zym` crate root.
 
-use zym::{AcPlanOptions, AcSimdMode, Netlist, SparseAcPlan, GND};
+use zym::{AcPlanOptions, Netlist, SimdMode, SparseAcPlan, GND};
 
 #[test]
 fn facade_exposes_adjoint_sweep() {
@@ -15,7 +15,7 @@ fn facade_exposes_adjoint_sweep() {
     let omegas = [1.0, 1e3, 1e6];
     let elements = [0usize, 1, 2];
     let sweep = plan
-        .sweep_with_sensitivities(&omegas, &elements)
+        .sweep_sensitivities(&omegas, &elements)
         .expect("adjoint sweep");
     assert_eq!(sweep.values.len(), omegas.len());
     assert_eq!(sweep.sens.len(), elements.len() * omegas.len());
@@ -37,14 +37,14 @@ fn facade_exposes_adjoint_sweep() {
     let mut im = vec![0.0; omegas.len()];
     let mut sre = vec![0.0; elements.len() * omegas.len()];
     let mut sim = vec![0.0; elements.len() * omegas.len()];
-    plan.sweep_with_sensitivities_into_mode(
+    plan.sweep_sensitivities_into_with_mode(
         &omegas,
         &elements,
         &mut re,
         &mut im,
         &mut sre,
         &mut sim,
-        AcSimdMode::Off,
+        SimdMode::Off,
     )
     .expect("scalar adjoint");
     assert!((re[1] - sweep.values[1][0]).abs() < 1e-13);

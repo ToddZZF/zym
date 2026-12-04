@@ -169,7 +169,7 @@ pub fn asymptotic_dominant(
         return Err(CircuitError::CapacityExceeded);
     }
     let input = if arena.meta(expr).feat_mask & zym_core::FeatFlags::HAS_PARALLEL != 0 {
-        zym_rules::expand_parallel_ref(arena, expr)
+        zym_rules::expand_parallel(arena, expr)
     } else {
         expr
     };
@@ -228,7 +228,7 @@ pub fn asymptotic_dominant(
     };
     let normal = zym_rules::rat_normal(arena, raw);
     let out = if fold_parallel_out {
-        zym_rules::fold_parallel_ref(arena, normal)
+        zym_rules::fold_parallel(arena, normal)
     } else {
         normal
     };

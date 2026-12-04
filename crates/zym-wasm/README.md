@@ -49,6 +49,27 @@ The gated symbols are not stubbed: they do not exist in the JS class or the
 `.d.ts` of a `circuit-lite` build. `diff` remains because it is implemented in
 `zym-rules`, not `zym-calculus`.
 
+## Rust ↔ Python ↔ JavaScript naming
+
+The Wasm classes keep their historical `Zym*` names (renaming them would break
+every existing JS caller). The canonical Rust names are available unchanged at
+the Rust layer, and Python exports non-breaking aliases:
+
+| concept | Rust (`zym`) | Python | Wasm / JS |
+|---|---|---|---|
+| compiled programme | `CompiledProgram` (`zym_jit::CompiledProgram`) | `CompiledProgram` | `ZymProgram` |
+| sparse AC plan | `SparseAcPlan` | `SparseAcPlan` | `ZymAcPlan` |
+| nonlinear DC plan | `NonlinearDcPlan` | `DcPlan` / `NonlinearDcPlan` | `ZymDcPlan` |
+| nonlinear transient plan | `NonlinearTransientPlan` | `TransientPlan` / `NonlinearTransientPlan` | `ZymTransientPlan` |
+| pinned sweep session | `RealSweepSession` / `ComplexSweepSession` / `ComplexSoaSweepSession` | `SweepSession` | `ZymSweepSession` |
+| assumption scope | `AssumptionGuard` / `Context::with_assumptions` | `Assuming` / `AssumptionGuard` | `assumePositive` / `assumeReal` / `clearAssumptions` |
+
+Within `ZymIntMatrix` the canonical JS exports are `camelCase`
+(`getText`, `detText`, `hnfParts`, `snfParts`, `lllParts`); the five historical
+`snake_case` exports remain as forwarding shims for one release. `ZymNetlist`
+also exposes `addCccs` / `addCcvs` alongside the Rust `add_cccs` / `add_ccvs`
+and Python methods.
+
 ## Build pipeline
 
 ```text
@@ -130,8 +151,10 @@ real rational sweeps on both artifacts.
 ZYM_PKG=crates/zym-wasm/pkg node crates/zym-wasm/tests/node_suite.mjs         # 163/163
 ZYM_PKG=crates/zym-wasm/pkg node crates/zym-wasm/tests/w1_optimizations.mjs   # 22/22
 ZYM_PKG=crates/zym-wasm/pkg node crates/zym-wasm/tests/w2_micro_jit.mjs       # 212/212
+ZYM_PKG=crates/zym-wasm/pkg node crates/zym-wasm/tests/n1_naming.mjs          # 12/12
 
 # circuit-lite builds
 ZYM_PKG=crates/zym-wasm/pkg-lite node crates/zym-wasm/tests/w3_circuit_lite.mjs
 ZYM_PKG=crates/zym-wasm/pkg-lite-simd node crates/zym-wasm/tests/w3_circuit_lite.mjs
+ZYM_PKG=crates/zym-wasm/pkg-lite node crates/zym-wasm/tests/n1_naming.mjs
 ```

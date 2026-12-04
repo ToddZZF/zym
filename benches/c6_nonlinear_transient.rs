@@ -7,13 +7,13 @@
 //! cargo bench --bench c6_nonlinear_transient
 //! RAYON_NUM_THREADS=1 cargo bench --bench c6_nonlinear_transient
 //! RAYON_NUM_THREADS=16 cargo bench --bench c6_nonlinear_transient
-//! ZYM_TRAN_SIMD=avx2 cargo bench --bench c6_nonlinear_transient
+//! ZYM_TRANSIENT_SIMD=avx2 cargo bench --bench c6_nonlinear_transient
 //! ```
 
 use std::time::Instant;
 
 use zym_circuit::{
-    DcSimdMode, InitialCondition, NonlinearNetlist, NonlinearTransientPlan, TransientConfig,
+    InitialCondition, NonlinearNetlist, NonlinearTransientPlan, SimdMode, TransientConfig,
     TransientMethod, GND,
 };
 
@@ -31,12 +31,12 @@ fn ms(seconds: f64) -> f64 {
     seconds * 1e3
 }
 
-fn mode_name(mode: DcSimdMode) -> &'static str {
+fn mode_name(mode: SimdMode) -> &'static str {
     match mode {
-        DcSimdMode::Off => "scalar",
-        DcSimdMode::Avx2 => "avx2",
-        DcSimdMode::Avx512 => "avx512",
-        DcSimdMode::Auto => "auto",
+        SimdMode::Off => "scalar",
+        SimdMode::Avx2 => "avx2",
+        SimdMode::Avx512 => "avx512",
+        SimdMode::Auto => "auto",
     }
 }
 
@@ -188,14 +188,14 @@ fn corners_pair(n: usize, a: (f64, f64), b: (f64, f64)) -> Vec<f64> {
 }
 
 fn report(
-    mode: DcSimdMode,
+    mode: SimdMode,
     elapsed: f64,
     steps: usize,
     n_corners: usize,
     stats: &zym_circuit::TransientBatchResult,
     base: &mut f64,
 ) {
-    if mode == DcSimdMode::Off {
+    if mode == SimdMode::Off {
         *base = elapsed;
     }
     println!(
@@ -211,10 +211,19 @@ fn report(
 }
 
 fn main() {
-    let threads = std::env::var("RAYON_NUM_THREADS").unwrap_or_else(|_| "default".into());
-    let tran_env = std::env::var("ZYM_TRAN_SIMD").unwrap_or_else(|_| "auto".into());
-    println!("== Batch C6 nonlinear transient (threads={threads}, ZYM_TRAN_SIMD={tran_env}) ==");
-    let modes = [DcSimdMode::Off, DcSimdMode::Avx2, DcSimdMode::Avx512];
+    let threads = std::env::var("RAYON_NUM_THREADS").unwrap_or_else(|_| "auto".into());
+    let tran_env = std::env::var("ZYM_TRANSIENT_SIMD")
+        .or_else(|_| std::env::var("ZYM_TRAN_SIMD"))
+        .unwrap_or_else(|_| "auto".into());
+    println!(
+        "== Batch C6 nonlinear transient (threads={threads}, ZYM_TRANSIENT_SIMD={tran_env}) =="
+    );
+    let modes = [
+        SimdMode::Off,
+        SimdMode::Avx2,
+        SimdMode::Avx512,
+        SimdMode::Auto,
+    ];
 
     // ------------------------------------------------------------------
     // 1. CMOS inverter x 256 PVT corners x 1,000 steps
@@ -381,7 +390,7 @@ fn main() {
                 &out_times,
                 &[probe],
                 &mut adaptive,
-                DcSimdMode::Auto,
+                SimdMode::Auto,
             )
             .expect("adaptive");
         let elapsed = best(3, || {
@@ -392,7 +401,7 @@ fn main() {
                 &out_times,
                 &[probe],
                 &mut adaptive,
-                DcSimdMode::Auto,
+                SimdMode::Auto,
             )
             .unwrap();
         });
@@ -407,7 +416,7 @@ fn main() {
             n_fine,
             &[probe],
             &mut fine,
-            DcSimdMode::Avx512,
+            SimdMode::Avx512,
         )
         .expect("fine");
         let mut worst = 0.0f64;

@@ -7,7 +7,7 @@
 use std::sync::Mutex;
 
 use zym_core::{Arena, ExprId, RegionKind, SymbolId};
-use zym_jit::{CompileOptions, CompiledExpr, FlatProgram, JitError, SkeletonCache};
+use zym_jit::{CompileOptions, CompiledProgram, FlatProgram, JitError, SkeletonCache};
 
 use crate::netlist::{Netlist, NodeId};
 use crate::semi_symbolic::{solve_semi_symbolic, SemiSymbolicTransfer};
@@ -72,7 +72,7 @@ pub fn compile_batch(
     vars: &[SymbolId],
     params: &[SymbolId],
     opts: CompileOptions,
-) -> (Vec<Result<CompiledExpr, JitError>>, BatchCompileStats) {
+) -> (Vec<Result<CompiledProgram, JitError>>, BatchCompileStats) {
     let var_exprs: Vec<ExprId> = vars
         .iter()
         .map(|&s| arena.intern_sym(RegionKind::Base, s))
@@ -112,7 +112,7 @@ pub fn compile_batch_parallel(
     vars: &[SymbolId],
     params: &[SymbolId],
     opts: CompileOptions,
-) -> (Vec<Result<CompiledExpr, JitError>>, BatchCompileStats) {
+) -> (Vec<Result<CompiledProgram, JitError>>, BatchCompileStats) {
     let var_exprs: Vec<ExprId> = vars
         .iter()
         .map(|&s| arena.intern_sym(RegionKind::Base, s))
@@ -138,15 +138,7 @@ pub fn compile_batch_parallel(
 
 #[cfg(not(target_arch = "wasm32"))]
 fn thread_count(work: usize) -> usize {
-    let configured = std::env::var("RAYON_NUM_THREADS")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or_else(|| {
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-        });
-    configured.clamp(1, work.max(1))
+    zym_core::configured_num_threads().clamp(1, work.max(1))
 }
 
 /// Splits every output plane into per-corner `n_freq` windows.

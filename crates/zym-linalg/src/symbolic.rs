@@ -41,6 +41,9 @@ pub struct GuardedSolveResult {
     pub non_degeneracy: Vec<ExprId>,
 }
 
+/// Alias matching the `zym::GuardedSolution` facade name.
+pub type GuardedSolution = GuardedSolveResult;
+
 /// Classification of one branch of a singular system.
 #[derive(Clone, Debug)]
 pub enum BranchOutcome {

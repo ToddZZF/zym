@@ -36,8 +36,8 @@ use zym_groebner::{
     MonomialOrder, Poly as GPoly, QField, SolveStatus,
 };
 use zym_jit::{
-    compile, compile_mna_transfer, eval_bode_sweep, CompileOptions, CompiledExpr, CompiledGpuEval,
-    Complex64, WgslProfile,
+    compile, compile_mna_transfer, eval_bode_sweep, CompileOptions, CompiledGpuEval,
+    CompiledProgram, Complex64, WgslProfile,
 };
 use zym_linalg::int_forms::{abs_det, hnf, lll, snf, IntMatrix};
 use zym_linalg::symbolic::{self, SymMatrix};
@@ -584,7 +584,7 @@ fn terms_count(arena: &Arena, expr: ExprId) -> usize {
 fn expr_fingerprint(arena: &Arena, expr: ExprId, names: &[&str], points: &[&[f64]]) -> String {
     let inputs: Vec<ExprId> = names.iter().map(|n| esym(arena, n)).collect();
     let mut out = [0.0f64; 1];
-    match CompiledExpr::compile(arena, &inputs, &[expr], CompileOptions::default()) {
+    match CompiledProgram::compile(arena, &inputs, &[expr], CompileOptions::default()) {
         Ok(prog) => {
             let mut s = String::new();
             for (i, p) in points.iter().enumerate() {
@@ -610,7 +610,7 @@ fn eval_outputs(
     point: &[f64],
 ) -> Option<Vec<f64>> {
     let inputs: Vec<ExprId> = names.iter().map(|n| esym(arena, n)).collect();
-    let prog = CompiledExpr::compile(arena, &inputs, outputs, CompileOptions::default()).ok()?;
+    let prog = CompiledProgram::compile(arena, &inputs, outputs, CompileOptions::default()).ok()?;
     let mut out = vec![0.0f64; outputs.len()];
     prog.eval_point(point, &mut out).ok()?;
     Some(out)
@@ -1381,7 +1381,7 @@ fn int_of(arena: &Arena, id: ExprId) -> Option<i64> {
 fn fingerprint_g(arena: &Arena, expr: ExprId, names: &[&str], points: &[&[f64]]) -> String {
     let inputs: Vec<ExprId> = names.iter().map(|n| esym(arena, n)).collect();
     let mut out = [0.0f64; 1];
-    match CompiledExpr::compile(arena, &inputs, &[expr], CompileOptions::default()) {
+    match CompiledProgram::compile(arena, &inputs, &[expr], CompileOptions::default()) {
         Ok(prog) => {
             let mut s = String::new();
             for (i, p) in points.iter().enumerate() {
@@ -3629,7 +3629,7 @@ fn main() {
             "{\"phase\":\"compile\",\"tier\":\"cpu\"}",
             20,
             || {
-                CompiledExpr::compile(&arena, &inputs, &[expr], CompileOptions::default())
+                CompiledProgram::compile(&arena, &inputs, &[expr], CompileOptions::default())
                     .expect("medium expression compiles")
             },
             |prog| {
@@ -3642,7 +3642,7 @@ fn main() {
             },
             "FlatProgram compile (post-order CSE + CPE + slot reuse)",
         );
-        let prog = CompiledExpr::compile(&arena, &inputs, &[expr], CompileOptions::default())
+        let prog = CompiledProgram::compile(&arena, &inputs, &[expr], CompileOptions::default())
             .expect("medium expression compiles");
         for n_pts in [1024usize, 65_536, 1_000_000] {
             let xs: Vec<f64> = (0..n_pts)
@@ -3745,7 +3745,7 @@ fn main() {
                 "CPE / slot-reuse A/B (instrs + slots)",
             );
         }
-        let prog = CompiledExpr::compile(&arena, &inputs, &[output], CompileOptions::default())
+        let prog = CompiledProgram::compile(&arena, &inputs, &[output], CompileOptions::default())
             .expect("large DAG compiles");
         let n_pts = 65_536usize;
         let mut data: Vec<Vec<f64>> = Vec::with_capacity(inputs.len());

@@ -36,6 +36,7 @@ pub use algebra::{
     CANCEL_MAX_OPS, CANCEL_MAX_TERMS, MAX_EXPAND_EXPONENT,
 };
 pub use api::{factor_list, poly_coeffs, roots_with_multiplicity, try_factor_list, xreplace};
+#[allow(deprecated)]
 pub use circuit::{
     expand_parallel, expand_parallel_cancel, expand_parallel_ref, fold_parallel, fold_parallel_ref,
     fold_parallel_with_config, parallel_equivalent, symbol_occurrences, ParallelConfig,

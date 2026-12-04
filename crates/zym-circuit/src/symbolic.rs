@@ -31,7 +31,7 @@ pub struct GuardedTransfer {
 /// A fused `[H, ∂H/∂p_0, ...]` programme and its symbolic guards.
 #[derive(Clone, Debug)]
 pub struct CompiledSensitivity {
-    pub program: zym_jit::CompiledExpr,
+    pub program: zym_jit::CompiledProgram,
     pub non_degeneracy: Vec<ExprId>,
     pub n_params: usize,
 }
@@ -184,7 +184,7 @@ pub fn compile_transfer_with_sensitivities(
     }
     let program = zym_jit::compile_multi(arena, &outputs, &[freq], params)?;
     Ok(CompiledSensitivity {
-        program: zym_jit::CompiledExpr::from_program(program),
+        program: zym_jit::CompiledProgram::from_program(program),
         non_degeneracy: transfer.non_degeneracy,
         n_params: params.len(),
     })

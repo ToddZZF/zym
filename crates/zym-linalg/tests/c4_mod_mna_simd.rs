@@ -4,7 +4,7 @@ use std::sync::Mutex;
 
 use zym_core::Arena;
 use zym_linalg::{
-    set_mod_mna_simd_mode, solve_transfer_function_with_report, MnaSystem, ModMnaSimdMode, SPoly,
+    set_mod_mna_simd_mode, solve_transfer_function_with_report, MnaSystem, SPoly, SimdMode,
 };
 use zym_poly::mpoly::MPoly;
 
@@ -44,7 +44,7 @@ fn ladder(n: usize, big: &zym_core::BigArena) -> MnaSystem {
 
 fn solve_pair(
     sys: &MnaSystem,
-    mode: Option<ModMnaSimdMode>,
+    mode: Option<SimdMode>,
     arena: &Arena,
 ) -> Result<(Vec<(u64, String)>, Vec<(u64, String)>), zym_linalg::MnaError> {
     set_mod_mna_simd_mode(mode);
@@ -63,12 +63,8 @@ fn modular_mna_matches_scalar_bit_for_bit() {
     let big = &arena.base_big;
     for n in [10usize, 50, 100] {
         let sys = ladder(n, big);
-        let reference = solve_pair(&sys, Some(ModMnaSimdMode::Off), &arena).expect("scalar");
-        for mode in [
-            ModMnaSimdMode::Avx2,
-            ModMnaSimdMode::Avx512,
-            ModMnaSimdMode::Auto,
-        ] {
+        let reference = solve_pair(&sys, Some(SimdMode::Off), &arena).expect("scalar");
+        for mode in [SimdMode::Avx2, SimdMode::Avx512, SimdMode::Auto] {
             let got = solve_pair(&sys, Some(mode), &arena)
                 .unwrap_or_else(|e| panic!("{n}-stage {mode:?}: {e:?}"));
             assert_eq!(got, reference, "{n}-stage {mode:?} differs from scalar");
@@ -89,8 +85,8 @@ fn modular_mna_adversarial_pivots_match_scalar() {
     ];
     for (case, y) in systems.into_iter().enumerate() {
         let sys = MnaSystem::from_entries(1, vec![(0, 0, y)], vec![SPoly::constant(1)], big);
-        let reference = solve_pair(&sys, Some(ModMnaSimdMode::Off), &arena).expect("scalar");
-        for mode in [ModMnaSimdMode::Avx2, ModMnaSimdMode::Avx512] {
+        let reference = solve_pair(&sys, Some(SimdMode::Off), &arena).expect("scalar");
+        for mode in [SimdMode::Avx2, SimdMode::Avx512] {
             let got = solve_pair(&sys, Some(mode), &arena)
                 .unwrap_or_else(|e| panic!("case {case} {mode:?}: {e:?}"));
             assert_eq!(got, reference, "case {case} {mode:?}");
@@ -109,8 +105,8 @@ fn modular_mna_preserves_additive_shift_recovery() {
         q = q.mul(&SPoly::s().sub(&SPoly::constant(a), big), big);
     }
     let sys = MnaSystem::from_entries(1, vec![(0, 0, q)], vec![SPoly::constant(1)], big);
-    let reference = solve_pair(&sys, Some(ModMnaSimdMode::Off), &arena).expect("scalar");
-    for mode in [ModMnaSimdMode::Avx2, ModMnaSimdMode::Avx512] {
+    let reference = solve_pair(&sys, Some(SimdMode::Off), &arena).expect("scalar");
+    for mode in [SimdMode::Avx2, SimdMode::Avx512] {
         let got = solve_pair(&sys, Some(mode), &arena)
             .unwrap_or_else(|e| panic!("{mode:?} failed: {e:?}"));
         assert_eq!(got, reference, "{mode:?} shift recovery differs");

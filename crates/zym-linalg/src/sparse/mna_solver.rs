@@ -504,7 +504,8 @@ fn solve_prime(
         .ok_or(PrimeFailure::Reduce)?;
 
     let mode = crate::sparse::mna_simd::mod_mna_simd_mode();
-    let use_simd = mode != crate::sparse::mna_simd::ModMnaSimdMode::Off && b >= mode.width();
+    let use_simd =
+        mode != zym_core::SimdMode::Off && b >= crate::sparse::mna_simd::mod_mna_width(mode);
     let entry_poly: Vec<u32> = if use_simd {
         let mut out = Vec::with_capacity(plan.input_map.len());
         for &(r, c, _) in &plan.input_map {

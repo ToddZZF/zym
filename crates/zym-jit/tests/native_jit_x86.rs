@@ -1058,7 +1058,7 @@ fn eval_batch_single_output_uses_native_kernel() {
         ],
     );
     let program = compile_multi(&arena, &[expr_src], &[xs], &[]).unwrap();
-    let expr = CompiledExpr::from_program(program);
+    let expr = CompiledProgram::from_program(program);
     if expr.program().prepare_native(false).is_none() {
         eprintln!("native tier disabled/unavailable; skipping");
         return;

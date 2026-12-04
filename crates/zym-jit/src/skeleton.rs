@@ -32,7 +32,7 @@ use zym_core::{Arena, ExprId, Op, RegionKind, SymbolId};
 
 use crate::ir::{coeff_to_f64, CompileOptions, Compiler, FlatProgram};
 use crate::norm::{const_info, mix, ordered_children};
-use crate::{CompiledExpr, JitError};
+use crate::{CompiledProgram, JitError};
 
 /// Denominator of the rational sentinel family used for patchable constants.
 /// Primes keep every sentinel in lowest terms and distinct in `f64`.
@@ -124,7 +124,7 @@ impl SkeletonCache {
         inputs: &[ExprId],
         outputs: &[ExprId],
         opts: CompileOptions,
-    ) -> Result<CompiledExpr, JitError> {
+    ) -> Result<CompiledProgram, JitError> {
         self.compile_roles(arena, inputs, &[], outputs, opts)
     }
 
@@ -138,7 +138,7 @@ impl SkeletonCache {
         params: &[ExprId],
         outputs: &[ExprId],
         opts: CompileOptions,
-    ) -> Result<CompiledExpr, JitError> {
+    ) -> Result<CompiledProgram, JitError> {
         self.compile_roles(arena, inputs, params, outputs, opts)
     }
 
@@ -149,13 +149,13 @@ impl SkeletonCache {
         params: &[ExprId],
         outputs: &[ExprId],
         opts: CompileOptions,
-    ) -> Result<CompiledExpr, JitError> {
+    ) -> Result<CompiledProgram, JitError> {
         if opts.fp30_prime.is_some() || outputs.is_empty() {
             self.fallbacks += 1;
             return if params.is_empty() {
-                CompiledExpr::compile(arena, inputs, outputs, opts)
+                CompiledProgram::compile(arena, inputs, outputs, opts)
             } else {
-                Ok(CompiledExpr::from_program_with_options(
+                Ok(CompiledProgram::from_program_with_options(
                     lower_multi(arena, inputs, params, outputs, opts)?,
                     opts,
                 ))
@@ -167,9 +167,9 @@ impl SkeletonCache {
         let Some(quick) = quick_plan(arena, &leaves, outputs) else {
             self.fallbacks += 1;
             return if params.is_empty() {
-                CompiledExpr::compile(arena, inputs, outputs, opts)
+                CompiledProgram::compile(arena, inputs, outputs, opts)
             } else {
-                Ok(CompiledExpr::from_program_with_options(
+                Ok(CompiledProgram::from_program_with_options(
                     lower_multi(arena, inputs, params, outputs, opts)?,
                     opts,
                 ))
@@ -191,7 +191,7 @@ impl SkeletonCache {
                 for (slot, value) in entry.patch_slots.iter().zip(quick.values.iter()) {
                     program.consts[*slot as usize] = *value;
                 }
-                return Ok(CompiledExpr::from_program_with_options(program, opts)
+                return Ok(CompiledProgram::from_program_with_options(program, opts)
                     .with_skeleton_key(Some(key_id(&key))));
             }
         }
@@ -199,9 +199,9 @@ impl SkeletonCache {
         let Some(plan) = build_plan(arena, &leaves, outputs) else {
             self.fallbacks += 1;
             return if params.is_empty() {
-                CompiledExpr::compile(arena, inputs, outputs, opts)
+                CompiledProgram::compile(arena, inputs, outputs, opts)
             } else {
-                Ok(CompiledExpr::from_program_with_options(
+                Ok(CompiledProgram::from_program_with_options(
                     lower_multi(arena, inputs, params, outputs, opts)?,
                     opts,
                 ))
@@ -216,9 +216,9 @@ impl SkeletonCache {
         {
             self.fallbacks += 1;
             return if params.is_empty() {
-                CompiledExpr::compile(arena, inputs, outputs, opts)
+                CompiledProgram::compile(arena, inputs, outputs, opts)
             } else {
-                Ok(CompiledExpr::from_program_with_options(
+                Ok(CompiledProgram::from_program_with_options(
                     lower_multi(arena, inputs, params, outputs, opts)?,
                     opts,
                 ))
@@ -237,9 +237,9 @@ impl SkeletonCache {
         let Some(patch_slots) = locate_sentinels(&flat, &plan.sentinels) else {
             self.fallbacks += 1;
             return if params.is_empty() {
-                CompiledExpr::compile(arena, inputs, outputs, opts)
+                CompiledProgram::compile(arena, inputs, outputs, opts)
             } else {
-                Ok(CompiledExpr::from_program_with_options(
+                Ok(CompiledProgram::from_program_with_options(
                     lower_multi(arena, inputs, params, outputs, opts)?,
                     opts,
                 ))
@@ -262,7 +262,7 @@ impl SkeletonCache {
                 patch_slots,
             },
         );
-        Ok(CompiledExpr::from_program_with_options(program, opts)
+        Ok(CompiledProgram::from_program_with_options(program, opts)
             .with_skeleton_key(Some(key_id(&key))))
     }
 }
@@ -850,7 +850,7 @@ impl GpuPipelineCache {
     pub fn prepare(
         &mut self,
         ctx: &zym_gpu::GpuContext,
-        expr: &CompiledExpr,
+        expr: &CompiledProgram,
         profile: crate::wgsl_codegen::WgslProfile,
     ) -> Result<crate::gpu_eval::CompiledGpuEval, JitError> {
         let Some(key) = expr.skeleton_key() else {

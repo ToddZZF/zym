@@ -30,14 +30,14 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use zym_core::{ExprId, SymbolId};
+use zym_core::{ExprId, SimdMode, SymbolId};
 use zym_jit::FlatProgram;
 use zym_linalg::{compile_with_ordering, markowitz_order, SparseLuPlan};
 
 use crate::ac_simd::AlignedBuf;
 use crate::dc_nonlinear::{
-    compile_linear_stamps, DcSimdMode, LinValue, LinearStamp, ReactiveStamps, RhsStamp, RhsValue,
-    ScaleKind,
+    compile_linear_stamps, dc_adaptive_kernel, LinValue, LinearStamp, ReactiveStamps, RhsStamp,
+    RhsValue, ScaleKind,
 };
 use crate::dc_simd::{self, CurrentStamp, JacStamp, RealKernel, RealSched};
 use crate::netlist::{Element, NodeId, GND};
@@ -693,12 +693,12 @@ impl StepBufs {
     }
 }
 
-struct Tw {
+struct TransientWorkerScratch {
     block: StepBufs,
     scalar: StepBufs,
 }
 
-impl Default for Tw {
+impl Default for TransientWorkerScratch {
     fn default() -> Self {
         Self {
             block: StepBufs::default(),
@@ -708,29 +708,21 @@ impl Default for Tw {
 }
 
 thread_local! {
-    static TRAN_WORKER: RefCell<Tw> = RefCell::new(Tw::default());
+    static TRAN_WORKER: RefCell<TransientWorkerScratch> = RefCell::new(TransientWorkerScratch::default());
 }
 
-fn with_worker<R>(f: impl FnOnce(&mut Tw) -> R) -> R {
+fn with_worker<R>(f: impl FnOnce(&mut TransientWorkerScratch) -> R) -> R {
     TRAN_WORKER.with(|cell| f(&mut cell.borrow_mut()))
 }
 
-/// Diagnostic backend override: `ZYM_TRAN_SIMD=off|avx2|avx512|auto`.
-fn transient_mode(mode: DcSimdMode) -> DcSimdMode {
-    if mode != DcSimdMode::Auto {
+/// Diagnostic backend override: `ZYM_TRANSIENT_SIMD` (legacy
+/// `ZYM_TRAN_SIMD`) with the shared `off|scalar|avx2|avx512|auto` grammar.
+fn transient_mode(mode: SimdMode) -> SimdMode {
+    if mode != SimdMode::Auto {
         return mode;
     }
-    static ENV: std::sync::OnceLock<Option<DcSimdMode>> = std::sync::OnceLock::new();
-    let parsed = *ENV.get_or_init(|| {
-        match std::env::var("ZYM_TRAN_SIMD").as_deref() {
-            Ok("off") | Ok("0") | Ok("scalar") => Some(DcSimdMode::Off),
-            Ok("avx2") => Some(DcSimdMode::Avx2),
-            Ok("avx512") | Ok("avx-512") => Some(DcSimdMode::Avx512),
-            // `auto` and anything unrecognised defer to the C5 auto policy.
-            _ => None,
-        }
-    });
-    parsed.unwrap_or(DcSimdMode::Auto)
+    static ENV: std::sync::OnceLock<SimdMode> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| SimdMode::from_env("ZYM_TRANSIENT_SIMD", Some("ZYM_TRAN_SIMD")))
 }
 
 // ----------------------------------------------------------------------
@@ -1968,7 +1960,7 @@ impl NonlinearTransientPlan {
         let cfg = &self.config;
         let stride = n_steps + 1;
         with_worker(|tw| {
-            let Tw { block, scalar } = tw;
+            let TransientWorkerScratch { block, scalar } = tw;
             self.ensure_bufs(w, block);
             self.fill_static(params, real, w, scales, cfg.gmin, block);
 
@@ -2158,7 +2150,7 @@ impl NonlinearTransientPlan {
         n_steps: usize,
         probe_unknowns: &[usize],
         out: &mut [f64],
-        mode: DcSimdMode,
+        mode: SimdMode,
     ) -> Result<TransientBatchResult, CircuitError> {
         let cfg = &self.config;
         if corners.len() < n_corners * self.n_params {
@@ -2216,7 +2208,7 @@ impl NonlinearTransientPlan {
         };
 
         let mode = transient_mode(mode);
-        let kernel = mode.kernel();
+        let kernel = dc_adaptive_kernel(mode, n_corners);
         let w = kernel.width();
         let h = t_stop / n_steps as f64;
         let n_blocks = n_corners.div_ceil(w);
@@ -2331,7 +2323,7 @@ impl NonlinearTransientPlan {
         t_stop: f64,
         n_steps: usize,
         probe_unknowns: &[usize],
-        mode: DcSimdMode,
+        mode: SimdMode,
     ) -> Result<(Vec<f64>, TransientBatchResult), CircuitError> {
         let mut out = vec![0.0f64; n_corners * probe_unknowns.len() * (n_steps + 1)];
         let stats = self.solve_fixed_step_into(
@@ -2702,7 +2694,7 @@ impl NonlinearTransientPlan {
         out_times: &[f64],
         probe_unknowns: &[usize],
         out: &mut [f64],
-        mode: DcSimdMode,
+        mode: SimdMode,
     ) -> Result<AdaptiveBatchResult, CircuitError> {
         let _ = mode;
         if corners.len() < n_corners * self.n_params {

@@ -51,7 +51,7 @@ fn div(arena: &Arena, a: ExprId, b: ExprId) -> ExprId {
 /// Numeric value of `expr` at `(x, y)`, compared with the original.
 fn value_at(arena: &Arena, xs: &[ExprId], expr: ExprId, point: &[f64]) -> f64 {
     let program =
-        zym_jit::CompiledExpr::compile(arena, xs, &[expr], zym_jit::CompileOptions::default())
+        zym_jit::CompiledProgram::compile(arena, xs, &[expr], zym_jit::CompileOptions::default())
             .expect("compile");
     let mut out = [0.0f64; 1];
     program.eval_point(point, &mut out).expect("eval");

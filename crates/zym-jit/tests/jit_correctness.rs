@@ -225,7 +225,7 @@ fn cse_and_liveness_slot_reuse() {
         program.ssa_count()
     );
 
-    let compiled = CompiledExpr::from_program(program);
+    let compiled = CompiledProgram::from_program(program);
     for &xv in &[-0.9, -0.2, 0.0, 0.35, 1.1] {
         let mut out = [0.0; 2];
         compiled.eval_point(&[xv], &mut out).unwrap();
@@ -291,8 +291,8 @@ fn cpe_reduces_instruction_count() {
         no_cpe.instrs.len()
     );
 
-    let p0 = CompiledExpr::from_program(no_cpe);
-    let p1 = CompiledExpr::from_program(with_cpe);
+    let p0 = CompiledProgram::from_program(no_cpe);
+    let p1 = CompiledProgram::from_program(with_cpe);
     let values = [0.4, -0.7, 1.1, 0.25, -1.3, 0.8, -0.45, 0.95];
     let mut out0 = [0.0; 4];
     let mut out1 = [0.0; 4];
@@ -877,7 +877,7 @@ fn compiled_expr_tier_selection_and_batch() {
     let x = sym(&arena, "x");
     let small = add(&arena, powi(&arena, x, 2), int(&arena, 1));
     let compiled =
-        CompiledExpr::compile(&arena, &[x], &[small], CompileOptions::default()).unwrap();
+        CompiledProgram::compile(&arena, &[x], &[small], CompileOptions::default()).unwrap();
     assert_eq!(compiled.tier_for(1), 0);
     assert_eq!(compiled.tier_for(16), 0);
     assert_eq!(compiled.tier_for(17), 1);
@@ -1280,7 +1280,7 @@ fn bode_sweep_matches_pointwise_scalar() {
 fn zero_input_constant_program_writes_all_batch_outputs() {
     let arena = Arena::new(8);
     let seven = arena.int(RegionKind::Base, 7);
-    let prog = CompiledExpr::compile(&arena, &[], &[seven], CompileOptions::default())
+    let prog = CompiledProgram::compile(&arena, &[], &[seven], CompileOptions::default())
         .expect("constant-only compile");
 
     // Tier 0 (scalar) for <= 16 points.

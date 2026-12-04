@@ -134,7 +134,7 @@ pub const GPU_EVAL_MIN_PTS: usize = 4096;
 /// GPU is the right engine can force it with [`EvalTier::Gpu`].
 pub const GPU_EVAL_MIN_PTS_MT: usize = 1 << 21;
 
-/// Explicit evaluation-tier selection for [`CompiledExpr::eval_batch_with_tier`].
+/// Explicit evaluation-tier selection for [`CompiledProgram::eval_batch_with_tier`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EvalTier {
     /// GPU when a prepared hardware evaluator exists and the batch is large
@@ -550,7 +550,7 @@ impl FlatProgram {
 
 /// A compiled expression DAG with automatic tier selection.
 #[derive(Clone, Debug)]
-pub struct CompiledExpr {
+pub struct CompiledProgram {
     program: FlatProgram,
     options: CompileOptions,
     /// Skeleton-cache identity when this expression came from a cache hit or
@@ -558,7 +558,11 @@ pub struct CompiledExpr {
     skeleton_key: Option<u64>,
 }
 
-impl CompiledExpr {
+/// Deprecated name for the compiled numeric programme.
+#[deprecated(note = "use CompiledProgram")]
+pub type CompiledExpr = CompiledProgram;
+
+impl CompiledProgram {
     pub fn compile(
         arena: &Arena,
         inputs: &[ExprId],

@@ -17,27 +17,25 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 #[cfg(target_arch = "x86_64")]
 use zym_core::Nmod;
+use zym_core::SimdMode;
 
 use crate::sparse::etree::SparseLuPlan;
 
 /// Diagnostic backend selection for the modular MNA replay.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ModMnaSimdMode {
-    #[default]
-    Auto,
-    Off,
-    Avx2,
-    Avx512,
-}
+///
+/// Deprecated alias for the shared [`zym_core::SimdMode`].
+#[deprecated(note = "use SimdMode")]
+pub type ModMnaSimdMode = SimdMode;
 
-impl ModMnaSimdMode {
-    /// Number of frequency points solved per SIMD block.
-    pub fn width(self) -> usize {
-        match self {
-            Self::Avx2 => 8,
-            Self::Avx512 => 16,
-            _ => 1,
-        }
+/// Number of frequency points solved per modular-MNA SIMD block.
+///
+/// The modular replay batches `8` points with AVX2 and `16` with AVX-512
+/// (different lane counts from the nonlinear DC/transient engines).
+pub fn mod_mna_width(mode: SimdMode) -> usize {
+    match mode {
+        SimdMode::Avx2 => 8,
+        SimdMode::Avx512 => 16,
+        _ => 1,
     }
 }
 
@@ -48,42 +46,37 @@ static MODE_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 /// `None` restores the environment-driven selection. This is intentionally a
 /// single atomic so tests can pin one backend at a time without touching the
 /// environment of other threads.
-pub fn set_mod_mna_simd_mode(mode: Option<ModMnaSimdMode>) {
+pub fn set_mod_mna_simd_mode(mode: Option<SimdMode>) {
     let value = match mode {
-        None | Some(ModMnaSimdMode::Auto) => 0,
-        Some(ModMnaSimdMode::Off) => 1,
-        Some(ModMnaSimdMode::Avx2) => 2,
-        Some(ModMnaSimdMode::Avx512) => 3,
+        None | Some(SimdMode::Auto) => 0,
+        Some(SimdMode::Off) => 1,
+        Some(SimdMode::Avx2) => 2,
+        Some(SimdMode::Avx512) => 3,
     };
     MODE_OVERRIDE.store(value, Ordering::Relaxed);
 }
 
-fn override_mode() -> Option<ModMnaSimdMode> {
+fn override_mode() -> Option<SimdMode> {
     match MODE_OVERRIDE.load(Ordering::Relaxed) {
-        1 => Some(ModMnaSimdMode::Off),
-        2 => Some(ModMnaSimdMode::Avx2),
-        3 => Some(ModMnaSimdMode::Avx512),
+        1 => Some(SimdMode::Off),
+        2 => Some(SimdMode::Avx2),
+        3 => Some(SimdMode::Avx512),
         _ => None,
     }
 }
 
-/// Resolves the runtime backend (`ZYM_MOD_MNA_SIMD=off|avx2|avx512|auto`).
-pub fn mod_mna_simd_mode() -> ModMnaSimdMode {
+/// Resolves the runtime backend (`ZYM_MNA_SIMD`, legacy `ZYM_MOD_MNA_SIMD`).
+pub fn mod_mna_simd_mode() -> SimdMode {
     if let Some(mode) = override_mode() {
         return mode;
     }
-    match std::env::var("ZYM_MOD_MNA_SIMD").as_deref() {
-        Ok("off") | Ok("0") => ModMnaSimdMode::Off,
-        Ok("avx2") => ModMnaSimdMode::Avx2,
-        Ok("avx512") | Ok("avx-512") => ModMnaSimdMode::Avx512,
-        _ => ModMnaSimdMode::Auto,
-    }
+    SimdMode::from_env("ZYM_MNA_SIMD", Some("ZYM_MOD_MNA_SIMD"))
 }
 
-fn resolve(mode: ModMnaSimdMode) -> Option<usize> {
+fn resolve(mode: SimdMode) -> Option<usize> {
     match mode {
-        ModMnaSimdMode::Off => None,
-        ModMnaSimdMode::Avx2 => {
+        SimdMode::Off => None,
+        SimdMode::Avx2 => {
             #[cfg(target_arch = "x86_64")]
             {
                 if std::arch::is_x86_feature_detected!("avx2") {
@@ -92,7 +85,7 @@ fn resolve(mode: ModMnaSimdMode) -> Option<usize> {
             }
             None
         }
-        ModMnaSimdMode::Avx512 => {
+        SimdMode::Avx512 => {
             #[cfg(target_arch = "x86_64")]
             {
                 if std::arch::is_x86_feature_detected!("avx512f") {
@@ -101,7 +94,7 @@ fn resolve(mode: ModMnaSimdMode) -> Option<usize> {
             }
             None
         }
-        ModMnaSimdMode::Auto => {
+        SimdMode::Auto => {
             #[cfg(target_arch = "x86_64")]
             {
                 if std::arch::is_x86_feature_detected!("avx512f") {
@@ -262,7 +255,7 @@ pub(crate) struct PointSolutions {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_points(
     plan: &SparseLuPlan,
-    mode: ModMnaSimdMode,
+    mode: SimdMode,
     y_dense: &[Vec<u64>],
     j_dense: &[Vec<u64>],
     entry_poly: &[u32],

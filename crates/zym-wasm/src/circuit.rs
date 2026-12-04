@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use wasm_bindgen::prelude::*;
 use zym_circuit::{
-    AcPlanOptions, DcSimdMode, DcSolveConfig, ElemValue, Netlist, NodeId, NonlinearDcPlan,
-    NonlinearNetlist, SparseAcPlan, SymbolicSolveOptions,
+    AcPlanOptions, DcSolveConfig, ElemValue, Netlist, NodeId, NonlinearDcPlan, NonlinearNetlist,
+    SimdMode, SparseAcPlan, SymbolicSolveOptions,
 };
 use zym_core::{ExprId, RegionKind, SymbolId};
 
@@ -169,6 +169,34 @@ impl ZymNetlist {
             NodeId(ctrl_n),
             val,
         ))
+    }
+
+    #[wasm_bindgen(js_name = addCcvs)]
+    pub fn add_ccvs(
+        &mut self,
+        out_p: u32,
+        out_n: u32,
+        sense_element: usize,
+        val: JsValue,
+    ) -> Result<usize> {
+        let val = self.ctx_value(&val, "CCVS transresistance")?;
+        self.net
+            .add_ccvs(NodeId(out_p), NodeId(out_n), sense_element, val)
+            .map_err(|e| invalid(e.to_string()))
+    }
+
+    #[wasm_bindgen(js_name = addCccs)]
+    pub fn add_cccs(
+        &mut self,
+        out_p: u32,
+        out_n: u32,
+        sense_element: usize,
+        val: JsValue,
+    ) -> Result<usize> {
+        let val = self.ctx_value(&val, "CCCS gain")?;
+        self.net
+            .add_cccs(NodeId(out_p), NodeId(out_n), sense_element, val)
+            .map_err(|e| invalid(e.to_string()))
     }
 
     #[wasm_bindgen(js_name = addOpamp)]
@@ -352,7 +380,7 @@ impl ZymAcPlan {
         let indices: Vec<usize> = elem_indices.to_vec().iter().map(|&v| v as usize).collect();
         let sweep = self
             .plan
-            .sweep_with_sensitivities(&omegas, &indices)
+            .sweep_sensitivities(&omegas, &indices)
             .map_err(|e| invalid(e.to_string()))?;
         let re: Vec<f64> = sweep.values.iter().map(|v| v[0]).collect();
         let im: Vec<f64> = sweep.values.iter().map(|v| v[1]).collect();
@@ -560,12 +588,12 @@ impl ZymContext {
 // Compiled nonlinear DC / PVT engine
 // ----------------------------------------------------------------------
 
-fn dc_mode(name: &str) -> Result<DcSimdMode> {
+fn dc_mode(name: &str) -> Result<SimdMode> {
     match name {
-        "auto" => Ok(DcSimdMode::Auto),
-        "off" | "scalar" => Ok(DcSimdMode::Off),
-        "avx2" => Ok(DcSimdMode::Avx2),
-        "avx512" | "avx-512" => Ok(DcSimdMode::Avx512),
+        "auto" => Ok(SimdMode::Auto),
+        "off" | "scalar" => Ok(SimdMode::Off),
+        "avx2" => Ok(SimdMode::Avx2),
+        "avx512" | "avx-512" => Ok(SimdMode::Avx512),
         other => Err(invalid(format!(
             "dc mode must be 'auto', 'off', 'avx2' or 'avx512', got {other}"
         ))),
@@ -1008,7 +1036,7 @@ impl ZymDcPlan {
         };
         let plan = self
             .plan
-            .linearize_to_ac(&dc_solution.to_vec(), &params.to_vec(), options)
+            .linearize_ac_plan(&dc_solution.to_vec(), &params.to_vec(), options)
             .map_err(|e| invalid(e.to_string()))?;
         Ok(ZymAcPlan { plan })
     }

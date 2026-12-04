@@ -348,18 +348,27 @@ impl WorkPool {
     }
 }
 
-fn pool_width() -> usize {
-    if let Ok(v) = std::env::var("RAYON_NUM_THREADS") {
-        if let Ok(n) = v.parse::<usize>() {
-            if n > 0 {
-                return n.min(MAX_WORKERS);
+/// Configured worker width (including the dispatching thread).
+///
+/// Parses `RAYON_NUM_THREADS` when it holds a positive integer, otherwise
+/// falls back to [`std::thread::available_parallelism`]. The value is clamped
+/// to the pool's fixed `1..=MAX_WORKERS` range and cached once, so callers can
+/// cheaply decide whether a hand-written parallel split is worth it.
+pub fn configured_num_threads() -> usize {
+    static WIDTH: OnceLock<usize> = OnceLock::new();
+    *WIDTH.get_or_init(|| {
+        if let Ok(v) = std::env::var("RAYON_NUM_THREADS") {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                if n > 0 {
+                    return n.min(MAX_WORKERS);
+                }
             }
         }
-    }
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .min(MAX_WORKERS)
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, MAX_WORKERS)
+    })
 }
 
 /// Configured pool width (including the dispatching thread), cached once.
@@ -367,14 +376,13 @@ fn pool_width() -> usize {
 /// Callers use this to decide whether a hand-written split is worth it: with
 /// fewer than three workers the extra sub-products are pure overhead.
 pub(crate) fn worker_count() -> usize {
-    static WIDTH: OnceLock<usize> = OnceLock::new();
-    *WIDTH.get_or_init(pool_width)
+    configured_num_threads()
 }
 
 fn global_pool() -> Option<Arc<WorkPool>> {
     static POOL: OnceLock<Option<Arc<WorkPool>>> = OnceLock::new();
     POOL.get_or_init(|| {
-        let total = pool_width();
+        let total = configured_num_threads();
         if total <= 1 {
             return None;
         }

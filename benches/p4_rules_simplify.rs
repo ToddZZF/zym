@@ -267,13 +267,17 @@ fn jacobian_bench(arena: &Arena) {
     let t0 = Instant::now();
     let mut instrs = 0usize;
     for _ in 0..20 {
-        let compiled =
-            zym_jit::CompiledExpr::compile(arena, &xs, &flat, zym_jit::CompileOptions::default())
-                .expect("compile jacobian");
+        let compiled = zym_jit::CompiledProgram::compile(
+            arena,
+            &xs,
+            &flat,
+            zym_jit::CompileOptions::default(),
+        )
+        .expect("compile jacobian");
         instrs = compiled.program().instrs.len();
     }
     report(
-        "jacobian -> CompiledExpr",
+        "jacobian -> CompiledProgram",
         20,
         t0.elapsed().as_secs_f64(),
         &format!("{instrs} instrs"),
@@ -384,7 +388,7 @@ fn fast_bench(arena: &Arena, x: ExprId, y: ExprId) {
 }
 
 fn skeleton_cache_bench(arena: &Arena) {
-    use zym_jit::{CompileOptions, CompiledExpr, SkeletonCache};
+    use zym_jit::{CompileOptions, CompiledProgram, SkeletonCache};
 
     println!("== zym-jit skeleton cache ==");
     let x = sym(arena, "x");
@@ -416,7 +420,7 @@ fn skeleton_cache_bench(arena: &Arena) {
     let mut instrs = 0usize;
     for (i, &e) in exprs.iter().enumerate() {
         let (x, y) = inputs[i];
-        let compiled = CompiledExpr::compile(arena, &[x, y], &[e], CompileOptions::default())
+        let compiled = CompiledProgram::compile(arena, &[x, y], &[e], CompileOptions::default())
             .expect("fresh skeleton compile");
         instrs = compiled.program().instrs.len();
     }

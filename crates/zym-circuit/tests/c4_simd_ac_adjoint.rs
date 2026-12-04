@@ -1,6 +1,6 @@
 //! Batch C4: lockstep SIMD complex AC parity and exact adjoint sensitivities.
 
-use zym_circuit::{AcPlanOptions, AcSimdMode, Netlist, NodeId, SparseAcPlan, GND};
+use zym_circuit::{AcPlanOptions, Netlist, NodeId, SimdMode, SparseAcPlan, GND};
 
 fn rc_ladder(stages: usize, r: f64, c: f64) -> (Netlist, NodeId) {
     let mut net = Netlist::new();
@@ -36,9 +36,7 @@ fn adjoint_matches_complex_step_rc() {
     assert_eq!(values.len(), n);
     let omegas = [1.0, 1e3, 1e6];
     let elements: Vec<usize> = (0..n).collect();
-    let sweep = plan
-        .sweep_with_sensitivities(&omegas, &elements)
-        .expect("sens");
+    let sweep = plan.sweep_sensitivities(&omegas, &elements).expect("sens");
     // Central finite differences catch sign/factor errors in the derivative
     // stamps; the direct-method solve below is the exact reference.
     for (fi, &omega) in omegas.iter().enumerate() {
@@ -81,7 +79,7 @@ fn simd_modes_match_scalar() {
     let omegas: Vec<f64> = (0..67)
         .map(|i| 10f64.powf(-1.0 + i as f64 / 10.0))
         .collect();
-    for mode in [AcSimdMode::Off, AcSimdMode::Avx2, AcSimdMode::Avx512] {
+    for mode in [SimdMode::Off, SimdMode::Avx2, SimdMode::Avx512] {
         if !mode.is_available() {
             continue;
         }
@@ -110,17 +108,17 @@ fn sensitivity_simd_modes_match_scalar() {
     let mut ref_im = vec![0.0; omegas.len()];
     let mut ref_sre = vec![0.0; elements.len() * omegas.len()];
     let mut ref_sim = vec![0.0; elements.len() * omegas.len()];
-    plan.sweep_with_sensitivities_into_mode(
+    plan.sweep_sensitivities_into_with_mode(
         &omegas,
         &elements,
         &mut ref_re,
         &mut ref_im,
         &mut ref_sre,
         &mut ref_sim,
-        AcSimdMode::Off,
+        SimdMode::Off,
     )
     .expect("scalar sens");
-    for mode in [AcSimdMode::Avx2, AcSimdMode::Avx512] {
+    for mode in [SimdMode::Avx2, SimdMode::Avx512] {
         if !mode.is_available() {
             continue;
         }
@@ -128,7 +126,7 @@ fn sensitivity_simd_modes_match_scalar() {
         let mut im = vec![0.0; omegas.len()];
         let mut sre = vec![0.0; elements.len() * omegas.len()];
         let mut sim = vec![0.0; elements.len() * omegas.len()];
-        plan.sweep_with_sensitivities_into_mode(
+        plan.sweep_sensitivities_into_with_mode(
             &omegas, &elements, &mut re, &mut im, &mut sre, &mut sim, mode,
         )
         .expect("simd sens");
@@ -243,7 +241,7 @@ fn simd_parity_across_topologies_and_lengths() {
                 .map(|i| 10f64.powf(-2.0 + 8.0 * i as f64 / n_freq.max(1) as f64))
                 .collect();
             let reference = plan.sweep(&omegas).expect("reference");
-            for mode in [AcSimdMode::Avx2, AcSimdMode::Avx512] {
+            for mode in [SimdMode::Avx2, SimdMode::Avx512] {
                 if !mode.is_available() {
                     continue;
                 }
@@ -280,7 +278,7 @@ fn extreme_scale_pivots_use_smith_fallback() {
     for value in &reference {
         assert!(value[0].is_finite() && value[1].is_finite());
     }
-    for mode in [AcSimdMode::Avx2, AcSimdMode::Avx512] {
+    for mode in [SimdMode::Avx2, SimdMode::Avx512] {
         if !mode.is_available() {
             continue;
         }
@@ -308,13 +306,13 @@ fn singular_frequency_reports_exact_lane() {
     for lane in 0..8usize {
         let mut omegas = vec![10.0; 16];
         omegas[lane] = 1.0;
-        for mode in [AcSimdMode::Avx2, AcSimdMode::Avx512] {
+        for mode in [SimdMode::Avx2, SimdMode::Avx512] {
             if !mode.is_available() {
                 continue;
             }
             let width = match mode {
-                AcSimdMode::Avx2 => 4,
-                AcSimdMode::Avx512 => 8,
+                SimdMode::Avx2 => 4,
+                SimdMode::Avx512 => 8,
                 _ => 1,
             };
             if lane >= width {
@@ -364,7 +362,7 @@ fn thousand_element_adjoint_all_types_complex_step() {
     let elements: Vec<usize> = (0..n).collect();
     let omegas = [1.0, 1e3, 1e6];
     let sweep = plan
-        .sweep_with_sensitivities(&omegas, &elements)
+        .sweep_sensitivities(&omegas, &elements)
         .expect("adjoint");
     for (fi, &omega) in omegas.iter().enumerate() {
         let s = [0.0, omega];
@@ -461,7 +459,7 @@ fn adjoint_matches_tier1_symbolic_derivatives() {
     let omegas = [1.0, 1e3, 1e6];
     let elements = [1usize, 2, 3, 4];
     let sweep = plan
-        .sweep_with_sensitivities(&omegas, &elements)
+        .sweep_sensitivities(&omegas, &elements)
         .expect("adjoint");
     for (fi, &omega) in omegas.iter().enumerate() {
         let mut outs = vec![[0.0, 0.0]; 5];
@@ -499,7 +497,7 @@ fn differential_output_adjoint_matches_direct() {
     let elements: Vec<usize> = (0..plan.value_count()).collect();
     let omegas = [10.0, 1e3, 1e6];
     let sweep = plan
-        .sweep_with_sensitivities(&omegas, &elements)
+        .sweep_sensitivities(&omegas, &elements)
         .expect("adjoint");
     for (fi, &omega) in omegas.iter().enumerate() {
         let direct = plan
@@ -532,7 +530,7 @@ fn tiny_pivots_use_smith_fallback() {
     for value in &reference {
         assert!(value[0].is_finite() && value[1].is_finite());
     }
-    for mode in [AcSimdMode::Avx2, AcSimdMode::Avx512] {
+    for mode in [SimdMode::Avx2, SimdMode::Avx512] {
         if !mode.is_available() {
             continue;
         }

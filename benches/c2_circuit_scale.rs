@@ -64,7 +64,7 @@ fn numeric_rc(stages: usize, r: f64, c: f64) -> (Netlist, NodeId) {
 }
 
 fn main() {
-    let threads = std::env::var("RAYON_NUM_THREADS").unwrap_or_else(|_| "default".into());
+    let threads = std::env::var("RAYON_NUM_THREADS").unwrap_or_else(|_| "auto".into());
     println!("== Batch C2 circuit scale (threads={threads}) ==");
 
     // ------------------------------------------------------------------

@@ -97,7 +97,10 @@ pub use expr::Expr;
 pub use matrix::{BranchConfig, BranchOutcome, GuardedSolution, IntMatrix, Matrix, SolveBranch};
 /// Direct sparse circuit engine (netlists, three solver tiers, batch primitives).
 pub use zym_circuit as circuit;
+/// Unified SIMD backend selection shared by the AC/DC/transient/MNA engines.
+pub use zym_circuit::SimdMode;
 /// Tier 3 compiled sparse AC plan and its exact adjoint sensitivity API.
+#[allow(deprecated)]
 pub use zym_circuit::{
     AcPlanOptions, AcSensitivitySweep, AcSimdMode, AcSweepError, ElemDerivStamp, Netlist, NodeId,
     SparseAcPlan, GND,
@@ -108,6 +111,7 @@ pub use zym_circuit::{
     NonlinearTransientPlan, TransientBatchResult, TransientConfig, TransientMethod, Waveform,
 };
 /// Compiled nonlinear DC / PVT Newton engine and DC -> AC linearization.
+#[allow(deprecated)]
 pub use zym_circuit::{
     DcAcCornersResult, DcBatchResult, DcSimdMode, DcSolveConfig, NonlinearAcTemplate,
     NonlinearCurrent, NonlinearDcPlan, NonlinearNetlist,
@@ -241,9 +245,10 @@ pub mod prelude {
     pub use crate::{
         abs, asin, atan, cos, cosh, cot, csc, exp, ln, log, pow, sec, sin, sinh, sqrt, tan, tanh,
     };
+    #[allow(deprecated)]
     pub use crate::{
         AcPlanOptions, AcSimdMode, Assumptions, BigInt, DisplayOrder, FormatConfig,
-        LatexParseConfig, LimitDir, MonomialOrder, ParseConfig, SparseAcPlan,
+        LatexParseConfig, LimitDir, MonomialOrder, ParseConfig, SimdMode, SparseAcPlan,
     };
 }
 

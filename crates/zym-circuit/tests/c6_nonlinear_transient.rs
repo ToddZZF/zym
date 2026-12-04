@@ -5,8 +5,8 @@
 //! RC-diode line, and symbolic waveform compilation.
 
 use zym_circuit::{
-    DcSimdMode, InitialCondition, NodeId, NonlinearNetlist, NonlinearTransientPlan,
-    TransientConfig, TransientMethod, Waveform, GND,
+    InitialCondition, NodeId, NonlinearNetlist, NonlinearTransientPlan, SimdMode, TransientConfig,
+    TransientMethod, Waveform, GND,
 };
 
 const VT: f64 = 0.025_852;
@@ -45,7 +45,7 @@ fn rc_probe(
             t_stop,
             n_steps,
             &[out.0 as usize - 1],
-            DcSimdMode::Off,
+            SimdMode::Off,
         )
         .expect("solve");
     assert_eq!(stats.failed, 0, "{stats:?}");
@@ -154,7 +154,7 @@ fn rlc_tank_matches_analytical() {
                 t_stop,
                 n_steps,
                 &[out.0 as usize - 1, branch],
-                DcSimdMode::Off,
+                SimdMode::Off,
             )
             .expect("solve");
         assert_eq!(stats.failed, 0, "{stats:?}");
@@ -225,7 +225,7 @@ fn adaptive_rc_step_matches_analytical() {
             t_stop,
             4000,
             &[out.0 as usize - 1],
-            DcSimdMode::Off,
+            SimdMode::Off,
         )
         .expect("fixed");
     let fine_steps = 4000;
@@ -280,7 +280,7 @@ fn diode_rectifier_fixed_modes_and_adaptive() {
         let (plan, out) = rectifier_plan(method);
         let probe = out.0 as usize - 1;
         let (values, stats) = plan
-            .solve_fixed_step(&[], 1, None, t_stop, n_steps, &[probe], DcSimdMode::Auto)
+            .solve_fixed_step(&[], 1, None, t_stop, n_steps, &[probe], SimdMode::Auto)
             .expect("rectifier");
         assert_eq!(stats.failed, 0, "{stats:?}");
         assert_eq!(stats.nan_count, 0, "{stats:?}");
@@ -319,7 +319,7 @@ fn diode_rectifier_fixed_modes_and_adaptive() {
             &out_times,
             &[probe],
             &mut adaptive,
-            DcSimdMode::Off,
+            SimdMode::Off,
         )
         .expect("adaptive rectifier");
     assert!(
@@ -332,7 +332,7 @@ fn diode_rectifier_fixed_modes_and_adaptive() {
     // error at the diode turn-on edge.
     let n_fine = 20_000usize;
     let (fine, fine_stats) = plan
-        .solve_fixed_step(&[], 1, None, t_stop, n_fine, &[probe], DcSimdMode::Off)
+        .solve_fixed_step(&[], 1, None, t_stop, n_fine, &[probe], SimdMode::Off)
         .expect("fine");
     assert_eq!(fine_stats.failed, 0, "{fine_stats:?}");
     let fine_times: Vec<f64> = (0..=n_steps)
@@ -365,18 +365,10 @@ fn rectifier_simd_parity_odd_batches() {
     }
     // No symbolic parameters: every corner is identical, so parity is exact.
     let baseline = plan
-        .solve_fixed_step(
-            &corners,
-            17,
-            None,
-            t_stop,
-            n_steps,
-            &[probe],
-            DcSimdMode::Off,
-        )
+        .solve_fixed_step(&corners, 17, None, t_stop, n_steps, &[probe], SimdMode::Off)
         .expect("scalar")
         .0;
-    for mode in [DcSimdMode::Avx2, DcSimdMode::Avx512, DcSimdMode::Auto] {
+    for mode in [SimdMode::Avx2, SimdMode::Avx512, SimdMode::Auto] {
         if !mode.is_available() {
             continue;
         }
@@ -443,7 +435,7 @@ fn cmos_inverter_transient_and_simd_parity() {
     let t_stop = 8e-9;
     let n_steps = 800usize;
     let (values, stats) = plan
-        .solve_fixed_step(&params, 1, None, t_stop, n_steps, &[probe], DcSimdMode::Off)
+        .solve_fixed_step(&params, 1, None, t_stop, n_steps, &[probe], SimdMode::Off)
         .expect("inverter");
     assert_eq!(stats.failed, 0, "{stats:?}");
     // Starts high, switches low after the input rises at 1 ns.
@@ -485,11 +477,11 @@ fn cmos_inverter_transient_and_simd_parity() {
             t_stop,
             n_steps,
             &[probe],
-            DcSimdMode::Off,
+            SimdMode::Off,
         )
         .expect("scalar")
         .0;
-    for mode in [DcSimdMode::Avx2, DcSimdMode::Avx512, DcSimdMode::Auto] {
+    for mode in [SimdMode::Avx2, SimdMode::Avx512, SimdMode::Auto] {
         if !mode.is_available() {
             continue;
         }
@@ -573,7 +565,7 @@ fn five_stage_ring_oscillator_oscillates() {
             t_stop,
             n_steps,
             &[probe],
-            DcSimdMode::Auto,
+            SimdMode::Auto,
         )
         .expect("ring");
     assert_eq!(stats.failed, 0, "{stats:?}");
@@ -603,7 +595,7 @@ fn five_stage_ring_oscillator_oscillates() {
             30e-9,
             3000,
             &[probe],
-            DcSimdMode::Auto,
+            SimdMode::Auto,
         )
         .expect("corner ring");
     assert_eq!(stats.failed, 0, "{stats:?}");
@@ -672,12 +664,12 @@ fn large_rc_diode_line_scalar_simd_parity() {
             t_stop,
             n_steps,
             &[probe],
-            DcSimdMode::Off,
+            SimdMode::Off,
         )
         .expect("scalar line");
     assert_eq!(stats.failed, 0, "{stats:?}");
     assert_eq!(stats.nan_count, 0, "{stats:?}");
-    for mode in [DcSimdMode::Avx2, DcSimdMode::Avx512, DcSimdMode::Auto] {
+    for mode in [SimdMode::Avx2, SimdMode::Avx512, SimdMode::Auto] {
         if !mode.is_available() {
             continue;
         }
@@ -752,7 +744,7 @@ fn symbolic_waveform_matches_analytical() {
             t_stop,
             n_steps,
             &[out.0 as usize - 1],
-            DcSimdMode::Off,
+            SimdMode::Off,
         )
         .expect("expr transient");
     assert_eq!(stats.failed, 0, "{stats:?}");
@@ -790,7 +782,7 @@ fn adaptive_multi_corner_matches_single_corner() {
             &out_times,
             &[probe],
             &mut out,
-            DcSimdMode::Auto,
+            SimdMode::Auto,
         )
         .expect("adaptive corners");
     assert_eq!(stats.corners, corners.len());
@@ -888,7 +880,7 @@ fn rlc_explicit_initial_voltage_matches_analytical() {
                 t_stop,
                 n_steps,
                 &[node.0 as usize - 1, branch],
-                DcSimdMode::Off,
+                SimdMode::Off,
             )
             .expect("solve");
         assert_eq!(stats.failed, 0, "{stats:?}");

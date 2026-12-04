@@ -62,7 +62,7 @@ fn has_parallel_node(arena: &Arena, root: ExprId) -> bool {
 
 fn eval_form(arena: &Arena, id: ExprId) -> ExprId {
     if arena.meta(id).feat_mask & zym_core::FeatFlags::HAS_PARALLEL != 0 {
-        zym_rules::expand_parallel_ref(arena, id)
+        zym_rules::expand_parallel(arena, id)
     } else {
         id
     }
