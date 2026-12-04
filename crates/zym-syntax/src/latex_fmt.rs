@@ -453,6 +453,22 @@ fn push_den_render(tasks: &mut Vec<Task>, item: &DenRender) {
     }
 }
 
+/// Renders one symbolic denominator item with an explicit base precedence.
+///
+/// Used when a rational coefficient denominator is merged in front of it:
+/// `base_prec = MUL` parenthesizes sums (`3 \left(x - 2\right)`) but keeps
+/// products bare (`3 x y`).
+fn push_den_item_at(tasks: &mut Vec<Task>, item: &DenItem, base_prec: u8) {
+    if item.exp == 1 {
+        tasks.push(child(item.base, base_prec, true));
+    } else {
+        tasks.push(child(item.base, ATOM, true));
+        tasks.push(Task::Lit("^{"));
+        tasks.push(Task::Owned(item.exp.to_string()));
+        tasks.push(Task::Lit("}"));
+    }
+}
+
 fn build_num_tasks(ctx: &Ctx<'_>, view: &view::MulView, in_frac: bool) -> Vec<Task> {
     let show_coeff = match &view.coeff {
         Some(parts) => parts.num != "1" || (view.num.is_empty() && view.den.is_empty()),
@@ -491,6 +507,38 @@ fn build_num_tasks(ctx: &Ctx<'_>, view: &view::MulView, in_frac: bool) -> Vec<Ta
 
 fn expand_mul(ctx: &Ctx<'_>, id: ExprId, stack: &mut Vec<Task>, _out: &mut String) {
     let view = view::mul_view(ctx.arena, id, ctx.cfg.order);
+    let coeff_den = view.coeff.as_ref().and_then(|parts| parts.den.clone());
+    if let (Some(coefficient_den), Some(first)) = (coeff_den.as_deref(), view.den.first()) {
+        // Merge a rational coefficient denominator into the primary fraction
+        // instead of chaining it after the symbolic denominators:
+        // `\frac{16}{3 (x - 2)}`, not `\frac{16}{x - 2} \frac{1}{3}`. Any
+        // further denominator factors stay chained so `1/(a*b)` and `1/a/b`
+        // keep distinct printed forms.
+        let mut num = build_num_tasks(ctx, &view, true);
+        if num.is_empty() {
+            num.push(Task::Lit("1"));
+        }
+        let mut tasks: Vec<Task> = Vec::with_capacity(num.len() + view.den.len() * 6 + 4);
+        tasks.push(Task::Lit("\\frac{"));
+        tasks.extend(num);
+        tasks.push(Task::Lit("}{"));
+        tasks.push(Task::Owned(coefficient_den.to_owned()));
+        if starts_with_digit(ctx, first.base) {
+            // `3 \cdot 2^{x}`, never `32^{x}`.
+            tasks.push(Task::Lit(" \\cdot "));
+        } else {
+            tasks.push(Task::Lit(" "));
+        }
+        push_den_item_at(&mut tasks, first, MUL);
+        tasks.push(Task::Lit("}"));
+        for item in &view.den[1..] {
+            tasks.push(Task::Lit(" \\frac{1}{"));
+            push_den_render(&mut tasks, &DenRender::Factor(*item));
+            tasks.push(Task::Lit("}"));
+        }
+        push_seq(stack, tasks);
+        return;
+    }
     let mut dens: Vec<DenRender> = Vec::with_capacity(view.den.len() + 1);
     for item in &view.den {
         dens.push(DenRender::Factor(*item));

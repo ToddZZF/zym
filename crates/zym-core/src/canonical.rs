@@ -1826,6 +1826,40 @@ impl Arena {
             }
         }
 
+        // The reciprocal of a product with an exact rational coefficient
+        // extracts that factor: `(c*r).^-1 -> (1/c) * r^-1`. This is the
+        // negative-power analogue of the distribution above for *symbolic*
+        // products, and it is what makes `16/(3*(x - 2))` and `apart`'s
+        // `(16/3)/(x - 2)` hash-cons to the same node. Only `-1` is
+        // distributed; expanding `(2*x)^10000` would blow up both the arena
+        // and the printed form. A symbolic product without a leading
+        // coefficient (`(x*y)^-1`) stays nested.
+        if self.node(base).op() == Op::Mul && self.node(base).flags & NodeFlags::HAS_COEFF != 0 {
+            if let Some(ec) = self.const_coeff(exp) {
+                if self.coeff_to_i64(self.kind_of(exp), ec) == Some(-1) {
+                    let children = self.children_of(base);
+                    if let Some(&first) = children.first() {
+                        if matches!(self.node(first).op(), Op::Int | Op::Rat) {
+                            if let Some(c) = self.coeff_of(first) {
+                                if !self.coeff_is_zero(kind, c) && !self.coeff_is_one(kind, c) {
+                                    if let Some(inv_c) = self.coeff_div(kind, Coeff8::ONE, c) {
+                                        let rest = match &children[1..] {
+                                            [only] => *only,
+                                            tail => self.mul(kind, tail),
+                                        };
+                                        let inv = self.intern_int(kind, inv_c);
+                                        let minus_one = self.intern_expr_int(kind, -1);
+                                        let recip = self.pow(kind, rest, minus_one);
+                                        return self.mul(kind, &[inv, recip]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         loop {
             let Some(ec) = self.const_coeff(exp) else {
                 break;
