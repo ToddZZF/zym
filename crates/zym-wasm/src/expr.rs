@@ -942,7 +942,7 @@ impl ZymExpr {
     /// Folds nested `parallel(a, b || c)` into one native `Parallel` node.
     #[wasm_bindgen(js_name = foldParallel)]
     pub fn fold_parallel(&self) -> Result<ZymExpr> {
-        self.rewrite_mut(zym_rules::fold_parallel)
+        self.rewrite_mut(|arena, id| zym_rules::fold_parallel(arena, id))
     }
 
     /// Expands `Parallel` into the rational `N / D` form.

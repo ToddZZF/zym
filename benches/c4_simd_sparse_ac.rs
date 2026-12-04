@@ -6,12 +6,12 @@
 //! ```bash
 //! cargo bench --bench c4_simd_sparse_ac
 //! RAYON_NUM_THREADS=1 cargo bench --bench c4_simd_sparse_ac
-//! ZYM_AC_SIMD=avx2 ZYM_MOD_MNA_SIMD=avx2 cargo bench --bench c4_simd_sparse_ac
+//! ZYM_AC_SIMD=avx2 ZYM_MNA_SIMD=avx2 cargo bench --bench c4_simd_sparse_ac
 //! ```
 
 use std::time::Instant;
 
-use zym_circuit::{AcPlanOptions, AcSimdMode, Netlist, NodeId, SparseAcPlan, GND};
+use zym_circuit::{AcPlanOptions, Netlist, NodeId, SimdMode, SparseAcPlan, GND};
 use zym_core::Arena;
 
 fn best<F: FnMut()>(iters: usize, mut f: F) -> f64 {
@@ -60,17 +60,17 @@ fn rational_rc_ladder(stages: usize) -> (Netlist, NodeId) {
     (net, prev)
 }
 
-fn mode_name(mode: AcSimdMode) -> &'static str {
+fn mode_name(mode: SimdMode) -> &'static str {
     match mode {
-        AcSimdMode::Off => "scalar",
-        AcSimdMode::Avx2 => "avx2",
-        AcSimdMode::Avx512 => "avx512",
-        AcSimdMode::Auto => "auto",
+        SimdMode::Off => "scalar",
+        SimdMode::Avx2 => "avx2",
+        SimdMode::Avx512 => "avx512",
+        SimdMode::Auto => "auto",
     }
 }
 
 fn main() {
-    let threads = std::env::var("RAYON_NUM_THREADS").unwrap_or_else(|_| "default".into());
+    let threads = std::env::var("RAYON_NUM_THREADS").unwrap_or_else(|_| "auto".into());
     println!("== Batch C4 SIMD sparse AC / adjoint / modular MNA (threads={threads}) ==");
 
     // ------------------------------------------------------------------
@@ -95,7 +95,7 @@ fn main() {
         .map(|i| 1.0 + i as f64 * (1.0e5 / n_freq_big as f64))
         .collect();
 
-    let modes = [AcSimdMode::Off, AcSimdMode::Avx2, AcSimdMode::Avx512];
+    let modes = [SimdMode::Off, SimdMode::Avx2, SimdMode::Avx512];
     let mut base_1k = 0.0;
     for mode in modes {
         if !mode.is_available() {
@@ -108,7 +108,7 @@ fn main() {
             plan.sweep_into_with_mode(&omegas_small, &mut re, &mut im, mode)
                 .unwrap();
         });
-        if mode == AcSimdMode::Off {
+        if mode == SimdMode::Off {
             base_1k = elapsed;
         }
         println!(
@@ -162,7 +162,7 @@ fn main() {
             plan.sweep_corners_into_with_mode(&corners, 100, &omegas, &mut re, &mut im, mode)
                 .unwrap();
         });
-        if mode == AcSimdMode::Off {
+        if mode == SimdMode::Off {
             base_corner = elapsed;
         }
         println!(
@@ -188,12 +188,12 @@ fn main() {
     let mut sre = vec![0.0; elements.len() * omegas_small.len()];
     let mut sim = vec![0.0; elements.len() * omegas_small.len()];
     let primal = best(3, || {
-        plan.sweep_into_with_mode(&omegas_small, &mut re, &mut im, AcSimdMode::Auto)
+        plan.sweep_into_with_mode(&omegas_small, &mut re, &mut im, SimdMode::Auto)
             .unwrap();
     });
     let one = [0usize];
     let adjoint_only = best(2, || {
-        plan.sweep_with_sensitivities_into(
+        plan.sweep_sensitivities_into(
             &omegas_small,
             &one,
             &mut re,
@@ -213,7 +213,7 @@ fn main() {
         let mut sr = vec![0.0; count * omegas_small.len()];
         let mut si = vec![0.0; count * omegas_small.len()];
         let elapsed = best(2, || {
-            plan.sweep_with_sensitivities_into(
+            plan.sweep_sensitivities_into(
                 &omegas_small,
                 &subset,
                 &mut re,
@@ -230,7 +230,7 @@ fn main() {
         );
     }
     let adjoint = best(2, || {
-        plan.sweep_with_sensitivities_into(
+        plan.sweep_sensitivities_into(
             &omegas_small,
             &elements,
             &mut re,

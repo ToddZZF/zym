@@ -23,6 +23,7 @@ pub mod node;
 pub mod parallel;
 pub mod primes;
 pub mod serial_par;
+pub mod simd;
 pub mod sort;
 pub mod stage;
 pub mod symbol;
@@ -52,7 +53,8 @@ pub use node::{
     ConstId, ExprId, ExtKind, ExtNode, FeatFlags, FunKind, LogicOp, Node8, NodeFlags, NodeMeta, Op,
     RelOp, SetOp, SpecialId, MAX_FLAT_ARITY, WIDE_ARITY,
 };
-pub use parallel::{for_each, map};
+pub use parallel::{configured_num_threads, for_each, map};
+pub use simd::SimdMode;
 pub use stage::{dump_stage_trace, timer, StageTimer};
 pub use symbol::{FunctionId, SymbolAttributes, SymbolData, SymbolId, SymbolTable};
 pub use visitor::{VisitError, MAX_EXPR_DEPTH};

@@ -16,7 +16,7 @@
 //! back to a cold scalar `gmin`/source-stepping continuation, so the fast
 //! lockstep block never pays for robustness.
 //!
-//! [`NonlinearDcPlan::linearize_to_ac`] evaluates the same fused Jacobian once
+//! [`NonlinearDcPlan::linearize_ac_plan`] evaluates the same fused Jacobian once
 //! at the converged operating point and stamps the exact small-signal
 //! conductances into a [`SparseAcPlan`]; [`NonlinearDcPlan::compile_ac_template`]
 //! compiles the AC ordering once so thousands of PVT corners share it.
@@ -24,7 +24,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use zym_core::{Arena, ExprId, FunKind, RegionKind, SymbolId};
+use zym_core::{Arena, ExprId, FunKind, RegionKind, SimdMode, SymbolId};
 use zym_jit::FlatProgram;
 use zym_linalg::{compile_with_ordering, markowitz_order, SparseLuPlan};
 
@@ -39,68 +39,67 @@ const NODE_SYM_PREFIX: &str = "__zym_dc_v";
 /// Name prefix of the interned symbol for device port `j`.
 const PORT_SYM_PREFIX: &str = "__zym_dc_port_";
 
-/// Diagnostic backend selection for the compiled DC engine.
-///
-/// `Auto` (the default) selects AVX-512 when available, then AVX2, and
-/// otherwise the portable scalar path. `ZYM_DC_SIMD=off|avx2|avx512|auto`
-/// overrides this for exact A/B measurements.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum DcSimdMode {
-    #[default]
-    Auto,
-    Off,
-    Avx2,
-    Avx512,
+/// Deprecated name for the unified [`SimdMode`] backend selection.
+#[deprecated(note = "use SimdMode")]
+pub type DcSimdMode = SimdMode;
+
+/// Cached `ZYM_DC_SIMD` override (read once per process).
+fn dc_env_mode() -> SimdMode {
+    static ENV: std::sync::OnceLock<SimdMode> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| SimdMode::from_env("ZYM_DC_SIMD", None))
 }
 
-impl DcSimdMode {
-    /// Parses the `ZYM_DC_SIMD` diagnostic override.
-    pub fn from_env() -> Self {
-        match std::env::var("ZYM_DC_SIMD").as_deref() {
-            Ok("off") | Ok("0") => Self::Off,
-            Ok("avx2") => Self::Avx2,
-            Ok("avx512") | Ok("avx-512") => Self::Avx512,
-            _ => Self::Auto,
+/// Applies the `ZYM_DC_SIMD` override to an automatic request.
+pub(crate) fn dc_requested_mode(mode: SimdMode) -> SimdMode {
+    if mode == SimdMode::Auto {
+        dc_env_mode()
+    } else {
+        mode
+    }
+}
+
+fn dc_kernel_for(requested: SimdMode) -> RealKernel {
+    let kernel = match requested {
+        SimdMode::Off => RealKernel::Scalar,
+        SimdMode::Auto => dc_simd::auto_kernel(),
+        SimdMode::Avx2 => RealKernel::Avx2,
+        SimdMode::Avx512 => RealKernel::Avx512,
+    };
+    if dc_simd::available(kernel) {
+        kernel
+    } else {
+        RealKernel::Scalar
+    }
+}
+
+/// Resolves the concrete DC/transient lockstep kernel.
+pub(crate) fn dc_kernel(mode: SimdMode) -> RealKernel {
+    dc_kernel_for(dc_requested_mode(mode))
+}
+
+/// Resolves the kernel for one batch dispatch, narrowing `Auto` on AVX-512
+/// when 8-lane blocks cannot fill the configured pool.
+///
+/// With 64 corners on a 16-thread host, `W = 8` produces only 8 blocks and
+/// leaves half the workers idle; `W = 4` produces 16 blocks and saturates the
+/// pool. The narrower width is only selected when it still yields at least one
+/// block per worker (`n_cases / 4 >= threads`), so tiny batches keep the serial
+/// 8-lane path instead of paying a pointless dispatch. Explicit
+/// caller/environment modes are never narrowed.
+pub(crate) fn dc_adaptive_kernel(mode: SimdMode, n_cases: usize) -> RealKernel {
+    let requested = dc_requested_mode(mode);
+    let kernel = dc_kernel_for(requested);
+    if requested == SimdMode::Auto
+        && kernel == RealKernel::Avx512
+        && n_cases >= 8
+        && dc_simd::available(RealKernel::Avx2)
+    {
+        let threads = zym_core::configured_num_threads();
+        if threads > 1 && n_cases / 8 < threads && n_cases / 4 >= threads {
+            return RealKernel::Avx2;
         }
     }
-
-    /// Whether the requested backend can execute on this CPU.
-    pub fn is_available(self) -> bool {
-        self.resolve().is_some()
-    }
-
-    /// Lanes solved in lockstep (`1`, `4` or `8`).
-    pub fn width(self) -> usize {
-        self.resolve().map(RealKernel::width).unwrap_or(1)
-    }
-
-    pub(crate) fn resolve(self) -> Option<RealKernel> {
-        // `ZYM_DC_SIMD` overrides the automatic choice (never an explicit
-        // caller mode). The parse is cached so the hot path pays one atomic.
-        let requested = if self == DcSimdMode::Auto {
-            static ENV: std::sync::OnceLock<DcSimdMode> = std::sync::OnceLock::new();
-            *ENV.get_or_init(DcSimdMode::from_env)
-        } else {
-            self
-        };
-        let kernel = match requested {
-            DcSimdMode::Off => RealKernel::Scalar,
-            DcSimdMode::Auto => dc_simd::auto_kernel(),
-            DcSimdMode::Avx2 => RealKernel::Avx2,
-            DcSimdMode::Avx512 => RealKernel::Avx512,
-        };
-        if dc_simd::available(kernel) {
-            Some(kernel)
-        } else if matches!(requested, DcSimdMode::Off | DcSimdMode::Auto) {
-            Some(RealKernel::Scalar)
-        } else {
-            None
-        }
-    }
-
-    pub(crate) fn kernel(self) -> RealKernel {
-        self.resolve().unwrap_or(RealKernel::Scalar)
-    }
+    kernel
 }
 
 /// SPICE-grade batch Newton controls.
@@ -1354,7 +1353,7 @@ impl NonlinearDcPlan {
         dc: &[f64],
         params: &[f64],
         n_cases: usize,
-        mode: DcSimdMode,
+        mode: SimdMode,
         out: &mut [f64],
     ) -> Result<(), CircuitError> {
         if dc.len() < n_cases * self.n
@@ -1366,7 +1365,7 @@ impl NonlinearDcPlan {
         if self.n_outs == 0 {
             return Ok(());
         }
-        let kernel = mode.kernel();
+        let kernel = dc_kernel(mode);
         let w = kernel.width();
         with_worker(|wk| {
             wk.ensure(
@@ -1805,7 +1804,7 @@ impl NonlinearDcPlan {
         &self,
         params: &[f64],
         config: &DcSolveConfig,
-        mode: DcSimdMode,
+        mode: SimdMode,
     ) -> Result<Vec<f64>, CircuitError> {
         let mut out = vec![0.0; self.n];
         self.solve_single_into(params, &mut out, config, mode)?;
@@ -1818,7 +1817,7 @@ impl NonlinearDcPlan {
         params: &[f64],
         out: &mut [f64],
         config: &DcSolveConfig,
-        mode: DcSimdMode,
+        mode: SimdMode,
     ) -> Result<DcBatchResult, CircuitError> {
         self.solve_batch_into(params, 1, out, config, mode)
     }
@@ -1832,9 +1831,9 @@ impl NonlinearDcPlan {
         n_cases: usize,
         out: &mut [f64],
         config: &DcSolveConfig,
-        mode: DcSimdMode,
+        mode: SimdMode,
     ) -> Result<DcBatchResult, CircuitError> {
-        self.solve_batch_into_with_initial(corners, n_cases, None, out, config, mode)
+        self.solve_batch_into_with_initial_impl(corners, n_cases, None, out, config, mode, true)
     }
 
     /// Batch solve with an optional common warm start (`unknowns` long).
@@ -1845,12 +1844,28 @@ impl NonlinearDcPlan {
         initial: Option<&[f64]>,
         out: &mut [f64],
         config: &DcSolveConfig,
-        mode: DcSimdMode,
+        mode: SimdMode,
+    ) -> Result<DcBatchResult, CircuitError> {
+        self.solve_batch_into_with_initial_impl(corners, n_cases, initial, out, config, mode, true)
+    }
+
+    /// [`solve_batch_into_with_initial`] with an explicit parallel-dispatch
+    /// switch (small PVT batches stay on the calling thread).
+    #[allow(clippy::too_many_arguments)]
+    fn solve_batch_into_with_initial_impl(
+        &self,
+        corners: &[f64],
+        n_cases: usize,
+        initial: Option<&[f64]>,
+        out: &mut [f64],
+        config: &DcSolveConfig,
+        mode: SimdMode,
+        allow_parallel: bool,
     ) -> Result<DcBatchResult, CircuitError> {
         let mut iterations = vec![0usize; n_cases];
         let mut residuals = vec![f64::INFINITY; n_cases];
         let mut converged = vec![false; n_cases];
-        let fallback_cases = self.solve_batch_into_status(
+        let fallback_cases = self.solve_batch_into_with_status_impl(
             corners,
             n_cases,
             initial,
@@ -1860,13 +1875,14 @@ impl NonlinearDcPlan {
             &mut converged,
             config,
             mode,
+            allow_parallel,
         )?;
         let mut result = DcBatchResult {
             cases: n_cases,
             converged: 0,
             failed: 0,
             fallback_cases,
-            blocks: n_cases.div_ceil(mode.width()),
+            blocks: n_cases.div_ceil(dc_adaptive_kernel(mode, n_cases).width()),
             iterations,
             residuals,
             converged_mask: converged,
@@ -1883,7 +1899,7 @@ impl NonlinearDcPlan {
     /// This is the hot entry point used to prove that the Newton loop itself
     /// performs no heap allocation.
     #[allow(clippy::too_many_arguments)]
-    pub fn solve_batch_into_status(
+    pub fn solve_batch_into_with_status(
         &self,
         corners: &[f64],
         n_cases: usize,
@@ -1893,7 +1909,26 @@ impl NonlinearDcPlan {
         residuals: &mut [f64],
         converged: &mut [bool],
         config: &DcSolveConfig,
-        mode: DcSimdMode,
+        mode: SimdMode,
+    ) -> Result<usize, CircuitError> {
+        self.solve_batch_into_with_status_impl(
+            corners, n_cases, initial, out, iterations, residuals, converged, config, mode, true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn solve_batch_into_with_status_impl(
+        &self,
+        corners: &[f64],
+        n_cases: usize,
+        initial: Option<&[f64]>,
+        out: &mut [f64],
+        iterations: &mut [usize],
+        residuals: &mut [f64],
+        converged: &mut [bool],
+        config: &DcSolveConfig,
+        mode: SimdMode,
+        allow_parallel: bool,
     ) -> Result<usize, CircuitError> {
         if corners.len() != n_cases * self.n_params {
             return Err(CircuitError::Shape(format!(
@@ -1913,7 +1948,7 @@ impl NonlinearDcPlan {
                 return Err(CircuitError::Shape("DC initial guess is too short".into()));
             }
         }
-        let kernel = mode.kernel();
+        let kernel = dc_adaptive_kernel(mode, n_cases);
         let w = kernel.width();
         let n_blocks = n_cases.div_ceil(w);
         iterations[..n_cases].fill(0);
@@ -1931,7 +1966,7 @@ impl NonlinearDcPlan {
             expanded
         });
 
-        if n_blocks == 1 || cfg!(target_arch = "wasm32") {
+        if !allow_parallel || n_blocks == 1 || cfg!(target_arch = "wasm32") {
             for block in 0..n_blocks {
                 let case0 = block * w;
                 let real = (n_cases - case0).min(w);
@@ -1997,13 +2032,33 @@ impl NonlinearDcPlan {
         Ok(fallback_cases)
     }
 
+    /// Deprecated name for [`NonlinearDcPlan::solve_batch_into_with_status`].
+    #[allow(clippy::too_many_arguments)]
+    #[deprecated(note = "use solve_batch_into_with_status")]
+    pub fn solve_batch_into_status(
+        &self,
+        corners: &[f64],
+        n_cases: usize,
+        initial: Option<&[f64]>,
+        out: &mut [f64],
+        iterations: &mut [usize],
+        residuals: &mut [f64],
+        converged: &mut [bool],
+        config: &DcSolveConfig,
+        mode: SimdMode,
+    ) -> Result<usize, CircuitError> {
+        self.solve_batch_into_with_status(
+            corners, n_cases, initial, out, iterations, residuals, converged, config, mode,
+        )
+    }
+
     /// Allocating batch solve.
     pub fn solve_batch(
         &self,
         corners: &[f64],
         n_cases: usize,
         config: &DcSolveConfig,
-        mode: DcSimdMode,
+        mode: SimdMode,
     ) -> Result<(Vec<f64>, DcBatchResult), CircuitError> {
         let mut out = vec![0.0; n_cases * self.n];
         let result = self.solve_batch_into(corners, n_cases, &mut out, config, mode)?;
@@ -2023,7 +2078,7 @@ impl NonlinearDcPlan {
         base_params: &[f64],
         out: &mut [f64],
         config: &DcSolveConfig,
-        mode: DcSimdMode,
+        mode: SimdMode,
     ) -> Result<DcBatchResult, CircuitError> {
         if param_index >= self.n_params {
             return Err(CircuitError::Shape(format!(
@@ -2049,7 +2104,7 @@ impl NonlinearDcPlan {
             corners[case * self.n_params..(case + 1) * self.n_params].copy_from_slice(base_params);
             corners[case * self.n_params + param_index] = value;
         }
-        let kernel = mode.kernel();
+        let kernel = dc_kernel(mode);
         let w = kernel.width();
         let n_blocks = n_cases.div_ceil(w);
         let mut iterations = vec![0usize; n_cases];
@@ -2258,14 +2313,14 @@ impl NonlinearDcPlan {
     }
 
     /// Builds a fully linearized [`SparseAcPlan`] at one operating point.
-    pub fn linearize_to_ac(
+    pub fn linearize_ac_plan(
         &self,
         dc_solution: &[f64],
         params: &[f64],
         options: AcPlanOptions,
     ) -> Result<SparseAcPlan, CircuitError> {
         let mut outs = vec![0.0f64; self.n_outs];
-        self.eval_outputs_into(dc_solution, params, 1, DcSimdMode::Auto, &mut outs)?;
+        self.eval_outputs_into(dc_solution, params, 1, SimdMode::Auto, &mut outs)?;
         let mut ac_net = self.net.clone();
         // Bake the numeric linear element values at this corner so the
         // returned plan is directly solvable with `solve_omega` (the template
@@ -2298,6 +2353,17 @@ impl NonlinearDcPlan {
         SparseAcPlan::compile(&ac_net, options).map_err(CircuitError::from)
     }
 
+    /// Deprecated name for [`NonlinearDcPlan::linearize_ac_plan`].
+    #[deprecated(note = "use linearize_ac_plan")]
+    pub fn linearize_to_ac(
+        &self,
+        dc_solution: &[f64],
+        params: &[f64],
+        options: AcPlanOptions,
+    ) -> Result<SparseAcPlan, CircuitError> {
+        self.linearize_ac_plan(dc_solution, params, options)
+    }
+
     /// End-to-end PVT pipeline: batch nonlinear DC solve, one exact
     /// linearization per corner into a shared [`SparseAcPlan`], then one
     /// lockstep AC corner sweep.
@@ -2309,14 +2375,26 @@ impl NonlinearDcPlan {
         omegas: &[f64],
         options: AcPlanOptions,
         config: &DcSolveConfig,
-        mode: DcSimdMode,
+        mode: SimdMode,
     ) -> Result<DcAcCornersResult, CircuitError> {
+        let n_freq = omegas.len();
+        // Below 65,536 Bode points on a small circuit, the whole pipeline is
+        // faster on one thread: waking workers costs more than the DC solve,
+        // linearization and corner sweep combined.
+        let small_batch = n_corners.saturating_mul(n_freq) <= 65_536 && self.n <= 64;
         let mut dc_solutions = vec![0.0f64; n_corners * self.n];
-        let dc = self.solve_batch_into(corners, n_corners, &mut dc_solutions, config, mode)?;
+        let dc = self.solve_batch_into_with_initial_impl(
+            corners,
+            n_corners,
+            None,
+            &mut dc_solutions,
+            config,
+            mode,
+            !small_batch,
+        )?;
         let template = self.compile_ac_template(options)?;
         let mut values = vec![0.0f64; n_corners * template.value_count()];
         template.linearize_values_batch(&dc_solutions, corners, n_corners, mode, &mut values)?;
-        let n_freq = omegas.len();
         let mut ac_re = vec![0.0f64; n_corners * n_freq];
         let mut ac_im = vec![0.0f64; n_corners * n_freq];
         template
@@ -2341,12 +2419,7 @@ fn chunk_count(n_blocks: usize) -> usize {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let width = std::env::var("RAYON_NUM_THREADS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&n| n > 0)
-            .or_else(|| std::thread::available_parallelism().ok().map(|n| n.get()))
-            .unwrap_or(1);
+        let width = zym_core::configured_num_threads();
         // Warm starting only pays off with several blocks per chunk; keep at
         // least eight blocks of sequential march in every parallel chunk.
         let useful = (n_blocks / 8).max(1);
@@ -2416,7 +2489,7 @@ impl NonlinearAcTemplate {
         &self,
         dc_solution: &[f64],
         params: &[f64],
-        mode: DcSimdMode,
+        mode: SimdMode,
         out: &mut [f64],
     ) -> Result<(), CircuitError> {
         if out.len() < self.value_count() {
@@ -2445,7 +2518,7 @@ impl NonlinearAcTemplate {
         dc_solutions: &[f64],
         corner_params: &[f64],
         n_corners: usize,
-        mode: DcSimdMode,
+        mode: SimdMode,
         out: &mut [f64],
     ) -> Result<(), CircuitError> {
         let n_values = self.value_count();
@@ -2886,7 +2959,7 @@ mod tests {
         let x0 = [1.8, 0.9, 0.9, 0.0, 0.0];
         assert_eq!(n, x0.len());
         let mut base = vec![0.0; plan.n_outs];
-        plan.eval_outputs_into(&x0, &[0.9], 1, DcSimdMode::Off, &mut base)
+        plan.eval_outputs_into(&x0, &[0.9], 1, SimdMode::Off, &mut base)
             .unwrap();
 
         // Reconstruct each device's current/derivative output layout.
@@ -2909,9 +2982,9 @@ mod tests {
                 minus[node] -= h;
                 let mut ip = vec![0.0; plan.n_outs];
                 let mut im = vec![0.0; plan.n_outs];
-                plan.eval_outputs_into(&plus, &[0.9], 1, DcSimdMode::Off, &mut ip)
+                plan.eval_outputs_into(&plus, &[0.9], 1, SimdMode::Off, &mut ip)
                     .unwrap();
-                plan.eval_outputs_into(&minus, &[0.9], 1, DcSimdMode::Off, &mut im)
+                plan.eval_outputs_into(&minus, &[0.9], 1, SimdMode::Off, &mut im)
                     .unwrap();
                 let fd = (ip[current as usize] - im[current as usize]) / (2.0 * h);
                 // Chain rule from per-port partials to the node columns.

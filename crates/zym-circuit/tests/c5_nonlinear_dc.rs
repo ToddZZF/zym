@@ -1,7 +1,7 @@
 //! Batch C5: compiled nonlinear DC / PVT Newton and DC -> AC linearization.
 
 use zym_circuit::{
-    AcPlanOptions, DcSimdMode, DcSolveConfig, Netlist, NodeId, NonlinearDcPlan, NonlinearNetlist,
+    AcPlanOptions, DcSolveConfig, Netlist, NodeId, NonlinearDcPlan, NonlinearNetlist, SimdMode,
     SparseAcPlan, GND,
 };
 
@@ -35,9 +35,7 @@ fn diode_resistor_kcl_forward_and_reverse() {
         let (net, a) = diode_circuit(vdd, 1000.0);
         let plan = NonlinearDcPlan::compile(&net).expect("plan");
         let cfg = DcSolveConfig::default();
-        let sol = plan
-            .solve_single(&[], &cfg, DcSimdMode::Auto)
-            .expect("solve");
+        let sol = plan.solve_single(&[], &cfg, SimdMode::Auto).expect("solve");
         let va = sol[a.0 as usize - 1];
         let kcl = (vdd - va) / 1000.0 - shockley(va);
         assert!(
@@ -52,10 +50,8 @@ fn diode_simd_modes_match() {
     let (net, _) = diode_circuit(5.0, 1000.0);
     let plan = NonlinearDcPlan::compile(&net).expect("plan");
     let cfg = DcSolveConfig::default();
-    let scalar = plan
-        .solve_single(&[], &cfg, DcSimdMode::Off)
-        .expect("scalar");
-    for mode in [DcSimdMode::Avx2, DcSimdMode::Avx512, DcSimdMode::Auto] {
+    let scalar = plan.solve_single(&[], &cfg, SimdMode::Off).expect("scalar");
+    for mode in [SimdMode::Avx2, SimdMode::Avx512, SimdMode::Auto] {
         let value = plan.solve_single(&[], &cfg, mode).expect("simd");
         for (a, b) in scalar.iter().zip(value.iter()) {
             assert!((a - b).abs() < 1e-11, "{mode:?}: {a} vs {b}");
@@ -90,12 +86,12 @@ fn cmos_inverter_transfer_curve() {
     let cfg = DcSolveConfig::default();
     let mut sol = vec![0.0f64; n * plan.unknowns()];
     let result = plan
-        .solve_dc_sweep_into(0, &sweep, &[0.0], &mut sol, &cfg, DcSimdMode::Auto)
+        .solve_dc_sweep_into(0, &sweep, &[0.0], &mut sol, &cfg, SimdMode::Auto)
         .expect("sweep");
     assert_eq!(result.failed, 0, "{result:?}");
     // Lockstep paths keep every point under 10 iterations; the scalar A/B
     // baseline restarts cold at each parallel chunk boundary.
-    let max_iters = if DcSimdMode::Auto.width() > 1 { 10 } else { 13 };
+    let max_iters = if SimdMode::Auto.width() > 1 { 10 } else { 13 };
     assert!(
         result.iterations.iter().all(|&it| it < max_iters),
         "iterations: {:?} residual {} fallbacks {}",
@@ -162,13 +158,11 @@ fn bjt_ce_linearized_gain_matches_dc_perturbation() {
         ..DcSolveConfig::default()
     };
     let vb = 0.65;
-    let dc = plan
-        .solve_single(&[vb], &cfg, DcSimdMode::Auto)
-        .expect("dc");
+    let dc = plan.solve_single(&[vb], &cfg, SimdMode::Auto).expect("dc");
     let out_idx = out.0 as usize - 1;
     let delta = 1e-4;
     let sample = |shift: f64| {
-        plan.solve_single(&[vb + shift], &cfg, DcSimdMode::Auto)
+        plan.solve_single(&[vb + shift], &cfg, SimdMode::Auto)
             .expect("perturbed dc")[out_idx]
     };
     // Five-point central difference (O(h^4)) so the reference is far more
@@ -179,7 +173,7 @@ fn bjt_ce_linearized_gain_matches_dc_perturbation() {
 
     let mut options = AcPlanOptions::new(out, GND);
     options.excitation = Some(source);
-    let ac = plan.linearize_to_ac(&dc, &[vb], options).expect("ac");
+    let ac = plan.linearize_ac_plan(&dc, &[vb], options).expect("ac");
     let gain = ac.solve_omega(1e-3).expect("gain");
     assert!(
         (gain[0] - fd_gain).abs() < 1e-8,
@@ -223,13 +217,11 @@ fn mosfet_cs_linearized_gain_matches_dc_perturbation() {
         ..DcSolveConfig::default()
     };
     let vb = 0.9;
-    let dc = plan
-        .solve_single(&[vb], &cfg, DcSimdMode::Auto)
-        .expect("dc");
+    let dc = plan.solve_single(&[vb], &cfg, SimdMode::Auto).expect("dc");
     let out_idx = out.0 as usize - 1;
     let delta = 1e-4;
     let sample = |shift: f64| {
-        plan.solve_single(&[vb + shift], &cfg, DcSimdMode::Auto)
+        plan.solve_single(&[vb + shift], &cfg, SimdMode::Auto)
             .expect("perturbed dc")[out_idx]
     };
     let fd_gain = (sample(-2.0 * delta) - 8.0 * sample(-delta) + 8.0 * sample(delta)
@@ -237,7 +229,7 @@ fn mosfet_cs_linearized_gain_matches_dc_perturbation() {
         / (12.0 * delta);
     let mut options = AcPlanOptions::new(out, GND);
     options.excitation = Some(source);
-    let ac = plan.linearize_to_ac(&dc, &[vb], options).expect("ac");
+    let ac = plan.linearize_ac_plan(&dc, &[vb], options).expect("ac");
     // omega -> 0: capacitors open, gain is the DC small-signal gain.
     let gain = ac.solve_omega(1e-6).expect("gain");
     assert!(
@@ -299,10 +291,10 @@ fn simd_modes_match_scalar_odd_batches() {
         let corners = parity_corners(n_cases, true);
         let mut reference = vec![0.0f64; n_cases * n_unknowns];
         let ref_result = plan
-            .solve_batch_into(&corners, n_cases, &mut reference, &cfg, DcSimdMode::Off)
+            .solve_batch_into(&corners, n_cases, &mut reference, &cfg, SimdMode::Off)
             .expect("scalar");
         assert_eq!(ref_result.failed, 0, "scalar n={n_cases}: {ref_result:?}");
-        for mode in [DcSimdMode::Avx2, DcSimdMode::Avx512, DcSimdMode::Auto] {
+        for mode in [SimdMode::Avx2, SimdMode::Avx512, SimdMode::Auto] {
             if !mode.is_available() {
                 continue;
             }
@@ -339,7 +331,7 @@ fn stiff_corner_continuation_does_not_fail_fast_path() {
     corners[0..4].copy_from_slice(&[10.0, 1.0, 1e-8, 0.7 * VT]);
     let mut out = vec![0.0f64; n_cases * plan.unknowns()];
     let result = plan
-        .solve_batch_into(&corners, n_cases, &mut out, &cfg, DcSimdMode::Auto)
+        .solve_batch_into(&corners, n_cases, &mut out, &cfg, SimdMode::Auto)
         .expect("solve");
     assert_eq!(result.failed, 0, "{result:?}");
     assert!(
@@ -389,14 +381,7 @@ fn dc_then_ac_corners_matches_manual_linearization_and_adjoint() {
     options.excitation = Some(source);
     let cfg = DcSolveConfig::default();
     let result = plan
-        .dc_then_ac_corners(
-            &corners,
-            n_corners,
-            &omegas,
-            options,
-            &cfg,
-            DcSimdMode::Auto,
-        )
+        .dc_then_ac_corners(&corners, n_corners, &omegas, options, &cfg, SimdMode::Auto)
         .expect("dc->ac");
     assert_eq!(result.dc.failed, 0, "{:?}", result.dc);
     assert!(result.dc.max_residual < 1e-11);
@@ -437,7 +422,7 @@ fn dc_then_ac_corners_matches_manual_linearization_and_adjoint() {
         // Exact graded-adjoint sensitivities on the same DC-linearized plan.
         let elements: Vec<usize> = (0..manual_plan.value_count()).collect();
         let sweep = manual_plan
-            .sweep_with_sensitivities(&omegas, &elements)
+            .sweep_sensitivities(&omegas, &elements)
             .expect("adjoint");
         for f in 0..n_freq {
             let s = [0.0, omegas[f]];
@@ -486,7 +471,7 @@ fn large_diode_resistor_mesh_stress() {
     let mut out = vec![0.0f64; n_cases * plan.unknowns()];
     let cfg = DcSolveConfig::default();
     let result = plan
-        .solve_batch_into(&corners, n_cases, &mut out, &cfg, DcSimdMode::Auto)
+        .solve_batch_into(&corners, n_cases, &mut out, &cfg, SimdMode::Auto)
         .expect("solve");
     assert_eq!(result.failed, 0, "{result:?}");
     assert!(
@@ -527,7 +512,7 @@ fn cascaded_cmos_chain_stress() {
     let mut out = vec![0.0f64; corners.len() * plan.unknowns()];
     let cfg = DcSolveConfig::default();
     let result = plan
-        .solve_batch_into(&corners, corners.len(), &mut out, &cfg, DcSimdMode::Auto)
+        .solve_batch_into(&corners, corners.len(), &mut out, &cfg, SimdMode::Auto)
         .expect("solve");
     assert_eq!(result.failed, 0, "{result:?}");
     assert!(
@@ -548,7 +533,7 @@ fn dc_inductor_is_a_short_and_capacitor_is_open() {
     net.add_capacitor(a, GND, 1e-6);
     let plan = NonlinearDcPlan::compile(&net).expect("plan");
     let sol = plan
-        .solve_single(&[], &DcSolveConfig::default(), DcSimdMode::Auto)
+        .solve_single(&[], &DcSolveConfig::default(), SimdMode::Auto)
         .expect("solve");
     let n_nodes = net.nodes() as usize - 1;
     let va = sol[a.0 as usize - 1];
@@ -628,14 +613,7 @@ fn mosfet_cs_dc_then_ac_corners_matches_manual_netlist() {
     options.excitation = Some(source);
     let cfg = DcSolveConfig::default();
     let result = plan
-        .dc_then_ac_corners(
-            &corners,
-            n_corners,
-            &omegas,
-            options,
-            &cfg,
-            DcSimdMode::Auto,
-        )
+        .dc_then_ac_corners(&corners, n_corners, &omegas, options, &cfg, SimdMode::Auto)
         .expect("dc->ac");
     assert_eq!(result.dc.failed, 0, "{:?}", result.dc);
     assert!(result.dc.max_residual < 1e-11);
@@ -655,7 +633,7 @@ fn mosfet_cs_dc_then_ac_corners_matches_manual_netlist() {
             &result.dc_solutions[corner * plan.unknowns()..(corner + 1) * plan.unknowns()],
             &p,
             1,
-            DcSimdMode::Auto,
+            SimdMode::Auto,
             &mut outs,
         )
         .expect("eval");

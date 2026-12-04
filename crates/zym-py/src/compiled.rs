@@ -1075,6 +1075,49 @@ impl CompiledProgram {
             bound,
         ))
     }
+
+    /// Canonical name for the real `float64` evaluation ([`Self::eval`]).
+    #[pyo3(signature = (vars, params=None))]
+    fn eval_real(
+        &self,
+        py: Python<'_>,
+        vars: Option<&Bound<'_, PyAny>>,
+        params: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        self.eval(py, vars, params)
+    }
+
+    /// Canonical name for [`Self::bind_real`].
+    #[pyo3(signature = (vars, out))]
+    fn create_real_session(
+        &self,
+        vars: Option<&Bound<'_, PyAny>>,
+        out: &Bound<'_, PyAny>,
+    ) -> PyResult<SweepSession> {
+        self.bind_real(vars, out)
+    }
+
+    /// Canonical name for [`Self::bind_complex`].
+    #[pyo3(signature = (vars, out))]
+    fn create_complex_session(
+        &self,
+        vars: Option<&Bound<'_, PyAny>>,
+        out: &Bound<'_, PyAny>,
+    ) -> PyResult<SweepSession> {
+        self.bind_complex(vars, out)
+    }
+
+    /// Canonical name for [`Self::bind_complex_soa`].
+    #[pyo3(signature = (vars_re, vars_im, out_re, out_im))]
+    fn create_complex_soa_session(
+        &self,
+        vars_re: Option<&Bound<'_, PyAny>>,
+        vars_im: Option<&Bound<'_, PyAny>>,
+        out_re: &Bound<'_, PyAny>,
+        out_im: &Bound<'_, PyAny>,
+    ) -> PyResult<SweepSession> {
+        self.bind_complex_soa(vars_re, vars_im, out_re, out_im)
+    }
 }
 
 impl CompiledProgram {

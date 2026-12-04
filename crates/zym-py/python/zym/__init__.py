@@ -13,6 +13,16 @@ first use; ``import zym`` never imports it.
 from ._zym import *  # noqa: F401,F403
 from ._zym import __version__  # noqa: F401
 from ._zym import _const_from_id  # noqa: F401  (used by Expr.func for constants)
+from ._zym import Assuming as _Assuming
+from ._zym import DcPlan as _DcPlan
+from ._zym import TransientPlan as _TransientPlan
+
+# Canonical cross-language names (the Rust `NonlinearDcPlan`,
+# `NonlinearTransientPlan` and `AssumptionGuard`). The historical Python
+# class names keep working unchanged.
+NonlinearDcPlan = _DcPlan
+NonlinearTransientPlan = _TransientPlan
+AssumptionGuard = _Assuming
 
 
 _ASSUMPTION_BITS = (
@@ -114,3 +124,6 @@ from .compare import (  # noqa: F401
     bench_vs_sympy,
     verify_with_sympy,
 )
+
+# Public surface (including the canonical aliases above) for ``from zym import *``.
+__all__ = [name for name in globals() if not name.startswith("_")]

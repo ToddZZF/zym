@@ -6,7 +6,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use zym_circuit::{DcSimdMode, DcSolveConfig, NonlinearDcPlan, NonlinearNetlist, GND};
+use zym_circuit::{DcSolveConfig, NonlinearDcPlan, NonlinearNetlist, SimdMode, GND};
 
 struct CountingAllocator;
 
@@ -66,10 +66,10 @@ fn newton_hot_loop_allocates_nothing() {
     let n = plan.unknowns();
 
     for &(mode, cases) in &[
-        (DcSimdMode::Off, 1usize),
-        (DcSimdMode::Avx2, 4usize),
-        (DcSimdMode::Avx512, 8usize),
-        (DcSimdMode::Auto, 8usize),
+        (SimdMode::Off, 1usize),
+        (SimdMode::Avx2, 4usize),
+        (SimdMode::Avx512, 8usize),
+        (SimdMode::Auto, 8usize),
     ] {
         if !mode.is_available() {
             continue;
@@ -83,7 +83,7 @@ fn newton_hot_loop_allocates_nothing() {
                    iterations: &mut [usize],
                    residuals: &mut [f64],
                    converged: &mut [bool]| {
-            plan.solve_batch_into_status(
+            plan.solve_batch_into_with_status(
                 &corners, cases, None, out, iterations, residuals, converged, &cfg, mode,
             )
             .expect("solve")

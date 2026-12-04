@@ -1,6 +1,6 @@
 //! Fast numerical fingerprinting for rewrite verification.
 //!
-//! Symbols are compiled to [`zym_jit::CompiledExpr`] and evaluated at
+//! Symbols are compiled to [`zym_jit::CompiledProgram`] and evaluated at
 //! `K = 8` deterministic, non-degenerate sample points. Polynomial
 //! expressions additionally get an exact `Fp30` modular check, which rejects
 //! differences that floating-point rounding could hide.
@@ -10,7 +10,7 @@
 //! provides a clear nonzero witness.
 
 use zym_core::{Arena, ExprId, SymbolId, FOURIER_PRIMES};
-use zym_jit::{CompileOptions, CompiledExpr};
+use zym_jit::{CompileOptions, CompiledProgram};
 
 use crate::diff::free_symbols;
 
@@ -62,12 +62,12 @@ fn compile_many(
     exprs: &[ExprId],
     syms: &[SymbolId],
     opts: CompileOptions,
-) -> Option<CompiledExpr> {
+) -> Option<CompiledProgram> {
     let gens: Vec<ExprId> = syms
         .iter()
         .map(|&s| arena.intern_sym(zym_core::RegionKind::Base, s))
         .collect();
-    CompiledExpr::compile(arena, &gens, exprs, opts).ok()
+    CompiledProgram::compile(arena, &gens, exprs, opts).ok()
 }
 
 fn close(a: f64, b: f64) -> bool {

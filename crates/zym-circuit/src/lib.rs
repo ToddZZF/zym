@@ -118,6 +118,7 @@ impl From<zym_jit::JitError> for CircuitError {
     }
 }
 
+#[allow(deprecated)]
 pub use ac_plan::{
     AcPlanOptions, AcSensitivitySweep, AcSimdMode, AcSweepError, ElemDerivStamp, SparseAcPlan,
 };
@@ -126,6 +127,7 @@ pub use batch::{
     compile_batch, compile_batch_parallel, solve_mna_batch, solve_semi_symbolic_batch,
     sweep_param_grid_complex_soa, sweep_param_grid_real, BatchCompileStats,
 };
+#[allow(deprecated)]
 pub use dc_nonlinear::{
     DcAcCornersResult, DcBatchResult, DcSimdMode, DcSolveConfig, NonlinearAcTemplate,
     NonlinearCurrent, NonlinearDcPlan, NonlinearNetlist,
@@ -143,3 +145,4 @@ pub use transient::{
     AdaptiveBatchResult, AdaptiveTransientResult, CornerScale, InitialCondition,
     NonlinearTransientPlan, TransientBatchResult, TransientConfig, TransientMethod, Waveform,
 };
+pub use zym_core::SimdMode;

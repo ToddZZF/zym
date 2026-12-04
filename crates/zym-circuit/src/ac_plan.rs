@@ -11,6 +11,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 
+use zym_core::SimdMode;
 use zym_jit::interp::Complex64;
 use zym_linalg::{compile_with_ordering, markowitz_order, SparseLuPlan};
 
@@ -48,61 +49,32 @@ impl AcPlanOptions {
     }
 }
 
-/// Diagnostic backend selection for the compiled AC sweep.
-///
-/// `Auto` (the default) selects AVX-512 when the CPU exposes it, then AVX2
-/// with FMA, and otherwise the portable scalar path. The `ZYM_AC_SIMD`
-/// environment variable (`off`, `avx2`, `avx512`, `auto`) overrides this for
-/// exact before/after measurements; explicitly selected kernels that the CPU
-/// cannot run fall back to scalar.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum AcSimdMode {
-    #[default]
-    Auto,
-    Off,
-    Avx2,
-    Avx512,
+/// Deprecated name for the unified [`SimdMode`] backend selection.
+#[deprecated(note = "use SimdMode")]
+pub type AcSimdMode = SimdMode;
+
+/// Reads the `ZYM_AC_SIMD` diagnostic override.
+fn ac_simd_env() -> SimdMode {
+    SimdMode::from_env("ZYM_AC_SIMD", None)
 }
 
-impl AcSimdMode {
-    /// Parses the `ZYM_AC_SIMD` diagnostic override.
-    pub fn from_env() -> Self {
-        match std::env::var("ZYM_AC_SIMD").as_deref() {
-            Ok("off") | Ok("0") => Self::Off,
-            Ok("avx2") => Self::Avx2,
-            Ok("avx512") | Ok("avx-512") => Self::Avx512,
-            _ => Self::Auto,
-        }
-    }
-
-    /// Whether the requested kernel can execute on this CPU.
-    pub fn is_available(self) -> bool {
-        let kernel = match self {
-            Self::Auto => return true,
-            Self::Off => return true,
-            Self::Avx2 => Kernel::Avx2,
-            Self::Avx512 => Kernel::Avx512,
-        };
-        isa_available(kernel)
-    }
-
-    fn resolve(self) -> Kernel {
-        match self {
-            Self::Off => Kernel::Scalar,
-            Self::Auto => auto_kernel(),
-            Self::Avx2 => {
-                if isa_available(Kernel::Avx2) {
-                    Kernel::Avx2
-                } else {
-                    Kernel::Scalar
-                }
+/// Resolves one AC sweep's concrete kernel.
+fn resolve_mode(mode: SimdMode) -> Kernel {
+    match mode {
+        SimdMode::Off => Kernel::Scalar,
+        SimdMode::Auto => auto_kernel(),
+        SimdMode::Avx2 => {
+            if isa_available(Kernel::Avx2) {
+                Kernel::Avx2
+            } else {
+                Kernel::Scalar
             }
-            Self::Avx512 => {
-                if isa_available(Kernel::Avx512) {
-                    Kernel::Avx512
-                } else {
-                    Kernel::Scalar
-                }
+        }
+        SimdMode::Avx512 => {
+            if isa_available(Kernel::Avx512) {
+                Kernel::Avx512
+            } else {
+                Kernel::Scalar
             }
         }
     }
@@ -1459,7 +1431,7 @@ impl SparseAcPlan {
         let n_freq = points.len();
         let mut re = vec![0.0; n_freq];
         let mut im = vec![0.0; n_freq];
-        self.sweep_complex_soa_into(points, &mut re, &mut im, AcSimdMode::from_env())?;
+        self.sweep_complex_soa_into(points, &mut re, &mut im, ac_simd_env())?;
         for (i, value) in out.iter_mut().enumerate().take(n_freq) {
             *value = [re[i], im[i]];
         }
@@ -1471,7 +1443,7 @@ impl SparseAcPlan {
         points: &[Complex64],
         out_re: &mut [f64],
         out_im: &mut [f64],
-        mode: AcSimdMode,
+        mode: SimdMode,
     ) -> Result<(), AcSweepError> {
         let n_freq = points.len();
         if out_re.len() < n_freq || out_im.len() < n_freq {
@@ -1482,7 +1454,7 @@ impl SparseAcPlan {
         if n_freq == 0 {
             return Ok(());
         }
-        let kernel = mode.resolve();
+        let kernel = resolve_mode(mode);
         let get = |i: usize| (points[i][0], points[i][1]);
         #[cfg(not(target_arch = "wasm32"))]
         if kernel != Kernel::Scalar && n_freq >= 64 {
@@ -1511,7 +1483,7 @@ impl SparseAcPlan {
         out_re: &mut [f64],
         out_im: &mut [f64],
     ) -> Result<(), AcSweepError> {
-        self.sweep_into_with_mode(omegas, out_re, out_im, AcSimdMode::from_env())
+        self.sweep_into_with_mode(omegas, out_re, out_im, ac_simd_env())
     }
 
     /// Sweeps with an explicit diagnostic backend (used by A/B tests).
@@ -1520,7 +1492,7 @@ impl SparseAcPlan {
         omegas: &[f64],
         out_re: &mut [f64],
         out_im: &mut [f64],
-        mode: AcSimdMode,
+        mode: SimdMode,
     ) -> Result<(), AcSweepError> {
         let n_freq = omegas.len();
         if out_re.len() < n_freq || out_im.len() < n_freq {
@@ -1531,7 +1503,7 @@ impl SparseAcPlan {
         if n_freq == 0 {
             return Ok(());
         }
-        let kernel = mode.resolve();
+        let kernel = resolve_mode(mode);
         let get = |i: usize| (0.0, omegas[i]);
         #[cfg(not(target_arch = "wasm32"))]
         if kernel != Kernel::Scalar && n_freq >= 64 {
@@ -1573,7 +1545,7 @@ impl SparseAcPlan {
     }
 
     /// Corner sweep with general complex `s` points into a corner-major buffer.
-    pub fn sweep_corners_complex_into(
+    pub fn sweep_complex_corners_into(
         &self,
         corners: &[f64],
         n_corners: usize,
@@ -1594,7 +1566,7 @@ impl SparseAcPlan {
             points,
             &mut re,
             &mut im,
-            AcSimdMode::from_env(),
+            ac_simd_env(),
         )?;
         for (i, value) in out.iter_mut().enumerate().take(n_corners * n_freq) {
             *value = [re[i], im[i]];
@@ -1609,7 +1581,7 @@ impl SparseAcPlan {
         points: &[Complex64],
         out_re: &mut [f64],
         out_im: &mut [f64],
-        mode: AcSimdMode,
+        mode: SimdMode,
     ) -> Result<(), AcSweepError> {
         let n_values = self.value_count();
         if corners.len() != n_corners * n_values {
@@ -1628,7 +1600,7 @@ impl SparseAcPlan {
                 "corner output buffer is too short".into(),
             )));
         }
-        let kernel = mode.resolve();
+        let kernel = resolve_mode(mode);
         let get = |i: usize| (points[i][0], points[i][1]);
         let body = |first: usize, count: usize, re: &mut [f64], im: &mut [f64]| {
             let mut scratch = AcScratch::default();
@@ -1655,7 +1627,7 @@ impl SparseAcPlan {
         };
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let workers = worker_count(n_corners);
+            let workers = corner_worker_count(self.n, n_corners, n_freq);
             if workers <= 1 {
                 return body(0, n_corners, out_re, out_im);
             }
@@ -1716,14 +1688,7 @@ impl SparseAcPlan {
         out_re: &mut [f64],
         out_im: &mut [f64],
     ) -> Result<(), AcSweepError> {
-        self.sweep_corners_omega_into(
-            corners,
-            n_corners,
-            omegas,
-            out_re,
-            out_im,
-            AcSimdMode::from_env(),
-        )
+        self.sweep_corners_omega_into(corners, n_corners, omegas, out_re, out_im, ac_simd_env())
     }
 
     /// Corner sweep with an explicit diagnostic backend.
@@ -1735,7 +1700,7 @@ impl SparseAcPlan {
         omegas: &[f64],
         out_re: &mut [f64],
         out_im: &mut [f64],
-        mode: AcSimdMode,
+        mode: SimdMode,
     ) -> Result<(), AcSweepError> {
         self.sweep_corners_omega_into(corners, n_corners, omegas, out_re, out_im, mode)
     }
@@ -1747,7 +1712,7 @@ impl SparseAcPlan {
         omegas: &[f64],
         out_re: &mut [f64],
         out_im: &mut [f64],
-        mode: AcSimdMode,
+        mode: SimdMode,
     ) -> Result<(), AcSweepError> {
         let n_values = self.value_count();
         if corners.len() != n_corners * n_values {
@@ -1766,7 +1731,7 @@ impl SparseAcPlan {
                 "corner output buffer is too short".into(),
             )));
         }
-        let kernel = mode.resolve();
+        let kernel = resolve_mode(mode);
         let get = |i: usize| (0.0, omegas[i]);
         let body = |first: usize, count: usize, re: &mut [f64], im: &mut [f64]| {
             let mut scratch = AcScratch::default();
@@ -1792,7 +1757,7 @@ impl SparseAcPlan {
         };
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let workers = worker_count(n_corners);
+            let workers = corner_worker_count(self.n, n_corners, n_freq);
             if workers <= 1 {
                 return body(0, n_corners, out_re, out_im);
             }
@@ -1855,7 +1820,7 @@ impl SparseAcPlan {
     /// An empty `elem_indices` selects every element. Sensitivities are
     /// `d V_out / d p_k` for the compiled MNA system, where independent sources
     /// contribute their raw RHS stamp.
-    pub fn sweep_with_sensitivities(
+    pub fn sweep_sensitivities(
         &self,
         omegas: &[f64],
         elem_indices: &[usize],
@@ -1868,7 +1833,7 @@ impl SparseAcPlan {
         let mut out_im = vec![0.0; n_freq];
         let mut sens_re = vec![0.0; elements.len() * n_freq];
         let mut sens_im = vec![0.0; elements.len() * n_freq];
-        self.sweep_with_sensitivities_into(
+        self.sweep_sensitivities_into(
             omegas,
             elem_indices,
             &mut out_re,
@@ -1893,12 +1858,12 @@ impl SparseAcPlan {
     }
 
     /// Zero-allocation flat-SoA variant of
-    /// [`SparseAcPlan::sweep_with_sensitivities`].
+    /// [`SparseAcPlan::sweep_sensitivities`].
     ///
     /// `out_re`/`out_im` need `omegas.len()` entries; `sens_re`/`sens_im` need
     /// `n_elems * omegas.len()` entries in element-major order.
     #[allow(clippy::too_many_arguments)]
-    pub fn sweep_with_sensitivities_into(
+    pub fn sweep_sensitivities_into(
         &self,
         omegas: &[f64],
         elem_indices: &[usize],
@@ -1907,20 +1872,20 @@ impl SparseAcPlan {
         sens_re: &mut [f64],
         sens_im: &mut [f64],
     ) -> Result<(), AcSweepError> {
-        self.sweep_with_sensitivities_into_mode(
+        self.sweep_sensitivities_into_with_mode(
             omegas,
             elem_indices,
             out_re,
             out_im,
             sens_re,
             sens_im,
-            AcSimdMode::from_env(),
+            ac_simd_env(),
         )
     }
 
     /// Explicit-backend variant for A/B tests.
     #[allow(clippy::too_many_arguments)]
-    pub fn sweep_with_sensitivities_into_mode(
+    pub fn sweep_sensitivities_into_with_mode(
         &self,
         omegas: &[f64],
         elem_indices: &[usize],
@@ -1928,7 +1893,7 @@ impl SparseAcPlan {
         out_im: &mut [f64],
         sens_re: &mut [f64],
         sens_im: &mut [f64],
-        mode: AcSimdMode,
+        mode: SimdMode,
     ) -> Result<(), AcSweepError> {
         let elements = self.resolve_elements(elem_indices)?;
         let n_freq = omegas.len();
@@ -1952,11 +1917,11 @@ impl SparseAcPlan {
             return Ok(());
         }
         let sel: Vec<u32> = elements.iter().map(|&e| e as u32).collect();
-        let kernel = mode.resolve();
+        let kernel = resolve_mode(mode);
         let get = |i: usize| (0.0, omegas[i]);
         #[cfg(not(target_arch = "wasm32"))]
         if kernel != Kernel::Scalar && n_freq >= 64 && worker_count(n_freq / kernel.width()) > 1 {
-            return self.sweep_with_sensitivities_tiled_parallel(
+            return self.sweep_sensitivities_tiled_parallel(
                 kernel, n_freq, omegas, &sel, out_re, out_im, sens_re, sens_im,
             );
         }
@@ -1975,6 +1940,67 @@ impl SparseAcPlan {
             sens_im,
             n_freq,
         )
+    }
+
+    /// Deprecated name for [`SparseAcPlan::sweep_sensitivities`].
+    #[deprecated(note = "use sweep_sensitivities")]
+    pub fn sweep_with_sensitivities(
+        &self,
+        omegas: &[f64],
+        elem_indices: &[usize],
+    ) -> Result<AcSensitivitySweep, AcSweepError> {
+        self.sweep_sensitivities(omegas, elem_indices)
+    }
+
+    /// Deprecated name for [`SparseAcPlan::sweep_sensitivities_into`].
+    #[allow(clippy::too_many_arguments)]
+    #[deprecated(note = "use sweep_sensitivities_into")]
+    pub fn sweep_with_sensitivities_into(
+        &self,
+        omegas: &[f64],
+        elem_indices: &[usize],
+        out_re: &mut [f64],
+        out_im: &mut [f64],
+        sens_re: &mut [f64],
+        sens_im: &mut [f64],
+    ) -> Result<(), AcSweepError> {
+        self.sweep_sensitivities_into(omegas, elem_indices, out_re, out_im, sens_re, sens_im)
+    }
+
+    /// Deprecated name for [`SparseAcPlan::sweep_sensitivities_into_with_mode`].
+    #[allow(clippy::too_many_arguments)]
+    #[deprecated(note = "use sweep_sensitivities_into_with_mode")]
+    pub fn sweep_with_sensitivities_into_mode(
+        &self,
+        omegas: &[f64],
+        elem_indices: &[usize],
+        out_re: &mut [f64],
+        out_im: &mut [f64],
+        sens_re: &mut [f64],
+        sens_im: &mut [f64],
+        mode: SimdMode,
+    ) -> Result<(), AcSweepError> {
+        self.sweep_sensitivities_into_with_mode(
+            omegas,
+            elem_indices,
+            out_re,
+            out_im,
+            sens_re,
+            sens_im,
+            mode,
+        )
+    }
+
+    /// Deprecated name for [`SparseAcPlan::sweep_complex_corners_into`].
+    #[deprecated(note = "use sweep_complex_corners_into")]
+    pub fn sweep_corners_complex_into(
+        &self,
+        corners: &[f64],
+        n_corners: usize,
+        points: &[Complex64],
+        out: &mut [Complex64],
+    ) -> Result<(), AcSweepError> {
+        self.sweep_complex_corners_into(corners, n_corners, points, out)
     }
 
     /// Exact direct-method derivative `Y dx = dJ - dY x` for verification.
@@ -2086,7 +2112,7 @@ impl SparseAcPlan {
     /// them into the caller's element-major output.
     #[cfg(not(target_arch = "wasm32"))]
     #[allow(clippy::too_many_arguments)]
-    fn sweep_with_sensitivities_tiled_parallel(
+    fn sweep_sensitivities_tiled_parallel(
         &self,
         kernel: Kernel,
         n_freq: usize,
@@ -2103,7 +2129,7 @@ impl SparseAcPlan {
         TILE_BUFS.with(|cell| {
             let mut bufs = cell.borrow_mut();
             bufs.ensure(len);
-            self.sweep_with_sensitivities_tiled_inner(
+            self.sweep_sensitivities_tiled_inner(
                 kernel, n_freq, omegas, sel, out_re, out_im, sens_re, sens_im, &mut bufs,
             )
         })
@@ -2111,7 +2137,7 @@ impl SparseAcPlan {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[allow(clippy::too_many_arguments)]
-    fn sweep_with_sensitivities_tiled_inner(
+    fn sweep_sensitivities_tiled_inner(
         &self,
         kernel: Kernel,
         n_freq: usize,
@@ -2300,13 +2326,20 @@ impl SparseAcPlan {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn worker_count(work: usize) -> usize {
-    let configured = std::env::var("RAYON_NUM_THREADS")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or_else(|| {
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-        });
-    configured.clamp(1, work.max(1))
+    zym_core::configured_num_threads().clamp(1, work.max(1))
+}
+
+/// Worker count for a corner sweep, with a small-batch serial cut-off.
+///
+/// Below 65,536 total Bode points on a small circuit, waking the scoped
+/// threads costs more than the sweep: the 256-corner x 256-frequency diode
+/// amplifier stays at its single-threaded optimum instead of regressing when
+/// the caller sets `RAYON_NUM_THREADS=16`.
+#[cfg(not(target_arch = "wasm32"))]
+fn corner_worker_count(unknowns: usize, n_corners: usize, n_freq: usize) -> usize {
+    const SMALL_BATCH_POINTS: usize = 1 << 16;
+    if unknowns <= 64 && n_corners.saturating_mul(n_freq) <= SMALL_BATCH_POINTS {
+        return 1;
+    }
+    worker_count(n_corners)
 }

@@ -411,7 +411,7 @@ fn main() {
     // ------------------------------------------------------------------
     println!("\nPost-SAG 100k-point Phase 7B complex sweep");
     let simp_eval = if a.meta(ladder5.expr).feat_mask & zym_core::FeatFlags::HAS_PARALLEL != 0 {
-        zym_rules::expand_parallel_ref(&a, ladder5.expr)
+        zym_rules::expand_parallel(&a, ladder5.expr)
     } else {
         ladder5.expr
     };

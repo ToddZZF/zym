@@ -906,15 +906,17 @@ fn one_prime_trace(zgens: &[ZPoly], ctx: MonoCtx, m: Mod) -> Option<FastSet<Trac
     engine.run()
 }
 
-/// Whether the traced pruning is enabled (`ZYM_QFAST_TRACER=1`); the traced
+/// Reads the canonical `ZYM_QFAST_TRACE` switch, falling back to the legacy
+/// `ZYM_QFAST_TRACER` name.
+fn qfast_switch() -> Option<std::ffi::OsString> {
+    std::env::var_os("ZYM_QFAST_TRACE").or_else(|| std::env::var_os("ZYM_QFAST_TRACER"))
+}
+
+/// Whether the traced pruning is enabled (`ZYM_QFAST_TRACE=1`); the traced
 /// path is a measured-optional optimization, see the sprint report.
 fn tracer_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("ZYM_QFAST_TRACER")
-            .map(|v| v != "0")
-            .unwrap_or(false)
-    })
+    *ON.get_or_init(|| qfast_switch().map(|v| v != "0").unwrap_or(false))
 }
 
 /// Exact fast path for [`crate::buchberger::groebner_basis_q`]. Returns
@@ -924,14 +926,14 @@ fn tracer_enabled() -> bool {
 /// theorem itself; the optional tracer adds its own certificate and falls
 /// back to the untraced result when it fails.
 fn qtrace(msg: &str) {
-    if std::env::var_os("ZYM_QFAST_TRACE").is_some() {
+    if qfast_switch().is_some() {
         eprintln!("qfast: {msg}");
     }
 }
 
 fn qstats_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("ZYM_QFAST_TRACE").is_some())
+    *ON.get_or_init(|| qfast_switch().is_some())
 }
 
 #[derive(Default, Clone, Copy)]

@@ -151,7 +151,7 @@ fn has_parallel(arena: &Arena, expr: ExprId) -> bool {
 
 fn expand_parallel_if_needed(arena: &Arena, expr: ExprId) -> ExprId {
     if has_parallel(arena, expr) {
-        zym_rules::expand_parallel_ref(arena, expr)
+        zym_rules::expand_parallel(arena, expr)
     } else {
         expr
     }
@@ -1359,7 +1359,7 @@ pub fn sag_simplify(
         raw
     };
     let folded = if cfg.fold_parallel {
-        zym_rules::fold_parallel_ref(arena, cancelled)
+        zym_rules::fold_parallel(arena, cancelled)
     } else {
         cancelled
     };

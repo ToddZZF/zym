@@ -12,7 +12,7 @@
 use std::time::Instant;
 
 use zym_circuit::{
-    AcPlanOptions, DcSimdMode, DcSolveConfig, NodeId, NonlinearDcPlan, NonlinearNetlist, GND,
+    AcPlanOptions, DcSolveConfig, NodeId, NonlinearDcPlan, NonlinearNetlist, SimdMode, GND,
 };
 
 fn best<F: FnMut()>(iters: usize, mut f: F) -> f64 {
@@ -29,12 +29,12 @@ fn ms(seconds: f64) -> f64 {
     seconds * 1e3
 }
 
-fn mode_name(mode: DcSimdMode) -> &'static str {
+fn mode_name(mode: SimdMode) -> &'static str {
     match mode {
-        DcSimdMode::Off => "scalar",
-        DcSimdMode::Avx2 => "avx2",
-        DcSimdMode::Avx512 => "avx512",
-        DcSimdMode::Auto => "auto",
+        SimdMode::Off => "scalar",
+        SimdMode::Avx2 => "avx2",
+        SimdMode::Avx512 => "avx512",
+        SimdMode::Auto => "auto",
     }
 }
 
@@ -173,10 +173,10 @@ fn rc_corners(n: usize) -> Vec<f64> {
 }
 
 fn main() {
-    let threads = std::env::var("RAYON_NUM_THREADS").unwrap_or_else(|_| "default".into());
+    let threads = std::env::var("RAYON_NUM_THREADS").unwrap_or_else(|_| "auto".into());
     println!("== Batch C5 nonlinear DC / PVT + DC->AC (threads={threads}) ==");
     let cfg = DcSolveConfig::default();
-    let modes = [DcSimdMode::Off, DcSimdMode::Avx2, DcSimdMode::Avx512];
+    let modes = [SimdMode::Off, SimdMode::Avx2, SimdMode::Avx512];
 
     // ------------------------------------------------------------------
     // 1. CMOS inverter 1,000-point DC transfer sweep: cold vs warm start
@@ -220,7 +220,7 @@ fn main() {
                 plan.solve_dc_sweep_into(1, &sweep, &[vdd, 0.0], &mut out, &cfg, mode)
                     .unwrap();
             });
-            if mode == DcSimdMode::Off {
+            if mode == SimdMode::Off {
                 base_cold = cold;
                 base_warm = warm;
             }
@@ -267,7 +267,7 @@ fn main() {
                 plan.solve_batch_into(&corners, n_cases, &mut out, &cfg, mode)
                     .unwrap();
             });
-            if mode == DcSimdMode::Off {
+            if mode == SimdMode::Off {
                 base = elapsed;
             }
             println!(
@@ -312,7 +312,7 @@ fn main() {
                 plan.solve_batch_into(&corners, n_cases, &mut out, &cfg, mode)
                     .unwrap();
             });
-            if mode == DcSimdMode::Off {
+            if mode == SimdMode::Off {
                 base = elapsed;
             }
             println!(
@@ -343,25 +343,11 @@ fn main() {
         options.excitation = Some(source);
         println!("\n-- dc_then_ac_corners: {n_corners} PVT corners x {n_freq} frequencies --");
         let result = plan
-            .dc_then_ac_corners(
-                &corners,
-                n_corners,
-                &omegas,
-                options,
-                &cfg,
-                DcSimdMode::Auto,
-            )
+            .dc_then_ac_corners(&corners, n_corners, &omegas, options, &cfg, SimdMode::Auto)
             .expect("dc->ac");
         let elapsed = best(3, || {
-            plan.dc_then_ac_corners(
-                &corners,
-                n_corners,
-                &omegas,
-                options,
-                &cfg,
-                DcSimdMode::Auto,
-            )
-            .unwrap();
+            plan.dc_then_ac_corners(&corners, n_corners, &omegas, options, &cfg, SimdMode::Auto)
+                .unwrap();
         });
         println!(
             "  total {:8.3} ms ({:6.3} us/corner), dc failed {}, Bode points {}",

@@ -2271,24 +2271,12 @@ thread_local! {
 
 /// Configured pool width.
 ///
-/// `RAYON_NUM_THREADS` is honoured (the benchmark's 1-thread leg sets it), so
-/// single-threaded runs stay single-threaded. The value is cached so the
-/// per-call cost is one atomic load and no allocation.
+/// Delegates to the shared [`zym_core::configured_num_threads`] parser, which
+/// honours `RAYON_NUM_THREADS` (the benchmark's 1-thread leg sets it) and
+/// caches the result so the per-call cost is one atomic load.
 #[cfg(not(target_arch = "wasm32"))]
 fn worker_width() -> usize {
-    static WIDTH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *WIDTH.get_or_init(|| {
-        if let Ok(v) = std::env::var("RAYON_NUM_THREADS") {
-            if let Ok(n) = v.parse::<usize>() {
-                if n > 0 {
-                    return n;
-                }
-            }
-        }
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-    })
+    zym_core::configured_num_threads()
 }
 
 /// Points per parallel chunk for a batch of `n` points, or `0` for "keep it

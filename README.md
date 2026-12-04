@@ -66,7 +66,7 @@ Zym 的核心数学内核（Phase 1–6）已全部完工，覆盖表达式规�
 | `zym-calculus` | 脱离 Arena 的 $O(n^2)$ 递推 Taylor/Laurent/Puiseux 幂级数、记忆化 Gruntz 极限、阶梯式积分（表/$u$-代换/Hermite/Rothstein–Trager/分部/带奇点守卫定积分）、Faulhaber 与 Gosper 求和 | PASS |
 | `zym-groebner` | `Lex`/`GrLex`/`GRevLex`/`Block` 单项式序、Gebauer–Möller 约化 Buchberger、AVX2 Montgomery A/B/C/D 分块 F4（$\mathbb{F}_p$ 与打包原语整数 $\mathbb{Q}$）、FGLM 零维转换与多项式方程组求解 | PASS |
 | `zym` | 统一 Rust 门面（零样板 API）：`Context`（隔离 Arena、假设作用域、解析/Gröbner/批量化简/编译、`stats` 与 `with_arena*` 逃逸口）、`Expr`（四组合运算符 + `i32`/`i64` 标量、全套化简/电路折叠/微积分/AST 只读内省/`evalf`）、`Matrix`（符号矩阵 + `eigenvals`）与 `IntMatrix`（HNF/SNF/LLL）、lock-free `CompiledProgram` 与零分配 `RealSweepSession`/`ComplexSweepSession`/`ComplexSoaSweepSession`、`prelude` 与 `raw`；纯 Rust、默认零 `wgpu` | PASS |
-| `zym-py` | PyO3 Python 绑定（`import zym`）：默认/隔离 `Context`、`Expr` 运算符与 `_repr_latex_`、SymPy 级化简/微积分/Gröbner/矩阵、`compile_multi` 多输出 `CompiledProgram` 与 Buffer Protocol 零拷贝 `eval_into`/`eval_complex_into`/`eval_complex_soa_into`、`SweepSession` 固定缓冲参数扫描；`pyo3/extension-module` 仅由 `pyproject.toml` 开启 | Native only（不参与 `wasm32` 门禁） |
+| `zym-py` | PyO3 Python 绑定（`import zym`）：默认/隔离 `Context`、`Expr` 运算符与 `_repr_latex_`、SymPy 级化简/微积分/Gröbner/矩阵、`compile` / `compile_batch` 多输出 `CompiledProgram` 与 Buffer Protocol 零拷贝 `eval_into`/`eval_complex_into`/`eval_complex_soa_into`、`SweepSession` 固定缓冲参数扫描；`pyo3/extension-module` 仅由 `pyproject.toml` 开启 | Native only（不参与 `wasm32` 门禁） |
 
 ---
 

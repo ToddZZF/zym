@@ -796,10 +796,10 @@ fn skeleton_constant_swap_never_creates_hypot2() {
     // Same shape, different patchable coefficient.
     let e4 = build(4);
     let e9 = build(9);
-    let fresh9 = CompiledExpr::compile(&arena, &[x, y], &[e9], CompileOptions::default())
+    let fresh9 = CompiledProgram::compile(&arena, &[x, y], &[e9], CompileOptions::default())
         .expect("fresh compile");
     let eneg = build(-4);
-    let fresh_neg = CompiledExpr::compile(&arena, &[x, y], &[eneg], CompileOptions::default())
+    let fresh_neg = CompiledProgram::compile(&arena, &[x, y], &[eneg], CompileOptions::default())
         .expect("fresh negative compile");
 
     let mut cache = SkeletonCache::new();

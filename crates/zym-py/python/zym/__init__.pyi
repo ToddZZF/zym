@@ -334,6 +334,29 @@ class CompiledProgram:
         out_re: npt.NDArray[np.float64],
         out_im: npt.NDArray[np.float64],
     ) -> SweepSession: ...
+    # --- canonical cross-language names --------------------------------
+    def eval_real(
+        self,
+        vars: Optional[Sequence[npt.NDArray[np.float64]]],
+        params: Optional[Sequence[float]] = ...,
+    ) -> Union[npt.NDArray[np.float64], Tuple[npt.NDArray[np.float64], ...]]: ...
+    def create_real_session(
+        self,
+        vars: Optional[Sequence[npt.NDArray[np.float64]]],
+        out: npt.NDArray[np.float64],
+    ) -> SweepSession: ...
+    def create_complex_session(
+        self,
+        vars: Optional[Sequence[npt.NDArray[np.complex128]]],
+        out: npt.NDArray[np.complex128],
+    ) -> SweepSession: ...
+    def create_complex_soa_session(
+        self,
+        vars_re: Optional[Sequence[npt.NDArray[np.float64]]],
+        vars_im: Optional[Sequence[npt.NDArray[np.float64]]],
+        out_re: npt.NDArray[np.float64],
+        out_im: npt.NDArray[np.float64],
+    ) -> SweepSession: ...
 
 class SweepSession(ContextManager["SweepSession"]):
     """Pinned buffers for repeated parameter sweeps."""
@@ -656,6 +679,18 @@ class SparseAcPlan:
     def sweep_corners_into(
         self, corners: Any, n_corners: int, omegas: Any, out_re: Any, out_im: Any
     ) -> None: ...
+    def sweep_sensitivities(
+        self, omegas: Any, elem_indices: Optional[Any] = ...
+    ) -> tuple[list[complex], list[complex]]: ...
+    def sweep_sensitivities_into(
+        self,
+        omegas: Any,
+        out_re: Any,
+        out_im: Any,
+        sens_re: Any,
+        sens_im: Any,
+        elem_indices: Optional[Any] = ...,
+    ) -> None: ...
 
 
 
@@ -874,3 +909,10 @@ class TransientPlan:
         scales: Any = ...,
         mode: str = ...,
     ) -> dict: ...
+
+
+# Canonical cross-language names. These are the same runtime classes, exported
+# under the names used by the Rust API and the Wasm bindings.
+NonlinearDcPlan = DcPlan
+NonlinearTransientPlan = TransientPlan
+AssumptionGuard = Assuming

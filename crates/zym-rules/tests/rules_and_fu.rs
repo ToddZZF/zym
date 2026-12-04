@@ -469,10 +469,10 @@ fn jacobian_matches_central_differences() {
     let flat: Vec<ExprId> = jac[0].clone();
 
     let f_prog =
-        zym_jit::CompiledExpr::compile(&arena, &xs, &[f], zym_jit::CompileOptions::default())
+        zym_jit::CompiledProgram::compile(&arena, &xs, &[f], zym_jit::CompileOptions::default())
             .expect("compile f");
     let j_prog =
-        zym_jit::CompiledExpr::compile(&arena, &xs, &flat, zym_jit::CompileOptions::default())
+        zym_jit::CompiledProgram::compile(&arena, &xs, &flat, zym_jit::CompileOptions::default())
             .expect("compile jacobian");
 
     let point = [0.37f64, 0.83, 1.21, 0.64, 0.52];

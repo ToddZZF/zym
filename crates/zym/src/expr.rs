@@ -448,12 +448,12 @@ impl Expr {
     /// Folds `R1*R2/(R1+R2)`-style rational forms and nested parallells back
     /// into canonical `ExtKind::Parallel` nodes.
     pub fn fold_parallel(&self) -> Expr {
-        self.rewrite_mut(zym_rules::fold_parallel)
+        self.rewrite_mut(|arena, id| zym_rules::fold_parallel(arena, id))
     }
 
     /// Expands every parallel node into its rational `N / D` form.
     pub fn expand_parallel(&self) -> Expr {
-        self.rewrite_mut(zym_rules::expand_parallel)
+        self.rewrite_mut(|arena, id| zym_rules::expand_parallel(arena, id))
     }
 
     /// [`Expr::expand_parallel`] followed by [`Expr::cancel`].

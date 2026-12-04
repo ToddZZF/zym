@@ -123,14 +123,14 @@ pub fn symbol_occurrences(arena: &Arena, expr: ExprId) -> usize {
 ///
 /// O(1) fast-exit via [`zym_core::FeatFlags::HAS_PARALLEL`]. The result is
 /// promoted to the base region.
-pub fn expand_parallel(arena: &mut Arena, expr: ExprId) -> ExprId {
+pub fn expand_parallel(arena: &Arena, expr: ExprId) -> ExprId {
     expand_impl(arena, expr)
 }
 
-/// [`expand_parallel`] for callers that only hold a shared [`Arena`]
-/// reference.
+/// Deprecated name for [`expand_parallel`].
+#[deprecated(note = "use expand_parallel")]
 pub fn expand_parallel_ref(arena: &Arena, expr: ExprId) -> ExprId {
-    expand_impl(arena, expr)
+    expand_parallel(arena, expr)
 }
 
 /// [`expand_parallel`] followed by [`cancel`], returning a canonical rational
@@ -204,17 +204,17 @@ fn expand_impl(arena: &Arena, expr: ExprId) -> ExprId {
 // ======================================================================
 
 /// Folds impedance networks into compact parallel nodes.
-pub fn fold_parallel(arena: &mut Arena, expr: ExprId) -> ExprId {
-    fold_parallel_with_config(arena, expr, &ParallelConfig::default())
+pub fn fold_parallel(arena: &Arena, expr: ExprId) -> ExprId {
+    fold_parallel_impl(arena, expr, &ParallelConfig::default())
 }
 
-/// [`fold_parallel`] for callers that only hold a shared [`Arena`] reference.
+/// Deprecated name for [`fold_parallel`].
 ///
-/// This is the same implementation as [`fold_parallel`]; the `&mut` in the
-/// historical signature is not required because every arena mutation goes
-/// through the interior-mutability constructors.
+/// The historical `&mut` signature was never required because every arena
+/// mutation goes through the interior-mutability constructors.
+#[deprecated(note = "use fold_parallel")]
 pub fn fold_parallel_ref(arena: &Arena, expr: ExprId) -> ExprId {
-    fold_parallel_impl(arena, expr, &ParallelConfig::default())
+    fold_parallel(arena, expr)
 }
 
 /// [`fold_parallel`] with an explicit [`ParallelConfig`].

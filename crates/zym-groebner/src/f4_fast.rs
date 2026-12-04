@@ -429,23 +429,11 @@ struct FastPoly {
 
 /// Effective worker width for the batch kernels.
 ///
-/// Mirrors `zym_core`'s persistent-pool policy (`RAYON_NUM_THREADS` when set
-/// and non-zero, otherwise the host parallelism). Reading it here keeps
+/// Mirrors `zym_core`'s persistent-pool policy through the shared
+/// [`zym_core::configured_num_threads`] parser. Reading it here keeps
 /// microsecond-scale batches on the serial path without initialising a pool.
 fn worker_width() -> usize {
-    static WIDTH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *WIDTH.get_or_init(|| {
-        if let Ok(v) = std::env::var("RAYON_NUM_THREADS") {
-            if let Ok(n) = v.parse::<usize>() {
-                if n > 0 {
-                    return n;
-                }
-            }
-        }
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-    })
+    zym_core::configured_num_threads()
 }
 
 /// Lowest number of S rows handed to one C-block worker. Splitting below this
