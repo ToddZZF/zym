@@ -31,7 +31,7 @@
 
 use std::cell::RefCell;
 
-use hashbrown::{HashMap, HashSet};
+use crate::fxhash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use malachite_nz::integer::Integer;
 use zym_core::{Arena, Coeff8, ExprId, FeatFlags, Op, RegionKind, ScratchScope};
 use zym_poly::mpoly::MPoly;
@@ -237,12 +237,14 @@ impl CacheEntry {
 
 #[inline]
 fn cache_slot(uid: u64, epoch: u64, raw: u32, prime_idx: usize) -> usize {
-    let h = mix64(
-        uid ^ mix64(epoch)
-            ^ mix64(u64::from(raw))
-            ^ mix64(prime_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
-    );
-    (h as usize) & CACHE_MASK
+    // One multiply-xor round; the three call-constant components are folded in
+    // with cheap multiplies instead of four full SplitMix rounds per lookup.
+    let mut h = u64::from(raw);
+    h ^= uid.wrapping_mul(0xD1B5_4A32_D192_ED03);
+    h ^= epoch.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^= (prime_idx as u64).wrapping_mul(0xA24B_AED4_963E_E407);
+    h = (h ^ (h >> 32)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    ((h ^ (h >> 29)) as usize) & CACHE_MASK
 }
 
 thread_local! {
@@ -296,9 +298,9 @@ struct ProbeWorkspace {
 impl ProbeWorkspace {
     fn new() -> Self {
         Self {
-            memo: HashMap::new(),
+            memo: HashMap::default(),
             stack: Vec::new(),
-            atoms: HashMap::new(),
+            atoms: HashMap::default(),
         }
     }
 
@@ -327,6 +329,7 @@ impl ProbeWorkspace {
         p: u64,
         prime_idx: usize,
     ) -> Result<NodeEval, ProbeError> {
+        let active = zero_hashes.len().min(DEN_ATOM_LANES) + 1;
         match arena.op(id) {
             Op::Zero => Ok(NodeEval {
                 lanes: [0; MAX_LANES],
@@ -348,7 +351,7 @@ impl ProbeWorkspace {
                 let mut bloom = 0u64;
                 for &child in arena.children_of(id) {
                     let value = *self.memo.get(&child.0).ok_or(ProbeError::Unsupported)?;
-                    for lane in 0..MAX_LANES {
+                    for lane in 0..active {
                         lanes[lane] = add_mod(lanes[lane], value.lanes[lane], p);
                     }
                     bloom |= value.bloom;
@@ -360,7 +363,7 @@ impl ProbeWorkspace {
                 let mut bloom = 0u64;
                 for &child in arena.children_of(id) {
                     let value = *self.memo.get(&child.0).ok_or(ProbeError::Unsupported)?;
-                    for lane in 0..MAX_LANES {
+                    for lane in 0..active {
                         lanes[lane] = mul_mod(lanes[lane], value.lanes[lane], p, prime_idx);
                     }
                     bloom |= value.bloom;
@@ -378,7 +381,7 @@ impl ProbeWorkspace {
                                 .ok_or(ProbeError::Unsupported)?;
                             let mut lanes = [0u64; MAX_LANES];
                             let e = exp as u64;
-                            for lane in 0..MAX_LANES {
+                            for lane in 0..active {
                                 lanes[lane] = pow_mod(base.lanes[lane], e, p, prime_idx);
                             }
                             return Ok(NodeEval {
@@ -394,6 +397,137 @@ impl ProbeWorkspace {
                 Ok(self.leaf_atom(hash, zero_hashes, prime_idx))
             }
         }
+    }
+
+    /// Evaluate `base^exp` when `base` is a leaf/opaque atom, directly from
+    /// the leaf value. Used for cache-miss terms in a flat `Add`.
+    fn simple_power(
+        &mut self,
+        arena: &Arena,
+        id: ExprId,
+        zero_hashes: &[u64],
+        p: u64,
+        prime_idx: usize,
+    ) -> Option<NodeEval> {
+        let children = arena.children_of(id);
+        if children.len() != 2 {
+            return None;
+        }
+        let exp = int_exp(arena, children[1])?;
+        if exp <= 0 {
+            return None;
+        }
+        let base = children[0];
+        let base_value = match arena.op(base) {
+            Op::Sym | Op::Fun | Op::Ext => {
+                self.leaf_atom(arena.meta(base).hash64, zero_hashes, prime_idx)
+            }
+            Op::Pow => {
+                let base_children = arena.children_of(base);
+                let opaque = base_children.len() != 2
+                    || !matches!(int_exp(arena, base_children[1]), Some(e) if e > 0);
+                if !opaque {
+                    return None;
+                }
+                self.leaf_atom(arena.meta(base).hash64, zero_hashes, prime_idx)
+            }
+            _ => return None,
+        };
+        let active = zero_hashes.len().min(DEN_ATOM_LANES) + 1;
+        let mut lanes = [0u64; MAX_LANES];
+        let exponent = exp as u64;
+        for lane in 0..active {
+            lanes[lane] = pow_mod(base_value.lanes[lane], exponent, p, prime_idx);
+        }
+        Some(NodeEval {
+            lanes,
+            bloom: base_value.bloom,
+        })
+    }
+
+    /// One-pass evaluation of a flat `Add` whose direct children are either
+    /// leaves/constants or disjoint TLS cache hits. This avoids a 72-byte memo
+    /// entry and a stack push per term, which dominates large shared sums.
+    #[allow(clippy::too_many_arguments)]
+    fn try_flat_add(
+        &mut self,
+        arena: &Arena,
+        id: ExprId,
+        zero_hashes: &[u64],
+        denom_bloom: u64,
+        p: u64,
+        prime_idx: usize,
+        uid: u64,
+        epoch: u64,
+    ) -> Result<Option<NodeEval>, ProbeError> {
+        let active = zero_hashes.len().min(DEN_ATOM_LANES) + 1;
+        let mut lanes = [0u64; MAX_LANES];
+        let mut bloom = 0u64;
+        for &child in arena.children_of(id) {
+            let op = arena.op(child);
+            match op {
+                Op::Zero => continue,
+                Op::Int | Op::Rat => {
+                    let value = coeff_mod(arena, child, p, prime_idx)?;
+                    for lane in 0..active {
+                        lanes[lane] = add_mod(lanes[lane], value, p);
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            // Most children of a large shared sum are disjoint cache hits; try
+            // the cache before inspecting the op so the hot path is one slot
+            // lookup plus `active` additions.
+            let child_epoch = if child.is_scratch() { epoch } else { 0 };
+            if let Some(hit) = cache_get(uid, child_epoch, child.0, prime_idx) {
+                if hit.atom_bloom & denom_bloom == 0 {
+                    for lane in 0..active {
+                        lanes[lane] = add_mod(lanes[lane], hit.base_val, p);
+                    }
+                    bloom |= hit.atom_bloom;
+                    continue;
+                }
+            }
+            match op {
+                Op::Sym | Op::Fun | Op::Ext => {
+                    let value = self.leaf_atom(arena.meta(child).hash64, zero_hashes, prime_idx);
+                    for lane in 0..active {
+                        lanes[lane] = add_mod(lanes[lane], value.lanes[lane], p);
+                    }
+                    bloom |= value.bloom;
+                }
+                Op::Pow => {
+                    let children = arena.children_of(child);
+                    let opaque = children.len() != 2
+                        || !matches!(int_exp(arena, children[1]), Some(exp) if exp > 0);
+                    if opaque {
+                        let value =
+                            self.leaf_atom(arena.meta(child).hash64, zero_hashes, prime_idx);
+                        for lane in 0..active {
+                            lanes[lane] = add_mod(lanes[lane], value.lanes[lane], p);
+                        }
+                        bloom |= value.bloom;
+                    } else {
+                        // A cache miss/intersection here is a simple leaf
+                        // power; evaluate it directly instead of dropping to
+                        // the full post-order (keeps the one-pass sum alive
+                        // across direct-mapped evictions).
+                        let Some(value) =
+                            self.simple_power(arena, child, zero_hashes, p, prime_idx)
+                        else {
+                            return Ok(None);
+                        };
+                        for lane in 0..active {
+                            lanes[lane] = add_mod(lanes[lane], value.lanes[lane], p);
+                        }
+                        bloom |= value.bloom;
+                    }
+                }
+                _ => return Ok(None),
+            }
+        }
+        Ok(Some(NodeEval { lanes, bloom }))
     }
 
     fn eval(
@@ -433,6 +567,22 @@ impl ProbeWorkspace {
                                 bloom: hit.atom_bloom,
                             },
                         );
+                        continue;
+                    }
+                }
+                if arena.op(id) == Op::Add {
+                    if let Some(value) = self.try_flat_add(
+                        arena,
+                        id,
+                        zero_hashes,
+                        denom_bloom,
+                        p,
+                        prime_idx,
+                        uid,
+                        epoch,
+                    )? {
+                        cache_put(uid, node_epoch, raw, prime_idx, value.lanes[0], value.bloom);
+                        self.memo.insert(raw, value);
                         continue;
                     }
                 }
@@ -572,6 +722,26 @@ fn term_is_unexpanded(arena: &Arena, term: ExprId) -> bool {
 /// The Stage 0 gate: flat canonical sums cannot hide a zero or a monomial
 /// cancellation behind an unexpanded factor.
 pub(super) fn has_unexpanded_terms(arena: &Arena, numerator: ExprId) -> bool {
+    let uid = arena.uid();
+    let epoch = if numerator.is_scratch() {
+        arena.scratch_epoch()
+    } else {
+        0
+    };
+    if let Some(value) = unexpanded_cache_get(uid, epoch, numerator.0) {
+        return value;
+    }
+    let value = compute_has_unexpanded(arena, numerator);
+    unexpanded_cache_put(uid, epoch, numerator.0, value);
+    value
+}
+
+fn compute_has_unexpanded(arena: &Arena, numerator: ExprId) -> bool {
+    // Propagated flag: a flat subtree cannot hide an unexpanded factor, so
+    // this is O(1) for the overwhelmingly common already-flat numerator.
+    if arena.meta(numerator).feat_mask & FeatFlags::HAS_UNEXPANDED == 0 {
+        return false;
+    }
     if arena.op(numerator) == Op::Add {
         arena
             .children_of(numerator)
@@ -601,6 +771,12 @@ impl Rat128 {
             return None;
         }
         let (num, den) = if den < 0 { (-num, -den) } else { (num, den) };
+        if den == 1 {
+            return Some(Self { num, den: 1 });
+        }
+        if num == 0 {
+            return Some(Self::ZERO);
+        }
         let g = gcd_u128(num.unsigned_abs(), den as u128);
         let g = i128::try_from(g).ok()?;
         Some(Self {
@@ -621,6 +797,12 @@ impl Rat128 {
     }
 
     fn add(self, other: Self) -> Option<Self> {
+        if self.den == 1 && other.den == 1 {
+            return Some(Self {
+                num: self.num.checked_add(other.num)?,
+                den: 1,
+            });
+        }
         let num = self
             .num
             .checked_mul(other.den)?
@@ -630,6 +812,12 @@ impl Rat128 {
     }
 
     fn mul(self, other: Self) -> Option<Self> {
+        if self.den == 1 && other.den == 1 {
+            return Some(Self {
+                num: self.num.checked_mul(other.num)?,
+                den: 1,
+            });
+        }
         Self::new(
             self.num.checked_mul(other.num)?,
             self.den.checked_mul(other.den)?,
@@ -651,16 +839,31 @@ fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
 }
 
 struct LinearWorkspace {
+    /// Pending linear keys, keyed by raw `ExprId`.
     coefficients: HashMap<u32, Rat128>,
-    stack: Vec<(u32, Rat128)>,
+    /// Irreducible non-`Add` terms; they can still cancel with later merges.
+    terminals: HashMap<u32, Rat128>,
+    /// Strict max-heap by `(n_ops, raw id)`: parents outrank their children, so
+    /// a shared subexpression is peeled before any of its descendants.
+    heap: std::collections::BinaryHeap<(u16, u32)>,
+    constant: Rat128,
 }
 
 impl LinearWorkspace {
     fn new() -> Self {
         Self {
-            coefficients: HashMap::new(),
-            stack: Vec::new(),
+            coefficients: HashMap::default(),
+            terminals: HashMap::default(),
+            heap: std::collections::BinaryHeap::new(),
+            constant: Rat128::ZERO,
         }
+    }
+
+    fn clear(&mut self) {
+        self.coefficients.clear();
+        self.terminals.clear();
+        self.heap.clear();
+        self.constant = Rat128::ZERO;
     }
 }
 
@@ -668,110 +871,296 @@ thread_local! {
     static LINEAR_WORKSPACE: RefCell<LinearWorkspace> = RefCell::new(LinearWorkspace::new());
 }
 
-/// Distribute `Mul(exact_const, Add(...))` only, and prove that every
-/// resulting linear key cancels. Returns `true` only for an exact zero.
-fn certify_linear_zero(arena: &Arena, root: ExprId) -> bool {
-    LINEAR_WORKSPACE.with(|cell| {
-        let mut workspace = cell.borrow_mut();
-        workspace.coefficients.clear();
-        workspace.stack.clear();
-        workspace.stack.push((root.0, Rat128::ONE));
+/// Direct-mapped cache of proven-exact-zero linear outcomes. A `true` result
+/// is permanent for an immutable base node and epoch-scoped for scratch ids.
+#[derive(Clone, Copy)]
+struct LinearCacheEntry {
+    arena_uid: u64,
+    epoch: u64,
+    expr_raw: u32,
+    proven_zero: bool,
+}
 
-        let mut constant = Rat128::ZERO;
+impl LinearCacheEntry {
+    const EMPTY: Self = Self {
+        arena_uid: 0,
+        epoch: 0,
+        expr_raw: 0,
+        proven_zero: false,
+    };
+}
+
+thread_local! {
+    static LINEAR_CACHE: RefCell<Box<[LinearCacheEntry; CACHE_SLOTS]>> =
+        RefCell::new(Box::new([LinearCacheEntry::EMPTY; CACHE_SLOTS]));
+}
+
+#[inline]
+fn linear_cache_slot(uid: u64, epoch: u64, raw: u32) -> usize {
+    (mix64(uid ^ mix64(epoch) ^ mix64(u64::from(raw))) as usize) & CACHE_MASK
+}
+
+fn linear_cache_hit(uid: u64, epoch: u64, raw: u32) -> bool {
+    LINEAR_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        let entry = cache[linear_cache_slot(uid, epoch, raw)];
+        entry.arena_uid == uid && entry.epoch == epoch && entry.expr_raw == raw && entry.proven_zero
+    })
+}
+
+fn linear_cache_put(uid: u64, epoch: u64, raw: u32) {
+    LINEAR_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache[linear_cache_slot(uid, epoch, raw)] = LinearCacheEntry {
+            arena_uid: uid,
+            epoch,
+            expr_raw: raw,
+            proven_zero: true,
+        };
+    });
+}
+
+/// Direct-mapped cache for the Stage 0 gate. Unlike the linear cache this
+/// stores both outcomes; the value is a pure function of the immutable DAG
+/// (and the scratch epoch for scratch ids).
+#[derive(Clone, Copy)]
+struct UnexpandedCacheEntry {
+    arena_uid: u64,
+    epoch: u64,
+    expr_raw: u32,
+    value: bool,
+}
+
+impl UnexpandedCacheEntry {
+    const EMPTY: Self = Self {
+        arena_uid: 0,
+        epoch: 0,
+        expr_raw: 0,
+        value: false,
+    };
+}
+
+thread_local! {
+    static UNEXPANDED_CACHE: RefCell<Box<[UnexpandedCacheEntry; CACHE_SLOTS]>> =
+        RefCell::new(Box::new([UnexpandedCacheEntry::EMPTY; CACHE_SLOTS]));
+}
+
+#[inline]
+fn unexpanded_cache_slot(uid: u64, epoch: u64, raw: u32) -> usize {
+    (mix64(uid ^ mix64(epoch) ^ mix64(u64::from(raw)).wrapping_mul(0xD1B5_4A32_D192_ED03)) as usize)
+        & CACHE_MASK
+}
+
+fn unexpanded_cache_get(uid: u64, epoch: u64, raw: u32) -> Option<bool> {
+    UNEXPANDED_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        let entry = cache[unexpanded_cache_slot(uid, epoch, raw)];
+        (entry.arena_uid == uid && entry.epoch == epoch && entry.expr_raw == raw)
+            .then_some(entry.value)
+    })
+}
+
+fn unexpanded_cache_put(uid: u64, epoch: u64, raw: u32, value: bool) {
+    UNEXPANDED_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache[unexpanded_cache_slot(uid, epoch, raw)] = UnexpandedCacheEntry {
+            arena_uid: uid,
+            epoch,
+            expr_raw: raw,
+            value,
+        };
+    });
+}
+
+enum Stripped {
+    /// `inner * scale`, where `inner` is not a scalar `Mul`.
+    Node(ExprId, Rat128),
+    /// A pure exact rational, already multiplied out.
+    Constant(Rat128),
+    /// More than one non-constant `Mul` factor: a non-linear product.
+    Barrier,
+}
+
+/// Strip leading exact rational scalars from a `Mul`; never touches the arena.
+fn strip_scalar(arena: &Arena, id: ExprId) -> Option<Stripped> {
+    match arena.op(id) {
+        Op::Zero => Some(Stripped::Constant(Rat128::ZERO)),
+        Op::Int | Op::Rat => Some(Stripped::Constant(
+            arena.coeff_of(id).and_then(Rat128::from_coeff)?,
+        )),
+        Op::Mul => {
+            let mut scale = Rat128::ONE;
+            let mut symbolic: Option<ExprId> = None;
+            let mut symbolic_count = 0usize;
+            for &child in arena.children_of(id) {
+                match arena.op(child) {
+                    Op::Zero => return Some(Stripped::Constant(Rat128::ZERO)),
+                    Op::Int | Op::Rat => {
+                        let value = arena.coeff_of(child).and_then(Rat128::from_coeff)?;
+                        scale = scale.mul(value)?;
+                    }
+                    _ => {
+                        symbolic = Some(child);
+                        symbolic_count += 1;
+                    }
+                }
+            }
+            if symbolic_count > 1 {
+                return Some(Stripped::Barrier);
+            }
+            Some(match symbolic {
+                None => Stripped::Constant(scale),
+                Some(inner) => Stripped::Node(inner, scale),
+            })
+        }
+        _ => Some(Stripped::Node(id, Rat128::ONE)),
+    }
+}
+
+fn is_linear_barrier(arena: &Arena, id: ExprId) -> bool {
+    if arena.op(id) != Op::Pow {
+        return false;
+    }
+    let children = arena.children_of(id);
+    children.len() == 2
+        && matches!(int_exp(arena, children[1]), Some(exp) if exp > 0)
+        && arena.op(children[0]) == Op::Add
+}
+
+/// Add `coeff` to the pending coefficient of `id`; returns `false` on exact
+/// arithmetic overflow. Zero sums are removed so the final pass is O(1).
+fn add_coefficient(
+    arena: &Arena,
+    workspace: &mut LinearWorkspace,
+    id: ExprId,
+    coeff: Rat128,
+) -> bool {
+    if coeff.is_zero() {
+        return true;
+    }
+    let entry = workspace.coefficients.entry(id.0).or_insert(Rat128::ZERO);
+    let Some(sum) = entry.add(coeff) else {
+        return false;
+    };
+    if sum.is_zero() {
+        workspace.coefficients.remove(&id.0);
+    } else {
+        *entry = sum;
+        workspace.heap.push((arena.meta(id).n_ops, id.0));
+    }
+    true
+}
+
+/// Top-down shell peeling over strictly decreasing `n_ops`.
+///
+/// `Mul(exact_const, Add(...))` is the only distribution performed; shared
+/// `Add`s cancel at their outermost node before any child is visited. Any
+/// non-linear barrier hands the expression to Stage 3 (`false`).
+fn certify_linear_zero(arena: &Arena, root: ExprId) -> bool {
+    let uid = arena.uid();
+    let epoch = if root.is_scratch() {
+        arena.scratch_epoch()
+    } else {
+        0
+    };
+    if linear_cache_hit(uid, epoch, root.0) {
+        return true;
+    }
+    let result = LINEAR_WORKSPACE.with(|cell| {
+        let mut workspace = cell.borrow_mut();
+        workspace.clear();
+
+        match strip_scalar(arena, root) {
+            Some(Stripped::Constant(value)) => return value.is_zero(),
+            Some(Stripped::Node(inner, scale)) => {
+                if !add_coefficient(arena, &mut workspace, inner, scale) {
+                    return false;
+                }
+            }
+            Some(Stripped::Barrier) | None => return false,
+        }
+
         let mut visits = 0usize;
-        while let Some((raw, coeff)) = workspace.stack.pop() {
+        while let Some((_, raw)) = workspace.heap.pop() {
             visits += 1;
             if visits > MAX_LINEAR_VISITS {
                 return false;
             }
+            let Some(coeff) = workspace.coefficients.remove(&raw) else {
+                // Stale heap entry (the key already cancelled or was peeled).
+                continue;
+            };
+            if coeff.is_zero() {
+                continue;
+            }
             let id = ExprId(raw);
-            match arena.op(id) {
-                Op::Zero => {}
-                Op::Int | Op::Rat => {
-                    let Some(value) = arena
-                        .coeff_of(id)
-                        .and_then(Rat128::from_coeff)
-                        .and_then(|value| value.mul(coeff))
-                    else {
-                        return false;
-                    };
-                    let Some(sum) = constant.add(value) else {
-                        return false;
-                    };
-                    constant = sum;
-                }
-                Op::Add => {
-                    for &child in arena.children_of(id) {
-                        workspace.stack.push((child.0, coeff));
-                    }
-                }
-                Op::Mul => {
-                    let mut scale = Rat128::ONE;
-                    let mut symbolic: Option<ExprId> = None;
-                    let mut symbolic_count = 0usize;
-                    for &child in arena.children_of(id) {
-                        let is_constant = matches!(arena.op(child), Op::Int | Op::Rat);
-                        if is_constant {
-                            let Some(value) = arena
-                                .coeff_of(child)
-                                .and_then(Rat128::from_coeff)
-                                .and_then(|value| value.mul(scale))
-                            else {
+
+            if arena.op(id) == Op::Add {
+                for &child in arena.children_of(id) {
+                    match strip_scalar(arena, child) {
+                        Some(Stripped::Constant(value)) => {
+                            let Some(value) = coeff.mul(value) else {
                                 return false;
                             };
-                            scale = value;
-                        } else {
-                            symbolic = Some(child);
-                            symbolic_count += 1;
-                        }
-                    }
-                    if symbolic_count > 1 {
-                        // A genuine non-linear product; only the MPoly stage
-                        // can decide it.
-                        return false;
-                    }
-                    let Some(scale) = coeff.mul(scale) else {
-                        return false;
-                    };
-                    match symbolic {
-                        None => {
-                            let Some(sum) = constant.add(scale) else {
+                            let Some(sum) = workspace.constant.add(value) else {
                                 return false;
                             };
-                            constant = sum;
+                            workspace.constant = sum;
                         }
-                        Some(child) => workspace.stack.push((child.0, scale)),
-                    }
-                }
-                Op::Pow => {
-                    let children = arena.children_of(id);
-                    if children.len() == 2 {
-                        if let Some(exp) = int_exp(arena, children[1]) {
-                            if exp > 0 && arena.op(children[0]) == Op::Add {
-                                // `Pow(Add, k)` must be expanded; leave it to
-                                // the MPoly stage rather than expanding here.
+                        Some(Stripped::Node(inner, child_scale)) => {
+                            let Some(value) = coeff.mul(child_scale) else {
+                                return false;
+                            };
+                            if !add_coefficient(arena, &mut workspace, inner, value) {
                                 return false;
                             }
                         }
+                        Some(Stripped::Barrier) | None => return false,
                     }
-                    let entry = workspace.coefficients.entry(raw).or_insert(Rat128::ZERO);
-                    let Some(sum) = entry.add(coeff) else {
+                }
+                continue;
+            }
+
+            match strip_scalar(arena, id) {
+                Some(Stripped::Constant(value)) => {
+                    let Some(value) = coeff.mul(value) else {
                         return false;
                     };
-                    *entry = sum;
-                }
-                Op::Sym | Op::Fun | Op::Ext => {
-                    let entry = workspace.coefficients.entry(raw).or_insert(Rat128::ZERO);
-                    let Some(sum) = entry.add(coeff) else {
+                    let Some(sum) = workspace.constant.add(value) else {
                         return false;
                     };
-                    *entry = sum;
+                    workspace.constant = sum;
                 }
+                Some(Stripped::Node(inner, scale)) => {
+                    if inner != id {
+                        let Some(value) = coeff.mul(scale) else {
+                            return false;
+                        };
+                        if !add_coefficient(arena, &mut workspace, inner, value) {
+                            return false;
+                        }
+                    } else if is_linear_barrier(arena, id) {
+                        return false;
+                    } else {
+                        let entry = workspace.terminals.entry(raw).or_insert(Rat128::ZERO);
+                        let Some(sum) = entry.add(coeff) else {
+                            return false;
+                        };
+                        *entry = sum;
+                    }
+                }
+                Some(Stripped::Barrier) | None => return false,
             }
         }
 
-        constant.is_zero() && workspace.coefficients.values().all(|c| c.is_zero())
-    })
+        workspace.constant.is_zero()
+            && workspace.coefficients.values().all(|c| c.is_zero())
+            && workspace.terminals.values().all(|c| c.is_zero())
+    });
+    if result {
+        linear_cache_put(uid, epoch, root.0);
+    }
+    result
 }
 
 // ----------------------------------------------------------------------
@@ -779,7 +1168,7 @@ fn certify_linear_zero(arena: &Arena, root: ExprId) -> bool {
 // ----------------------------------------------------------------------
 
 fn max_power(arena: &Arena, root: ExprId, atom_hash: u64) -> u32 {
-    let mut memo: HashMap<u32, u32> = HashMap::new();
+    let mut memo: HashMap<u32, u32> = HashMap::default();
     let mut stack = vec![(root.0, false)];
     while let Some((raw, expanded)) = stack.pop() {
         if memo.contains_key(&raw) {
@@ -856,7 +1245,7 @@ fn structural_divide(
     if power == 0 {
         return Some(root);
     }
-    let mut memo: HashMap<u32, Option<ExprId>> = HashMap::new();
+    let mut memo: HashMap<u32, Option<ExprId>> = HashMap::default();
     let mut stack = vec![(root.0, false)];
     while let Some((raw, expanded)) = stack.pop() {
         if memo.contains_key(&raw) {
@@ -1109,6 +1498,18 @@ fn divide_common_content(
     Some((reduced, denominator))
 }
 
+/// Exact, read-only zero test through `MPoly` (no nodes are interned).
+fn mpoly_is_zero(arena: &Arena, region: RegionKind, num: ExprId) -> Option<bool> {
+    let generators = atom_generators(arena, &[num], region);
+    let poly =
+        MPoly::from_dag_atoms_in_region(arena, region, num, &generators.gens, PolyOrdering::Lex)
+            .ok()?;
+    if poly.len() > HIDDEN_ZERO_MPOLY_MAX_TERMS {
+        return None;
+    }
+    Some(poly.is_empty())
+}
+
 fn mpoly_reduce(
     arena: &Arena,
     region: RegionKind,
@@ -1136,7 +1537,8 @@ fn mpoly_reduce(
         return MpReduce::Unknown;
     }
 
-    let mut index_by_hash: HashMap<u64, usize> = HashMap::with_capacity(generators.gens.len());
+    let mut index_by_hash: HashMap<u64, usize> =
+        HashMap::with_capacity_and_hasher(generators.gens.len(), Default::default());
     for (index, &generator) in generators.gens.iter().enumerate() {
         index_by_hash.insert(arena.meta(generator).hash64, index);
     }
@@ -1226,8 +1628,8 @@ fn mpoly_reduce(
 /// single node. Mirrors `atom_generators`' polynomial boundary: symbols and
 /// maximal opaque atoms are leaves; everything else is traversed.
 fn collect_atom_hashes(arena: &Arena, root: ExprId) -> HashSet<u64> {
-    let mut hashes = HashSet::new();
-    let mut seen: HashSet<u32> = HashSet::new();
+    let mut hashes = HashSet::default();
+    let mut seen: HashSet<u32> = HashSet::default();
     let mut stack = vec![root];
     while let Some(id) = stack.pop() {
         if !seen.insert(id.0) {
@@ -1288,6 +1690,23 @@ pub(super) fn resolve_pair(
     num: ExprId,
     den: ExprId,
 ) -> HiddenZero {
+    resolve_pair_impl(arena, region, num, den, true)
+}
+
+/// Read-only verdict: proves `Zero`/`Coprime` when the probe (plus exact
+/// zero certification) suffices, but never performs a reduction that would
+/// intern nodes. Used by the no-scratch fast split.
+pub(super) fn probe_pair_readonly(arena: &Arena, num: ExprId, den: ExprId) -> HiddenZero {
+    resolve_pair_impl(arena, region_of(num), num, den, false)
+}
+
+fn resolve_pair_impl(
+    arena: &Arena,
+    region: RegionKind,
+    num: ExprId,
+    den: ExprId,
+    reduce: bool,
+) -> HiddenZero {
     let denominator_atoms = collect_atom_hashes(arena, den);
     let monomial_den = den_is_monomial(arena, den, &denominator_atoms);
 
@@ -1309,6 +1728,9 @@ pub(super) fn resolve_pair(
         }
         if summary.atom_lanes.iter().all(|&lane| lane != 0) {
             return HiddenZero::Coprime;
+        }
+        if !reduce {
+            return HiddenZero::Unknown;
         }
         match structural_reduce(arena, region, num, den, &atom_hashes, &summary.atom_lanes) {
             HiddenZero::Unknown => {
@@ -1336,6 +1758,12 @@ pub(super) fn resolve_pair(
         // a proof of zero by itself.
         if certify_linear_zero(arena, num) {
             return HiddenZero::Zero;
+        }
+        if !reduce {
+            return match mpoly_is_zero(arena, region_of(num), num) {
+                Some(true) => HiddenZero::Zero,
+                _ => HiddenZero::Unknown,
+            };
         }
         match mpoly_reduce(
             arena,

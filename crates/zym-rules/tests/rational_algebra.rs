@@ -690,3 +690,100 @@ fn hidden_zero_pipeline_leaves_no_scratch_nodes() {
         assert_eq!(arena.scratch_ext_count(), 0);
     }
 }
+
+#[test]
+fn nested_shared_shell_cancels_at_the_outermost_node() {
+    let arena = Arena::new(8);
+    let x = sym(&arena, "x");
+    let c = sym(&arena, "c");
+    let x_terms: Vec<ExprId> = (0..2500).map(|i| powi(&arena, x, i)).collect();
+    let y_terms: Vec<ExprId> = (0..2500).map(|i| powi(&arena, x, 2500 + i)).collect();
+    let big_x = add(&arena, &x_terms);
+    let big_y = add(&arena, &y_terms);
+    let two = int(&arena, 2);
+    let minus_two = int(&arena, -2);
+
+    // `2*(X + Y) - 2*X - 2*Y` does not fold structurally: the shared sum is
+    // peeled once and the outer coefficients cancel without descending.
+    let num = add(
+        &arena,
+        &[
+            mul(&arena, &[two, add(&arena, &[big_x, big_y])]),
+            mul(&arena, &[minus_two, big_x]),
+            mul(&arena, &[minus_two, big_y]),
+        ],
+    );
+    assert_eq!(rat_normal(&arena, ratio(&arena, num, c)), ExprId::ZERO);
+
+    let half = rat(&arena, 1, 2);
+    let minus_half = rat(&arena, -1, 2);
+    let num = add(
+        &arena,
+        &[
+            mul(&arena, &[half, add(&arena, &[big_x, big_y])]),
+            mul(&arena, &[minus_half, big_x]),
+            mul(&arena, &[minus_half, big_y]),
+        ],
+    );
+    assert_eq!(rat_normal(&arena, ratio(&arena, num, c)), ExprId::ZERO);
+
+    // The directly foldable spellings are structurally zero.
+    let doubled = mul(&arena, &[two, big_x]);
+    assert_eq!(sub(&arena, doubled, doubled), ExprId::ZERO);
+    let halved = mul(&arena, &[half, big_x]);
+    assert_eq!(sub(&arena, halved, halved), ExprId::ZERO);
+}
+
+#[test]
+fn mixed_linear_and_non_linear_hidden_zero_hands_off_to_mpoly() {
+    let arena = Arena::new(8);
+    let x = sym(&arena, "x");
+    let a = sym(&arena, "a");
+    let b = sym(&arena, "b");
+    let c = sym(&arena, "c");
+    let x_terms: Vec<ExprId> = (0..2500).map(|i| powi(&arena, x, i)).collect();
+    let big_x = add(&arena, &x_terms);
+    let mut num_terms = x_terms.clone();
+    num_terms.push(mul(&arena, &[int(&arena, -1), big_x]));
+    num_terms.push(powi(&arena, add(&arena, &[a, b]), 2));
+    num_terms.push(mul(&arena, &[int(&arena, -1), powi(&arena, a, 2)]));
+    num_terms.push(mul(&arena, &[int(&arena, -2), a, b]));
+    num_terms.push(mul(&arena, &[int(&arena, -1), powi(&arena, b, 2)]));
+    let num = add(&arena, &num_terms);
+    // The linear shell cancels, the non-linear barrier hands off to MPoly.
+    assert_eq!(rat_normal(&arena, ratio(&arena, num, c)), ExprId::ZERO);
+}
+
+#[test]
+fn negative_powers_are_never_skipped_by_the_bypass() {
+    let arena = Arena::new(8);
+    let x = sym(&arena, "x");
+    let y = sym(&arena, "y");
+    let a = sym(&arena, "a");
+    let c = sym(&arena, "c");
+    let inv_x = powi(&arena, x, -1);
+    let inv_y = powi(&arena, y, -1);
+
+    let sum = add(&arena, &[inv_x, inv_y]);
+    let num = add(
+        &arena,
+        &[inv_x, inv_y, mul(&arena, &[int(&arena, -1), sum])],
+    );
+    assert_eq!(rat_normal(&arena, ratio(&arena, num, c)), ExprId::ZERO);
+
+    // `(1/x + a)/c` must still flatten both denominators; a bypass that
+    // trusted the feat mask would leave `1/x` nested in the numerator.
+    let expr = ratio(&arena, add(&arena, &[inv_x, a]), c);
+    let (numerator, denominator) = zym_rules::as_numer_denom_flat(&arena, expr);
+    assert_ne!(denominator, ExprId::ONE, "the denominator is split out");
+    let fraction_bits = zym_core::FeatFlags::HAS_NON_POS_INT_POW;
+    assert_eq!(arena.meta(numerator).feat_mask & fraction_bits, 0);
+    assert_eq!(arena.meta(denominator).feat_mask & fraction_bits, 0);
+    // Exactness: `(1 + a*x)/(x*c)`.
+    let expected = add(&arena, &[int(&arena, 1), mul(&arena, &[a, x])]);
+    let rebuilt = expand(
+        &arena,
+        mul(&arena, &[zym_rules::rat_normal(&arena, expr), x, c]),
+    );
+    assert_eq!(rebuilt, expand(&arena, expected));
+}

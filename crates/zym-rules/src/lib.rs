@@ -18,6 +18,7 @@ pub mod discr_net;
 pub mod dm;
 pub mod engine;
 pub mod fingerprint;
+mod fxhash;
 pub mod refine;
 pub mod rules_table;
 pub mod simp_extra;

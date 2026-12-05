@@ -9,9 +9,9 @@
 //!
 //! All traversals use explicit heap stacks.
 
-use hashbrown::{HashMap, HashSet};
+use crate::fxhash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use malachite_nz::integer::Integer;
-use zym_core::{Arena, BigVal, Coeff8, ExprId, Op, RegionKind, SymbolId};
+use zym_core::{Arena, BigVal, Coeff8, ExprId, FeatFlags, Op, RegionKind, SymbolId};
 use zym_poly::mpoly::MPoly;
 use zym_poly::{add_polys, mul_johnson, Ordering};
 
@@ -47,7 +47,7 @@ fn collect_symbols_inner(arena: &Arena, roots: &[ExprId], out: &mut HashSet<u32>
 
 /// Deterministically ordered symbols occurring in `roots`.
 pub fn collect_symbols(arena: &Arena, roots: &[ExprId]) -> Vec<SymbolId> {
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     collect_symbols_inner(arena, roots, &mut seen);
     let mut ids: Vec<SymbolId> = seen.into_iter().map(SymbolId).collect();
     ids.zym_stable_by(|a, b| arena.symbols.name(*a).cmp(arena.symbols.name(*b)));
@@ -223,7 +223,7 @@ impl Seen {
                     return false;
                 }
                 if ids.len() == 32 {
-                    let mut set = HashSet::with_capacity(64);
+                    let mut set = HashSet::with_capacity_and_hasher(64, Default::default());
                     set.extend(ids.iter().copied());
                     set.insert(id);
                     *self = Seen::Large(set);
@@ -485,7 +485,13 @@ fn flat_quotient_parts(
                         }
                     }
                 }
-                if !is_flat_factor(arena, c) {
+                // A factor with neither rationals nor non-positive powers has
+                // no internal denominator, so it is already a numerator in
+                // O(1); flatness only matters for expansion, which the caller
+                // (hidden-zero engine / cancel_flat_pair) handles.
+                let fraction_bits =
+                    arena.meta(c).feat_mask & (FeatFlags::HAS_RAT | FeatFlags::HAS_NON_POS_INT_POW);
+                if fraction_bits != 0 && !is_flat_factor(arena, c) {
                     return None;
                 }
                 nums.push(c);
@@ -513,9 +519,51 @@ fn flat_quotient_parts(
     }
 }
 
+/// `num * den^-1` with exactly one clean numerator factor and one
+/// single-power denominator. Returns existing ids, so the caller can probe
+/// without entering a scratch scope.
+fn simple_quotient(arena: &Arena, expr: ExprId) -> Option<(ExprId, ExprId)> {
+    if arena.op(expr) != Op::Mul {
+        return None;
+    }
+    let mut numerator: Option<ExprId> = None;
+    let mut numerator_count = 0usize;
+    let mut denominator: Option<ExprId> = None;
+    for &child in arena.children_of(expr) {
+        if arena.op(child) == Op::Pow {
+            let children = arena.children_of(child);
+            if children.len() == 2 {
+                if let Some(exp) = int_exp(arena, children[1]) {
+                    if exp == -1 {
+                        if denominator.is_some() {
+                            return None;
+                        }
+                        if arena.meta(children[0]).feat_mask & FeatFlags::HAS_NON_POS_INT_POW != 0 {
+                            // Nested denominator such as `1/(1/x)`.
+                            return None;
+                        }
+                        denominator = Some(children[0]);
+                        continue;
+                    }
+                }
+            }
+        }
+        if arena.meta(child).feat_mask & (FeatFlags::HAS_RAT | FeatFlags::HAS_NON_POS_INT_POW) != 0
+        {
+            return None;
+        }
+        numerator = Some(child);
+        numerator_count += 1;
+    }
+    if numerator_count == 1 {
+        Some((numerator?, denominator?))
+    } else {
+        None
+    }
+}
+
 /// Top-level multiplicative split without any shape checks. Used by the
-/// pre-scratch `cancel` pass, whose consumers treat an `Add` factor as opaque
-/// and never descend into it.
+/// pre-scratch `cancel` pass, whose consumers treat an `Add` factor as opaqueand never descend into it.
 fn quotient_parts_structural(
     arena: &Arena,
     region: RegionKind,
@@ -1217,7 +1265,7 @@ fn together_factored(arena: &Arena, expanded: ExprId) -> Option<ExprId> {
 /// arguments are ordinary expressions); only the distribution rules are
 /// specialised.
 fn expand_bottom_up(arena: &Arena, region: RegionKind, root: ExprId) -> ExprId {
-    let mut memo: HashMap<ExprId, ExprId> = HashMap::new();
+    let mut memo: HashMap<ExprId, ExprId> = HashMap::default();
     let mut stack: Vec<(ExprId, usize)> = vec![(root, 0)];
     while let Some(&(id, next)) = stack.last() {
         let children = arena.children_of(id);
@@ -1302,7 +1350,7 @@ fn expand_bottom_up(arena: &Arena, region: RegionKind, root: ExprId) -> ExprId {
 /// expanding nested fraction structure), so `together` sees `Σ²` and `Δ` as
 /// the factors the author wrote.
 fn expand_for_together(arena: &Arena, region: RegionKind, root: ExprId) -> ExprId {
-    let mut memo: HashMap<(ExprId, bool), ExprId> = HashMap::new();
+    let mut memo: HashMap<(ExprId, bool), ExprId> = HashMap::default();
     let mut stack: Vec<(ExprId, usize, bool)> = vec![(root, 0, false)];
     while let Some(&(id, next, in_den)) = stack.last() {
         let children = arena.children_of(id);
@@ -1478,7 +1526,7 @@ pub fn expand(arena: &Arena, expr: ExprId) -> ExprId {
 
 /// Splits an expression into `(numerator, denominator)` without expanding.
 pub(crate) fn num_den(arena: &Arena, region: RegionKind, root: ExprId) -> (ExprId, ExprId) {
-    let mut memo: HashMap<ExprId, (ExprId, ExprId)> = HashMap::new();
+    let mut memo: HashMap<ExprId, (ExprId, ExprId)> = HashMap::default();
     let mut stack: Vec<(ExprId, usize)> = vec![(root, 0)];
     while let Some(&(id, next)) = stack.last() {
         let children = arena.children_of(id);
@@ -1644,7 +1692,7 @@ pub(crate) fn cancel_common_factors(
     let mut exps: Vec<i128> = Vec::new();
     let mut has_pos: Vec<bool> = Vec::new();
     let mut has_neg: Vec<bool> = Vec::new();
-    let mut index: HashMap<ExprId, usize> = HashMap::new();
+    let mut index: HashMap<ExprId, usize> = HashMap::default();
     let mut stack: Vec<(ExprId, i128)> = vec![(expr, 1)];
     while let Some((id, scale)) = stack.pop() {
         if scale == 0 {
@@ -2124,7 +2172,7 @@ fn try_factored_cancel(
 /// `(a, b + c*eps)` instead of requiring two `cancel` calls. Leaves that are
 /// not explicitly quotients (`Sym`, functions, extension nodes) act as atoms.
 fn rat_parts(arena: &Arena, region: RegionKind, root: ExprId) -> (ExprId, ExprId) {
-    let mut memo: HashMap<ExprId, (ExprId, ExprId)> = HashMap::new();
+    let mut memo: HashMap<ExprId, (ExprId, ExprId)> = HashMap::default();
     let mut stack: Vec<(ExprId, usize)> = vec![(root, 0)];
     while let Some(&(id, next)) = stack.last() {
         let children = arena.children_of(id);
@@ -2132,7 +2180,15 @@ fn rat_parts(arena: &Arena, region: RegionKind, root: ExprId) -> (ExprId, ExprId
             let c = children[next];
             stack.last_mut().expect("non-empty").1 += 1;
             if c != id && !memo.contains_key(&c) {
-                stack.push((c, 0));
+                // Child-level O(1) bypass: a subtree without rationals or
+                // non-positive powers contributes `(c, 1)`; do not descend.
+                let fraction_bits =
+                    arena.meta(c).feat_mask & (FeatFlags::HAS_RAT | FeatFlags::HAS_NON_POS_INT_POW);
+                if fraction_bits == 0 {
+                    memo.insert(c, (c, ExprId::ONE));
+                } else {
+                    stack.push((c, 0));
+                }
             }
             continue;
         }
@@ -2322,8 +2378,16 @@ fn cancel_flat_pair(
     // while a zero image only gates the exact certification stages. The probe
     // performs no arena writes, so flat inputs and coprime rationals stay on
     // the zero-allocation path.
+    //
+    // Large flat numerators take the probe as well: with the TLS subgraph cache
+    // a 500-term coprime sum is proven in O(terms) cache hits, far cheaper
+    // than the term-wise monomial scan below. Small flat inputs keep the old
+    // path so the no-op fast cases do not pay for a probe.
+    const LARGE_FLAT_PROBE_OPS: u16 = 64;
     let (mut num, mut den) = (num, den);
-    if hidden_zero::has_unexpanded_terms(arena, num) {
+    if hidden_zero::has_unexpanded_terms(arena, num)
+        || arena.meta(num).n_ops >= LARGE_FLAT_PROBE_OPS
+    {
         match hidden_zero::resolve_pair(arena, region, num, den) {
             hidden_zero::HiddenZero::Zero => return (ExprId::ZERO, ExprId::ONE),
             hidden_zero::HiddenZero::Coprime => return (num, den),
@@ -2458,17 +2522,28 @@ fn cancel_flat_pair(
 /// denominator coefficient and exact polynomial cancellation.
 pub fn as_numer_denom_flat(arena: &Arena, expr: ExprId) -> (ExprId, ExprId) {
     let _stage = zym_core::timer("r1.andf");
-    // No fraction anywhere outside an opaque atom: the flat split is
-    // `(expr, 1)`, with unexpanded products distributed once so hidden zeros
-    // such as `(x+1)^2 - x^2 - 2x - 1` still collapse.
-    let shape = poly_shape(arena, expr);
-    if !shape.has_neg_pow {
-        let num = if shape.flat {
-            lift_base(arena, expr)
-        } else {
-            expand(arena, expr)
-        };
-        return (num, ExprId::ONE);
+    let mask = arena.meta(expr).feat_mask;
+    if mask & FeatFlags::HAS_NON_POS_INT_POW == 0 {
+        // No denominator at any depth. A fully distributed subtree is its own
+        // numerator in O(1); an unexpanded one still needs the single
+        // distribution pass that collapses hidden zeros.
+        if mask & FeatFlags::HAS_UNEXPANDED == 0 {
+            return (lift_base(arena, expr), ExprId::ONE);
+        }
+        return (expand(arena, expr), ExprId::ONE);
+    }
+    // A non-positive power exists, so `poly_shape(expr).has_neg_pow` is
+    // necessarily true (the bit propagates bottom-up through every composite).
+    // Skip the full shape scan and split directly.
+    // The overwhelmingly common `num * den^-1` shape can be resolved by the
+    // read-only probe without a scratch scope: a non-zero image is an exact
+    // coprime proof and a zero image gates the exact zero stages.
+    if let Some((num, den)) = simple_quotient(arena, expr) {
+        match hidden_zero::probe_pair_readonly(arena, num, den) {
+            hidden_zero::HiddenZero::Coprime => return (num, den),
+            hidden_zero::HiddenZero::Zero => return (ExprId::ZERO, ExprId::ONE),
+            _ => {}
+        }
     }
     let _scratch = zym_core::ScratchScope::enter(arena);
     let region = RegionKind::Scratch;

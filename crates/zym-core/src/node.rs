@@ -624,6 +624,15 @@ impl FeatFlags {
     pub const HAS_SPECIAL: u32 = 1 << 28;
     /// Subtree contains a circuit parallel node (`ExtKind::Parallel`).
     pub const HAS_PARALLEL: u32 = 1 << 29;
+    /// Subtree contains a `Pow` whose exponent is not a positive integer
+    /// constant (negative, fractional, or symbolic). Such a node can be a
+    /// denominator after flattening, which the `as_numer_denom_flat` fast
+    /// path must not skip.
+    pub const HAS_NON_POS_INT_POW: u32 = 1 << 30;
+    /// Subtree contains a `Mul` over an `Add` (or a `Pow` whose base is an
+    /// `Add`/`Mul`/`Pow`). Such a node still needs one distribution pass to be
+    /// canonical, so the `as_numer_denom_flat` O(1) bypass must not skip it.
+    pub const HAS_UNEXPANDED: u32 = 1 << 31;
 
     /// Union of all six trig families.
     ///

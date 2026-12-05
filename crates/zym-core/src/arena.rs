@@ -1859,6 +1859,15 @@ impl Arena {
             }
             Op::Mul => {
                 feat |= FeatFlags::HAS_MUL;
+                // Only a direct additive factor (or an already-unexpanded
+                // factor) needs distribution; an `Add` inside an opaque `Fun`
+                // argument must not mark the product as expandable.
+                let child_unexpanded = children.iter().any(|&c| {
+                    self.op(c) == Op::Add || self.meta(c).feat_mask & FeatFlags::HAS_UNEXPANDED != 0
+                });
+                if child_unexpanded {
+                    feat |= FeatFlags::HAS_UNEXPANDED;
+                }
                 // SymPy's `count_ops` for Mul strips a leading negative
                 // coefficient (NEG), splits the remainder into numerator and
                 // denominator with `fraction()`, and counts the numerator's
@@ -1888,6 +1897,28 @@ impl Arena {
             }
             Op::Pow => {
                 feat |= FeatFlags::HAS_POW;
+                let positive_integer_exponent = children.len() == 2
+                    && self.op(children[1]) == Op::Int
+                    && self.coeff_of(children[1]).is_some_and(|c| {
+                        c.to_integer(self.coeff_arena(c, big))
+                            .is_some_and(|v| v > 0)
+                    });
+                if !positive_integer_exponent {
+                    // Negative, fractional, or symbolic exponent: the node can
+                    // contribute a denominator to `as_numer_denom_flat`.
+                    feat |= FeatFlags::HAS_NON_POS_INT_POW;
+                } else {
+                    let base = children[0];
+                    let base_unexpanded = self.op(base) == Op::Add
+                        || matches!(self.op(base), Op::Mul | Op::Pow)
+                        || self.meta(base).feat_mask & FeatFlags::HAS_UNEXPANDED != 0;
+                    if base_unexpanded {
+                        // `(a+b)^k`, `(a*b)^k`, `(a^k)^m`: one distribution
+                        // pass is still needed before the expression is
+                        // canonical.
+                        feat |= FeatFlags::HAS_UNEXPANDED;
+                    }
+                }
                 n_ops += 1;
             }
             Op::Fun => {

@@ -853,6 +853,62 @@ fn r2_hidden_zero_bench(a: &Arena) {
         },
     );
 
+    // 4a2. Shared-shell spellings. `2S - 2S` folds structurally; the nested
+    // `2(X+Y) - 2X - 2Y` keeps its outer shell and exercises one-level peeling.
+    let two = a.int(b(), 2);
+    let minus_two = a.int(b(), -2);
+    let doubled = mul(a, &[two, big_sum]);
+    let folded = a.sub(b(), doubled, doubled);
+    let expr = mul(a, &[folded, inv(a, sc)]);
+    let n = auto_iters(|| {
+        std::hint::black_box(rat_normal(a, expr));
+    });
+    let secs = time(n, || {
+        std::hint::black_box(rat_normal(a, expr));
+    });
+    report("R2 shared-shell 2S-2S", n, secs, "exact 0");
+
+    let half = a.rat(b(), 1, 2);
+    let halved = mul(a, &[half, big_sum]);
+    let folded = a.sub(b(), halved, halved);
+    let expr = mul(a, &[folded, inv(a, sc)]);
+    let n = auto_iters(|| {
+        std::hint::black_box(rat_normal(a, expr));
+    });
+    let secs = time(n, || {
+        std::hint::black_box(rat_normal(a, expr));
+    });
+    report("R2 shared-shell (1/2)S-(1/2)S", n, secs, "exact 0");
+
+    let y_terms: Vec<ExprId> = (2500..5000).map(|i| powi(a, x, i)).collect();
+    let big_y = add(a, &y_terms);
+    let nested = add(
+        a,
+        &[
+            mul(a, &[two, add(a, &[big_sum, big_y])]),
+            mul(a, &[minus_two, big_sum]),
+            mul(a, &[minus_two, big_y]),
+        ],
+    );
+    let expr = mul(a, &[nested, inv(a, sc)]);
+    let n = auto_iters(|| {
+        std::hint::black_box(rat_normal(a, expr));
+    });
+    let secs = time(n, || {
+        std::hint::black_box(rat_normal(a, expr));
+    });
+    let cancelled = rat_normal(a, expr) == ExprId::ZERO;
+    report(
+        "R2 nested shell 2(X+Y)-2X-2Y",
+        n,
+        secs,
+        if cancelled {
+            "exact 0"
+        } else {
+            "NOT cancelled"
+        },
+    );
+
     // 4b. 16x16 shared-DAG pattern: 256 entries over one 500-op subgraph.
     let shared_terms = terms[..500].to_vec();
     let shared_sum = add(a, &shared_terms);
@@ -868,19 +924,28 @@ fn r2_hidden_zero_bench(a: &Arena) {
         nonzero_terms.push(rz);
         entries.push(mul(a, &[add(a, &nonzero_terms), inv(a, den)]));
     }
-    let start = Instant::now();
+    let start_zero = Instant::now();
     let mut zeros = 0usize;
-    for &entry in &entries {
+    for &entry in entries.iter().step_by(2) {
         if rat_normal(a, entry) == ExprId::ZERO {
             zeros += 1;
         }
     }
-    let secs = start.elapsed().as_secs_f64();
+    let zero_secs = start_zero.elapsed().as_secs_f64();
+    let start_nonzero = Instant::now();
+    for &entry in entries.iter().skip(1).step_by(2) {
+        let _ = std::hint::black_box(rat_normal(a, entry));
+    }
+    let nonzero_secs = start_nonzero.elapsed().as_secs_f64();
     report(
         "R2 shared-DAG 16x16 scan (256 entries)",
         1,
-        secs,
-        &format!("zero={zeros}/128"),
+        zero_secs + nonzero_secs,
+        &format!(
+            "zero={zeros}/128 zero_scan={:.3}ms nonzero_scan={:.3}ms",
+            zero_secs * 1e3,
+            nonzero_secs * 1e3
+        ),
     );
 }
 
