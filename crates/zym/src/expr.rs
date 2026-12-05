@@ -594,13 +594,33 @@ impl Expr {
     /// `true` when the expression is structurally zero *or* becomes zero after
     /// the exact rational normal form (`(x+1)^2 - x^2 - 2*x - 1`).
     ///
+    /// The hidden-zero engine answers most cases without expanding: a
+    /// non-zero `F_p` image proves non-zero, while a zero image gates into
+    /// the exact linear/`MPoly` stages. Transcendental identities such as
+    /// `sin(x)^2 + cos(x)^2 - 1` keep the full simplifier fallback.
+    ///
     /// This is deliberately stronger than [`Expr::is_zero`], which only
     /// recognises the canonical zero node (no algebra).
     pub fn is_zero_symbolic(&self) -> bool {
         if self.is_zero() {
             return true;
         }
-        self.rat_normal().is_zero()
+        if let Some(answer) = self
+            .ctx
+            .with_arena(|arena| zym_rules::is_zero_symbolic(arena, self.id))
+        {
+            return answer;
+        }
+        let has_fun = self
+            .ctx
+            .with_arena(|arena| arena.meta(self.id).feat_mask & zym_core::FeatFlags::HAS_FUN != 0);
+        if has_fun {
+            // Trig and transcendental identities need rewriting rules; the
+            // polynomial probe deliberately treats functions as opaque atoms.
+            self.simplify().is_zero()
+        } else {
+            self.rat_normal().is_zero()
+        }
     }
 
     /// Idempotent rational normal form: one flattened quotient, positive

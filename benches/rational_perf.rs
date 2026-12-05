@@ -780,6 +780,110 @@ fn kerr_bench(a: &Arena, full: bool) {
     }
 }
 
+fn r2_hidden_zero_bench(a: &Arena) {
+    println!("== R2 hidden-zero: Stage 0/1/2/3 ==");
+    let (sa, sb, sc, sd, se, sf, sg, sh) = (
+        sym(a, "a"),
+        sym(a, "b"),
+        sym(a, "c"),
+        sym(a, "d"),
+        sym(a, "e"),
+        sym(a, "f"),
+        sym(a, "g"),
+        sym(a, "h"),
+    );
+    let x = sym(a, "x");
+
+    // 1. Already-flat rational: Stage 0 must keep this on the old fast path.
+    let flat_num = add(a, &[mul(a, &[sa, powi(a, x, 2)]), mul(a, &[sb, x]), sc]);
+    let flat = mul(a, &[flat_num, inv(a, sd)]);
+    let n = auto_iters(|| {
+        std::hint::black_box(rat_normal(a, flat));
+    });
+    let secs = time(n, || {
+        std::hint::black_box(rat_normal(a, flat));
+    });
+    report("R2 flat rational (Stage 0 gate)", n, secs, "");
+
+    // 2. Medium non-zero unexpanded: the blind `<= 512 ops` expand paid for
+    //    this denominator even though the pair is coprime.
+    let sum3 = add(a, &[sa, sb, sc]);
+    let medium_num = mul(a, &[powi(a, sum3, 3), add(a, &[sd, se])]);
+    let medium = mul(a, &[medium_num, inv(a, mul(a, &[sf, sg]))]);
+    let n = auto_iters(|| {
+        std::hint::black_box(rat_normal(a, medium));
+    });
+    let secs = time(n, || {
+        std::hint::black_box(rat_normal(a, medium));
+    });
+    report("R2 medium unexpanded coprime", n, secs, "");
+
+    // 3. Large coprime power: the probe proves non-zero without expanding.
+    let sum5 = add(a, &[sa, sb, sc, sd, se]);
+    let large = mul(a, &[powi(a, sum5, 12), inv(a, mul(a, &[sf, sg, sh]))]);
+    let n = auto_iters(|| {
+        std::hint::black_box(rat_normal(a, large));
+    });
+    let secs = time(n, || {
+        std::hint::black_box(rat_normal(a, large));
+    });
+    report("R2 large coprime power ^12", n, secs, "");
+
+    // 4a. 2,500-op linear hidden zero: probe zero + exact accumulator.
+    let terms: Vec<ExprId> = (0..2500).map(|i| powi(a, x, i as i64)).collect();
+    let big_sum = add(a, &terms);
+    let mut hidden_terms = terms.clone();
+    hidden_terms.push(mul(a, &[a.int(b(), -1), big_sum]));
+    let hidden = mul(a, &[add(a, &hidden_terms), inv(a, sc)]);
+    let cancelled = rat_normal(a, hidden) == ExprId::ZERO;
+    let n = auto_iters(|| {
+        std::hint::black_box(rat_normal(a, hidden));
+    });
+    let secs = time(n, || {
+        std::hint::black_box(rat_normal(a, hidden));
+    });
+    report(
+        "R2 2500-op hidden zero",
+        n,
+        secs,
+        if cancelled {
+            "exact 0"
+        } else {
+            "NOT cancelled"
+        },
+    );
+
+    // 4b. 16x16 shared-DAG pattern: 256 entries over one 500-op subgraph.
+    let shared_terms = terms[..500].to_vec();
+    let shared_sum = add(a, &shared_terms);
+    let mut entries = Vec::with_capacity(256);
+    for i in 0..128 {
+        let rz = sym(a, &format!("Rz{i}"));
+        let cz = sym(a, &format!("Cz{i}"));
+        let den = mul(a, &[rz, cz]);
+        let mut zero_terms = shared_terms.clone();
+        zero_terms.push(mul(a, &[a.int(b(), -1), shared_sum]));
+        entries.push(mul(a, &[add(a, &zero_terms), inv(a, den)]));
+        let mut nonzero_terms = shared_terms.clone();
+        nonzero_terms.push(rz);
+        entries.push(mul(a, &[add(a, &nonzero_terms), inv(a, den)]));
+    }
+    let start = Instant::now();
+    let mut zeros = 0usize;
+    for &entry in &entries {
+        if rat_normal(a, entry) == ExprId::ZERO {
+            zeros += 1;
+        }
+    }
+    let secs = start.elapsed().as_secs_f64();
+    report(
+        "R2 shared-DAG 16x16 scan (256 entries)",
+        1,
+        secs,
+        &format!("zero={zeros}/128"),
+    );
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let want = |name: &str| args.is_empty() || args.iter().any(|a| a == name);
@@ -803,6 +907,9 @@ fn main() {
     }
     if want("kerr") {
         kerr_bench(&arena, args.iter().any(|a| a == "full"));
+    }
+    if want("r2") {
+        r2_hidden_zero_bench(&arena);
     }
     zym_core::dump_stage_trace("rational_perf");
 }

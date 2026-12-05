@@ -5,8 +5,10 @@
 //! gcd in the dense `apart` arithmetic, the structural pre-cancellation in
 //! `cancel`, and the `num_den` fast paths.
 
-use zym_core::{Arena, ExprId, Op, RegionKind, SymbolId};
-use zym_rules::{apart, cancel, rat_normal, together};
+use std::time::{Duration, Instant};
+
+use zym_core::{Arena, ExprId, FunKind, Op, RegionKind, ScratchScope, SymbolId};
+use zym_rules::{apart, cancel, expand, is_zero_symbolic, rat_normal, together};
 
 fn b() -> RegionKind {
     RegionKind::Base
@@ -304,4 +306,387 @@ fn rat_normal_collapses_a_hidden_zero_numerator_over_a_monomial() {
     assert_eq!(arena.op(num), Op::Add, "the numerator stays unexpanded");
     let expr = mul(&arena, &[num, inv(&arena, c)]);
     assert_eq!(rat_normal(&arena, expr), ExprId::ZERO);
+    assert_eq!(is_zero_symbolic(&arena, expr), Some(true));
+}
+
+fn sub(arena: &Arena, lhs: ExprId, rhs: ExprId) -> ExprId {
+    arena.sub(b(), lhs, rhs)
+}
+
+fn ratio(arena: &Arena, num: ExprId, den: ExprId) -> ExprId {
+    mul(arena, &[num, inv(arena, den)])
+}
+
+/// `sum - sum` without letting the canonical `Add` fold it: keep the positive
+/// copy as the outer sum's terms and the negative one as a `Mul` factor around
+/// the original sum node.
+fn hidden_sum_difference(arena: &Arena, sum: ExprId) -> ExprId {
+    let mut terms: Vec<ExprId> = if arena.op(sum) == Op::Add {
+        arena.children_of(sum).to_vec()
+    } else {
+        vec![sum]
+    };
+    terms.push(mul(arena, &[int(arena, -1), sum]));
+    add(arena, &terms)
+}
+
+fn fun(arena: &Arena, kind: FunKind, arg: ExprId) -> ExprId {
+    arena.intern_fun(b(), kind, &[arg])
+}
+
+#[test]
+fn hidden_zero_with_exact_rational_coefficients() {
+    let arena = Arena::new(8);
+    let a = sym(&arena, "a");
+    let b = sym(&arena, "b");
+    let c = sym(&arena, "c");
+    let third = rat(&arena, 1, 3);
+    let minus_third = rat(&arena, -1, 3);
+    // `(1/3)(a+b) - a/3 - b/3`: the accumulator must keep exact rationals.
+    let num = add(
+        &arena,
+        &[
+            mul(&arena, &[third, add(&arena, &[a, b])]),
+            mul(&arena, &[minus_third, a]),
+            mul(&arena, &[minus_third, b]),
+        ],
+    );
+    let expr = ratio(&arena, num, c);
+    assert_eq!(rat_normal(&arena, expr), ExprId::ZERO);
+    assert_eq!(is_zero_symbolic(&arena, expr), Some(true));
+}
+
+#[test]
+fn hidden_zero_with_transcendental_atoms_cancels_lexically() {
+    let arena = Arena::new(8);
+    let x = sym(&arena, "x");
+    let s = fun(&arena, FunKind::Sin, x);
+    let co = fun(&arena, FunKind::Cos, x);
+    let e = fun(&arena, FunKind::Exp, x);
+    let sum = add(&arena, &[s, co]);
+    let num = add(&arena, &[s, co, mul(&arena, &[int(&arena, -1), sum])]);
+    let expr = ratio(&arena, num, e);
+    assert_eq!(rat_normal(&arena, expr), ExprId::ZERO);
+    assert_eq!(is_zero_symbolic(&arena, expr), Some(true));
+}
+
+#[test]
+fn large_linear_hidden_zero_over_three_thousand_ops() {
+    let arena = Arena::new(8);
+    let x = sym(&arena, "x");
+    let c = sym(&arena, "c");
+    let terms: Vec<ExprId> = (0..3000).map(|i| powi(&arena, x, i)).collect();
+    let sum = add(&arena, &terms);
+    let num = hidden_sum_difference(&arena, sum);
+    let expr = ratio(&arena, num, c);
+    assert_eq!(rat_normal(&arena, expr), ExprId::ZERO);
+    assert_eq!(is_zero_symbolic(&arena, expr), Some(true));
+}
+
+#[test]
+fn non_linear_hidden_zero_is_certified_by_mpoly() {
+    let arena = Arena::new(8);
+    let a = sym(&arena, "a");
+    let b = sym(&arena, "b");
+    let c = sym(&arena, "c");
+    let d = sym(&arena, "d");
+    let r1 = sym(&arena, "R1");
+    let c1 = sym(&arena, "C1");
+    let sum = add(&arena, &[a, b, c, d]);
+    let fourth = powi(&arena, sum, 4);
+    let expanded = expand(&arena, fourth);
+    let num = add(&arena, &[expanded, mul(&arena, &[int(&arena, -1), fourth])]);
+    let expr = ratio(&arena, num, mul(&arena, &[r1, c1]));
+    assert_eq!(rat_normal(&arena, expr), ExprId::ZERO);
+    assert_eq!(is_zero_symbolic(&arena, expr), Some(true));
+}
+
+#[test]
+fn shared_dag_symmetry_scan_is_exact() {
+    let arena = Arena::new(8);
+    let x = sym(&arena, "x");
+    let base: Vec<ExprId> = (0..500).map(|i| powi(&arena, x, i)).collect();
+    let shared = add(&arena, &base);
+    for i in 0..128 {
+        let rz = sym(&arena, &format!("Rz{i}"));
+        let cz = sym(&arena, &format!("Cz{i}"));
+        let den = mul(&arena, &[rz, cz]);
+        let zero = ratio(&arena, hidden_sum_difference(&arena, shared), den);
+        assert_eq!(rat_normal(&arena, zero), ExprId::ZERO, "zero entry {i}");
+        assert_eq!(is_zero_symbolic(&arena, zero), Some(true), "zero entry {i}");
+
+        let mut terms = base.clone();
+        terms.push(rz);
+        let nonzero = ratio(&arena, add(&arena, &terms), den);
+        assert_eq!(
+            is_zero_symbolic(&arena, nonzero),
+            Some(false),
+            "nonzero entry {i}"
+        );
+        assert_ne!(rat_normal(&arena, nonzero), ExprId::ZERO);
+    }
+}
+
+#[test]
+fn hidden_monomial_factor_is_divided_structurally() {
+    let arena = Arena::new(8);
+    let a = sym(&arena, "a");
+    let b = sym(&arena, "b");
+    let c = sym(&arena, "c");
+    let d = sym(&arena, "d");
+    let eighth = powi(&arena, add(&arena, &[a, b]), 8);
+    let num = add(
+        &arena,
+        &[
+            mul(&arena, &[c, eighth]),
+            mul(&arena, &[c, d, int(&arena, -1)]),
+        ],
+    );
+    let expr = ratio(&arena, num, c);
+    let expected = sub(&arena, eighth, d);
+    assert_eq!(rat_normal(&arena, expr), expected);
+}
+
+#[test]
+fn hidden_monomial_factor_inside_a_power_is_certified_exactly() {
+    let arena = Arena::new(8);
+    let a = sym(&arena, "a");
+    let c = sym(&arena, "c");
+    let sum = add(&arena, &[a, c]);
+    let fourth = powi(&arena, sum, 4);
+    let a4 = powi(&arena, a, 4);
+    let num = sub(&arena, fourth, a4);
+    let expr = ratio(&arena, num, c);
+    let result = rat_normal(&arena, expr);
+    assert_ne!(result, expr, "the hidden c must be cancelled");
+    // Exactness: multiplying the quotient by c recovers the numerator.
+    let rebuilt = expand(&arena, mul(&arena, &[result, c]));
+    let original = expand(&arena, num);
+    assert_eq!(rebuilt, original);
+    let (_, denominator) = zym_rules::as_numer_denom_flat(&arena, result);
+    assert_eq!(denominator, ExprId::ONE, "the quotient is a polynomial");
+}
+
+#[test]
+fn hidden_monomial_factor_and_content_are_divided() {
+    let arena = Arena::new(8);
+    let a = sym(&arena, "a");
+    let c = sym(&arena, "c");
+    let sum = add(&arena, &[a, c]);
+    let fourth = powi(&arena, sum, 4);
+    let a4 = powi(&arena, a, 4);
+    let two = int(&arena, 2);
+    let minus_two = int(&arena, -2);
+    // `2*((a+c)^4 - a^4) / (2c)`: the hidden `c` and the integer content 2
+    // must both be divided out of the numerator *and* the denominator.
+    let num = add(
+        &arena,
+        &[mul(&arena, &[two, fourth]), mul(&arena, &[minus_two, a4])],
+    );
+    let den = mul(&arena, &[two, c]);
+    let expr = ratio(&arena, num, den);
+    let result = rat_normal(&arena, expr);
+    let expected = add(
+        &arena,
+        &[
+            mul(&arena, &[int(&arena, 4), powi(&arena, a, 3)]),
+            mul(&arena, &[int(&arena, 6), powi(&arena, a, 2), c]),
+            mul(&arena, &[int(&arena, 4), a, powi(&arena, c, 2)]),
+            powi(&arena, c, 3),
+        ],
+    );
+    assert_eq!(result, expected, "c and the content 2 are both cancelled");
+    let (_, denominator) = zym_rules::as_numer_denom_flat(&arena, result);
+    assert_eq!(denominator, ExprId::ONE, "no numeric denominator is left");
+}
+
+#[test]
+fn coprime_hidden_factor_stays_unexpanded() {
+    let arena = Arena::new(8);
+    let a = sym(&arena, "a");
+    let c = sym(&arena, "c");
+    let sum = add(&arena, &[a, c]);
+    let fourth = powi(&arena, sum, 4);
+    let a4 = powi(&arena, a, 4);
+    let num = add(
+        &arena,
+        &[fourth, mul(&arena, &[int(&arena, -1), a4]), int(&arena, 1)],
+    );
+    let expr = ratio(&arena, num, c);
+    assert_eq!(rat_normal(&arena, expr), expr);
+}
+
+#[test]
+fn ten_symbol_denominator_chunks_across_lanes() {
+    let arena = Arena::new(8);
+    let v: Vec<ExprId> = (1..=10).map(|i| sym(&arena, &format!("v{i}"))).collect();
+    let denominator = mul(&arena, &v);
+    let numerator = mul(&arena, &[v[8], add(&arena, &[v[0], v[1]])]);
+    let expr = ratio(&arena, numerator, denominator);
+    let rest = mul(
+        &arena,
+        &[v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[9]],
+    );
+    let expected = ratio(&arena, add(&arena, &[v[0], v[1]]), rest);
+    assert_eq!(rat_normal(&arena, expr), expected);
+}
+
+/// The release benchmark is the performance gate; unoptimized test builds are
+/// roughly 70x slower, so they only enforce a sanity bound. The release
+/// numbers are recorded in `docs/perf/batch-r2-hidden-zero-2026-12.md`.
+fn assert_probe_budget(label: &str, elapsed: Duration) {
+    eprintln!("{label}: {:.3} us", elapsed.as_secs_f64() * 1e6);
+    let budget = if cfg!(debug_assertions) {
+        Duration::from_millis(50)
+    } else {
+        Duration::from_millis(1)
+    };
+    assert!(
+        elapsed < budget,
+        "{label} took {elapsed:?} (budget {budget:?})"
+    );
+}
+
+#[test]
+fn zero_explosion_coprime_powers_stay_fast() {
+    let arena = Arena::new(8);
+    let a = sym(&arena, "a");
+    let b = sym(&arena, "b");
+    let c = sym(&arena, "c");
+    let d = sym(&arena, "d");
+    let e = sym(&arena, "e");
+    let f = sym(&arena, "f");
+    let g = sym(&arena, "g");
+    let h = sym(&arena, "h");
+
+    let fifth = powi(&arena, add(&arena, &[a, b, c, d, e]), 50);
+    let expr = ratio(&arena, fifth, mul(&arena, &[f, g, h]));
+    let start = Instant::now();
+    assert_eq!(is_zero_symbolic(&arena, expr), Some(false));
+    assert_probe_budget("power^50 stress", start.elapsed());
+
+    let product = mul(
+        &arena,
+        &[
+            powi(&arena, add(&arena, &[a, b]), 20),
+            powi(&arena, add(&arena, &[c, d]), 20),
+        ],
+    );
+    let expr = ratio(&arena, product, mul(&arena, &[e, f]));
+    let start = Instant::now();
+    assert_eq!(is_zero_symbolic(&arena, expr), Some(false));
+    assert_probe_budget("product^20 stress", start.elapsed());
+}
+
+#[test]
+fn bad_prime_denominator_switches_to_a_fallback_prime() {
+    let arena = Arena::new(8);
+    let a = sym(&arena, "a");
+    let b = sym(&arena, "b");
+    let c = sym(&arena, "c");
+    let p0 = (1i64 << 61) - 1;
+    let one_over = rat(&arena, 1, p0);
+    let minus_one_over = rat(&arena, -1, p0);
+    let num = add(
+        &arena,
+        &[
+            mul(&arena, &[one_over, add(&arena, &[a, b])]),
+            mul(&arena, &[minus_one_over, a]),
+            mul(&arena, &[minus_one_over, b]),
+        ],
+    );
+    let expr = ratio(&arena, num, c);
+    assert_eq!(rat_normal(&arena, expr), ExprId::ZERO);
+}
+
+#[test]
+fn cache_epoch_and_uid_prevent_stale_fingerprints() {
+    fn warm(arena: &Arena) {
+        let scope = ScratchScope::enter(arena);
+        let s1 = arena.intern_sym(RegionKind::Scratch, arena.symbol("s1"));
+        let s2 = arena.intern_sym(RegionKind::Scratch, arena.symbol("s2"));
+        let expr = add(arena, &[s1, s2]);
+        assert_eq!(is_zero_symbolic(arena, expr), Some(false));
+        drop(scope);
+    }
+    fn cold(arena: &Arena) {
+        let scope = ScratchScope::enter(arena);
+        let s1 = arena.intern_sym(RegionKind::Scratch, arena.symbol("s1"));
+        let s2 = arena.intern_sym(RegionKind::Scratch, arena.symbol("s2"));
+        let inner = add(arena, &[s1, s2]);
+        // Same scratch ids as `warm`, but the outer sum is a hidden zero.
+        let num = add(arena, &[s1, s2, mul(arena, &[int(arena, -1), inner])]);
+        let c = sym(arena, "c");
+        let expr = ratio(arena, num, c);
+        assert_eq!(rat_normal(arena, expr), ExprId::ZERO);
+        assert_eq!(is_zero_symbolic(arena, expr), Some(true));
+        drop(scope);
+    }
+
+    let arena = Arena::new(8);
+    warm(&arena);
+    cold(&arena);
+
+    let other = Arena::new(8);
+    warm(&other);
+    cold(&other);
+}
+
+#[test]
+fn cache_epoch_and_uid_hold_in_both_directions() {
+    fn warm_zero(arena: &Arena) {
+        let scope = ScratchScope::enter(arena);
+        let s1 = arena.intern_sym(RegionKind::Scratch, arena.symbol("s1"));
+        let s2 = arena.intern_sym(RegionKind::Scratch, arena.symbol("s2"));
+        let inner = add(arena, &[s1, s2]);
+        let num = add(arena, &[s1, s2, mul(arena, &[int(arena, -1), inner])]);
+        let c = sym(arena, "c");
+        let expr = ratio(arena, num, c);
+        assert_eq!(rat_normal(arena, expr), ExprId::ZERO);
+        assert_eq!(is_zero_symbolic(arena, expr), Some(true));
+        drop(scope);
+    }
+    fn cold_nonzero(arena: &Arena) {
+        let scope = ScratchScope::enter(arena);
+        let s1 = arena.intern_sym(RegionKind::Scratch, arena.symbol("s1"));
+        let s2 = arena.intern_sym(RegionKind::Scratch, arena.symbol("s2"));
+        let inner = add(arena, &[s1, s2]);
+        // Same scratch ids as `warm_zero`, plus a constant: the hidden zero
+        // becomes `1`, so a stale zero fingerprint must not leak through.
+        let num = add(
+            arena,
+            &[s1, s2, mul(arena, &[int(arena, -1), inner]), int(arena, 1)],
+        );
+        let c = sym(arena, "c");
+        let expr = ratio(arena, num, c);
+        assert_eq!(is_zero_symbolic(arena, expr), Some(false));
+        assert_ne!(rat_normal(arena, expr), ExprId::ZERO);
+        drop(scope);
+    }
+
+    let arena = Arena::new(8);
+    warm_zero(&arena);
+    cold_nonzero(&arena);
+
+    let other = Arena::new(8);
+    warm_zero(&other);
+    cold_nonzero(&other);
+}
+
+#[test]
+fn hidden_zero_pipeline_leaves_no_scratch_nodes() {
+    let arena = Arena::new(8);
+    let a = sym(&arena, "a");
+    let b = sym(&arena, "b");
+    let c = sym(&arena, "c");
+    let sum = add(&arena, &[a, b]);
+    let num = hidden_sum_difference(&arena, sum);
+    let expr = ratio(&arena, num, c);
+
+    for _ in 0..200 {
+        assert_eq!(rat_normal(&arena, expr), ExprId::ZERO);
+        assert_eq!(is_zero_symbolic(&arena, expr), Some(true));
+        assert_eq!(arena.scratch_node_count(), 0);
+        assert_eq!(arena.scratch_ext_count(), 0);
+    }
 }

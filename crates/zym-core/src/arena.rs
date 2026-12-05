@@ -2,7 +2,7 @@
 
 use std::cell::{RefCell, UnsafeCell};
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 use foldhash::fast::FixedState;
 use parking_lot::{Mutex, RwLock};
@@ -16,6 +16,15 @@ use crate::node::{
     ExtNode, FeatFlags, FunKind, Node8, NodeFlags, NodeMeta, Op, WIDE_ARITY,
 };
 use crate::symbol::{SymbolId, SymbolTable};
+
+/// Source of the monotonic [`Arena::uid`] values. Starts at 1 so a zeroed
+/// cache slot can never name a live arena.
+static NEXT_ARENA_UID: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_arena_uid() -> u64 {
+    NEXT_ARENA_UID.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Nodes (and their SoA metadata/coefficients) use 64K-entry chunks as
 /// specified by the architecture. Children use larger chunks so that a wide
@@ -601,6 +610,17 @@ pub struct Arena {
     pub base: RegionStorage,
     pub scratch: RegionStorage,
     pub symbols: SymbolTable,
+    /// Process-wide monotonic identity, assigned once per logical arena.
+    ///
+    /// Base nodes are append-only and immutable for the lifetime of an
+    /// `Arena`, so `(uid, 0, expr_id)` names a base node forever. A private
+    /// arena that is reset gets a fresh `uid` so a reused base id can never
+    /// alias a cache entry from its previous life.
+    uid: u64,
+    /// Bumped on every scratch reset. `(uid, scratch_epoch, expr_id)` names a
+    /// scratch node within the current epoch, which makes cache keys immune to
+    /// scratch-id reuse (`reset_scratch` / `reset_shared`).
+    scratch_epoch: AtomicU64,
     /// Big values referenced by nodes in the base region.
     pub base_big: BigArena,
     /// Big values referenced by nodes in the scratch region; reclaimed by
@@ -710,6 +730,8 @@ impl Arena {
             base: RegionStorage::new(num_shards),
             scratch: RegionStorage::new(num_shards),
             symbols: SymbolTable::new(),
+            uid: next_arena_uid(),
+            scratch_epoch: AtomicU64::new(0),
             base_big: BigArena::new(),
             scratch_big: BigArena::new_scratch(),
             promote_memo: Mutex::new(std::collections::HashMap::new()),
@@ -744,6 +766,23 @@ impl Arena {
             RegionKind::Base => &self.base,
             RegionKind::Scratch => &self.scratch,
         }
+    }
+
+    /// Process-wide monotonic identity of this logical arena.
+    ///
+    /// Combined with a base `ExprId` this names an immutable node forever;
+    /// combined with [`Arena::scratch_epoch`] and a scratch `ExprId` it names
+    /// a scratch node within the current scratch generation. Fingerprint
+    /// caches key on both so scratch-id reuse can never alias a stale entry.
+    #[inline(always)]
+    pub fn uid(&self) -> u64 {
+        self.uid
+    }
+
+    /// Current scratch generation; incremented by every scratch reset.
+    #[inline(always)]
+    pub fn scratch_epoch(&self) -> u64 {
+        self.scratch_epoch.load(Ordering::Relaxed)
     }
 
     #[inline(always)]
@@ -2021,6 +2060,10 @@ impl Arena {
     pub fn reset_scratch_shared(&self) {
         self.scratch.reset_shared();
         self.scratch_big.clear();
+        // Scratch ids restart at 0, so bump the generation every reset. A
+        // fingerprint cache keyed on `(uid, epoch, expr_id)` can never reuse
+        // an entry across this boundary.
+        self.scratch_epoch.fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
@@ -2204,6 +2247,11 @@ impl Drop for PrivateArenaGuard {
 fn reset_private_arena(arena: &mut Arena) {
     arena.base.clear();
     arena.scratch.reset_shared();
+    arena.scratch_epoch.fetch_add(1, Ordering::Relaxed);
+    // The base region is cleared, so base ids are reused too. A fresh uid
+    // starts a new logical arena identity: an old cache entry keyed on the
+    // previous uid can never alias the new nodes.
+    arena.uid = next_arena_uid();
     arena.base_big.clear();
     arena.scratch_big.clear();
     // The memo stores `base_big` ids, which the clear above invalidates.

@@ -100,7 +100,10 @@ class _KindMeta(type):
     """
 
     def __instancecheck__(cls, obj):
-        check = cls.__dict__.get("_matches")
+        # `__dict__` holds the raw descriptor (a `staticmethod` on Python
+        # 3.9), while `getattr` binds it. The latter works on every supported
+        # interpreter.
+        check = getattr(cls, "_matches", None)
         if check is None:
             return False
         return bool(check(obj))

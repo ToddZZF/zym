@@ -15,6 +15,10 @@ use zym_core::{Arena, BigVal, Coeff8, ExprId, Op, RegionKind, SymbolId};
 use zym_poly::mpoly::MPoly;
 use zym_poly::{add_polys, mul_johnson, Ordering};
 
+mod hidden_zero;
+
+pub use hidden_zero::is_zero_symbolic;
+
 /// Maximum exponent expanded by [`expand`] (guards against blowup).
 pub const MAX_EXPAND_EXPONENT: u64 = 32;
 
@@ -1011,6 +1015,12 @@ fn try_monomial_cancel(
     if num == ExprId::ZERO {
         return Some((ExprId::ZERO, ExprId::ONE, true));
     }
+    // An unexpanded term (an Add behind a Mul/Pow factor) can be a hidden
+    // zero or carry a hidden monomial factor; the structural term-wise scan
+    // below would misclassify it as coprime. Let the exact GCD path decide.
+    if hidden_zero::has_unexpanded_terms(arena, num) {
+        return None;
+    }
     let mut split = DenSplit::new();
     if !split.consume(arena, region, den, false, false) {
         return None;
@@ -1738,9 +1748,6 @@ pub enum CancelStatus {
 pub const CANCEL_MAX_OPS: usize = 4096;
 /// Maximum combined term count accepted by the guarded GCD path.
 pub const CANCEL_MAX_TERMS: usize = 400;
-/// Maximum numerator size expanded by [`cancel_flat_pair`] to expose a hidden
-/// zero (`a + b - (a + b)`) before the structural cancellation fast paths.
-const HIDDEN_ZERO_MAX_OPS: u32 = 512;
 
 /// Cancels common polynomial factors of a rational expression.
 ///
@@ -2309,19 +2316,26 @@ fn cancel_flat_pair(
     if arena.coeff_of(num).is_some() {
         return (num, den);
     }
-    // A numerator can be unexpanded while the denominator is not: the
-    // symmetric stamp subtraction `a + b - (a + b)` is one example. The
-    // structural fast paths below treat each term independently and would
-    // declare such a pair coprime while the numerator is identically zero,
-    // so a small non-flat numerator is expanded once before them. Large
-    // rational functions keep the structural path and its bounded cost.
-    let num = if arena.count_ops(num) <= HIDDEN_ZERO_MAX_OPS && !poly_shape(arena, num).flat {
-        expand(arena, num)
-    } else {
-        num
-    };
-    if num == ExprId::ZERO {
-        return (ExprId::ZERO, ExprId::ONE);
+    // An unexpanded numerator can hide a zero or a monomial factor behind a
+    // `Mul`/`Pow` (the symmetric stamp subtraction `a + b - (a + b)` is the
+    // canonical example). Probe first: a non-zero F_p image is an exact proof,
+    // while a zero image only gates the exact certification stages. The probe
+    // performs no arena writes, so flat inputs and coprime rationals stay on
+    // the zero-allocation path.
+    let (mut num, mut den) = (num, den);
+    if hidden_zero::has_unexpanded_terms(arena, num) {
+        match hidden_zero::resolve_pair(arena, region, num, den) {
+            hidden_zero::HiddenZero::Zero => return (ExprId::ZERO, ExprId::ONE),
+            hidden_zero::HiddenZero::Coprime => return (num, den),
+            hidden_zero::HiddenZero::Reduced {
+                num: reduced_num,
+                den: reduced_den,
+            } => {
+                num = reduced_num;
+                den = reduced_den;
+            }
+            hidden_zero::HiddenZero::Unknown => {}
+        }
     }
     // 1. Structural monomial strip: `a*eps / (eps*(b + c*eps))`.
     let quotient = arena.mul(

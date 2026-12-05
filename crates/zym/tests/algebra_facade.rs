@@ -71,6 +71,30 @@ fn rat_normal_detects_hidden_zero() {
 }
 
 #[test]
+fn is_zero_symbolic_preserves_transcendental_identities() {
+    let ctx = Context::new();
+    for text in [
+        "(sin(x)^2 + cos(x)^2 - 1)/c",
+        "(sin(x) + cos(x) - (sin(x) + cos(x)))/exp(x)",
+    ] {
+        let expr = ctx.parse(text).unwrap();
+        assert!(
+            expr.is_zero_symbolic(),
+            "`{text}` must remain a symbolic zero"
+        );
+    }
+}
+
+#[test]
+fn is_zero_symbolic_answers_the_hidden_zero_engine() {
+    let ctx = Context::new();
+    let expr = ctx.parse("(a + b - (a + b))/c").unwrap();
+    assert!(expr.is_zero_symbolic());
+    let nonzero = ctx.parse("(a + b - (a + b) + 1)/c").unwrap();
+    assert!(!nonzero.is_zero_symbolic());
+}
+
+#[test]
 fn finite_rational_limits_are_evaluated() {
     let ctx = Context::new();
     let (a, b) = (ctx.symbol("A"), ctx.symbol("B"));

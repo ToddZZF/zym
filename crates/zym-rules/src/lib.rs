@@ -32,8 +32,8 @@ pub use ac_matcher::{
 };
 pub use algebra::{
     apart, as_numer_denom_flat, cancel, cancel_exact, cancel_with_status, collect, collect_symbols,
-    expand, factor_expr, factor_squarefree_expr, rat_normal, together, CancelStatus,
-    CANCEL_MAX_OPS, CANCEL_MAX_TERMS, MAX_EXPAND_EXPONENT,
+    expand, factor_expr, factor_squarefree_expr, is_zero_symbolic, rat_normal, together,
+    CancelStatus, CANCEL_MAX_OPS, CANCEL_MAX_TERMS, MAX_EXPAND_EXPONENT,
 };
 pub use api::{factor_list, poly_coeffs, roots_with_multiplicity, try_factor_list, xreplace};
 pub use circuit::{
